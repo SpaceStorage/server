@@ -7,6 +7,7 @@ use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{
     default_timeout, peek_signature, ProtocolFamily, MismatchRefusal,
 };
+use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -20,6 +21,9 @@ pub struct ElasticsearchHandler {
     pub namespace: String,
     pub limit_services: LimitServices,
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
+    /// Wired vector capability (020 T108); `None` before the complete-product
+    /// vector wiring.
+    pub vector: Option<SharedVectorCapability>,
 }
 
 impl ElasticsearchHandler {
@@ -34,11 +38,19 @@ impl ElasticsearchHandler {
             namespace: "demo".into(),
             limit_services,
             tenancy: None,
+            vector: None,
         }
     }
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
         self.tenancy = Some(tenancy);
+        self
+    }
+
+    /// Wire a shared vector capability into every connection of this handler
+    /// (020 T108).
+    pub fn with_vector(mut self, vector: SharedVectorCapability) -> Self {
+        self.vector = Some(vector);
         self
     }
 
@@ -71,6 +83,7 @@ impl ElasticsearchHandler {
             tenancy: self.tenancy.clone(),
             connection_quota: None,
             principal: None,
+            vector: self.vector.clone(),
         };
 
         loop {

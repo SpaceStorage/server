@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use spacestorage_compat::{
     ClassifyOutcome, DialectProfile, LimitServices, PrincipalHold, ProtocolId, classify_outcome,
 };
+use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_query::{CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult};
 use spacestorage_types::{ContainerCatalog, ContainerId, L3Model, TypeError};
 
@@ -153,6 +154,10 @@ pub struct SessionState {
     pub max_block: Option<Duration>,
     /// This connection's `CLIENT SETNAME` label (`017` US4), if any.
     pub client_name: Option<String>,
+    /// Wired vector capability (020 US5). `None` before the complete-product
+    /// vector wiring, so an `SS.*` request is refused naming the dialect and the
+    /// element rather than silently downgraded (FR-132).
+    pub vector: Option<SharedVectorCapability>,
 }
 
 impl SessionState {
@@ -182,7 +187,14 @@ impl SessionState {
             node_info: Arc::new(spacestorage_protocol_core::StandaloneNodeInfo::new()),
             max_block: None,
             client_name: None,
+            vector: None,
         }
+    }
+
+    /// Wire a shared vector capability into the session (020 T108).
+    pub fn with_vector(mut self, vector: SharedVectorCapability) -> Self {
+        self.vector = Some(vector);
+        self
     }
 
     /// `Some` subscriptions ⇒ subscribe mode (`017` US3): only the allowed
@@ -264,6 +276,9 @@ impl SessionState {
         let mut engine = PlannerEngine::new(Arc::clone(&self.catalog));
         if let Some(t) = &self.tenancy {
             engine = engine.with_tenancy(Arc::clone(t));
+        }
+        if let Some(v) = &self.vector {
+            engine = engine.with_vector_capability(Arc::clone(v));
         }
         let mut options = QueryOptions::default();
         if let Some(login) = self.principal.as_deref() {
@@ -536,6 +551,9 @@ fn complete_dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> 
         return reply;
     }
     if let Some(reply) = server::dispatch(session, upper, args) {
+        return reply;
+    }
+    if let Some(reply) = ss::dispatch(session, upper, args) {
         return reply;
     }
     if let Some(reply) = strings::dispatch(session, upper, args) {

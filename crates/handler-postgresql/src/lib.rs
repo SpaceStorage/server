@@ -7,11 +7,14 @@ mod auth;
 mod cancel_registry;
 mod serve;
 mod sql;
+mod vector;
 mod wire;
 
 pub use auth::{UserStore, refuse_database_open};
 pub use serve::{exec_sql_sync, serve};
-pub use sql::{ExecError, ExecResult, SharedCatalog, execute_sql};
+pub use sql::{
+    ExecError, ExecResult, SharedCatalog, execute_sql, execute_sql_session, execute_sql_vector,
+};
 pub use wire::FEATURE_NOT_SUPPORTED;
 
 pub const WIRE_VERSION: &str = "3.0";
@@ -32,6 +35,10 @@ pub struct PostgresqlHandler {
     pub limit_services: LimitServices,
     pub namespace_control: Arc<dyn NamespaceControl>,
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
+    /// Wired vector capability (020 US5; FR-131). `None` in the first binary, so
+    /// the pgvector surface is not reachable and every statement keeps the
+    /// ordinary SQL path.
+    pub vector: Option<spacestorage_query::capability::SharedVectorCapability>,
 }
 
 impl PostgresqlHandler {
@@ -60,7 +67,18 @@ impl PostgresqlHandler {
             limit_services,
             namespace_control: Arc::new(PermissiveNamespaceControl::default()),
             tenancy: None,
+            vector: None,
         }
+    }
+
+    /// Wire a shared vector capability into the session (020 T108; FR-131). The
+    /// pgvector-style surface becomes reachable through [`Self::serve`].
+    pub fn with_vector(
+        mut self,
+        vector: spacestorage_query::capability::SharedVectorCapability,
+    ) -> Self {
+        self.vector = Some(vector);
+        self
     }
 
     pub fn with_namespace_control(mut self, control: Arc<dyn NamespaceControl>) -> Self {
@@ -109,6 +127,7 @@ impl PostgresqlHandler {
             self.limit_services.clone(),
             Arc::clone(&self.namespace_control),
             self.tenancy.clone(),
+            self.vector.clone(),
         )
         .await;
     }
@@ -130,6 +149,30 @@ impl PostgresqlHandler {
         sql::execute_sql_session(self.profile, &self.catalog, namespace, session, sql)
             .map(|_| ())
             .map_err(|e| (e.sqlstate, e.message))
+    }
+
+    /// Execute on the pgvector-capable path and return the full result (rows and
+    /// columns), so a native-client nearest query can be asserted (020 T097).
+    /// Falls through to the ordinary SQL path for a non-vector statement.
+    pub fn exec_sql_vector(
+        &self,
+        namespace: &str,
+        session: &str,
+        sql: &str,
+    ) -> Result<ExecResult, (String, String)> {
+        sql::execute_sql_vector(
+            self.profile,
+            &self.catalog,
+            namespace,
+            session,
+            sql,
+            spacestorage_query::CancelToken::new(),
+            &self.limit_services.limits(),
+            self.tenancy.as_ref(),
+            None,
+            self.vector.as_ref(),
+        )
+        .map_err(|e| (e.sqlstate, e.message))
     }
 }
 

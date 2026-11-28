@@ -3,7 +3,7 @@
 //! Storage primitives (`memtable`, `sstable`, `wal`, `append_segment`) and layout
 //! `lsm_tree` remain **not creatable** ([type-inventory.md](../../specs/003-type-system/contracts/type-inventory.md)).
 
-use crate::descriptor::{Kind, Level, TypeDescriptor};
+use crate::descriptor::{AnnDescriptor, Kind, Level, TypeDescriptor};
 use crate::error::TypeError;
 use crate::ident::{new_container_id, ContainerId, ContainerName, NamespaceName};
 use crate::definition::StorageModeChoice;
@@ -70,6 +70,7 @@ pub fn l0_descriptor(name: &str) -> Option<TypeDescriptor> {
             operations,
             standard_error,
             canonical_version: 1,
+            ann: ann_descriptor_for(name),
         })
     } else if is_l0_not_creatable(name) {
         Some(TypeDescriptor {
@@ -88,9 +89,47 @@ pub fn l0_descriptor(name: &str) -> Option<TypeDescriptor> {
             operations: Vec::new(),
             standard_error: None,
             canonical_version: 1,
+            ann: None,
         })
     } else {
         None
+    }
+}
+
+/// Additive ANN capability descriptor for the vector L0 primitives (020
+/// FR-008/FR-041/FR-043). The top-level `operations` field stays empty so no
+/// baseline descriptor is mutated (the `017` extension-isolation proof relies on
+/// this); the ANN operation set lives in the `ann` descriptor instead.
+fn ann_descriptor_for(name: &str) -> Option<AnnDescriptor> {
+    match name {
+        "vector" => Some(AnnDescriptor {
+            kind: "vector",
+            operations: vec!["encode", "decode", "metric"],
+            params: vec!["dims", "metric", "datatype"],
+        }),
+        "kd_tree" => Some(AnnDescriptor {
+            kind: "kd_tree",
+            operations: vec!["build", "search", "insert"],
+            params: vec!["bucket_size"],
+        }),
+        "hnsw" => Some(AnnDescriptor {
+            kind: "hnsw",
+            operations: vec!["build", "search", "insert"],
+            params: vec![
+                "m",
+                "ef_construct",
+                "full_scan_threshold",
+                "max_indexing_threads",
+                "on_disk",
+                "payload_m",
+            ],
+        }),
+        "scann" => Some(AnnDescriptor {
+            kind: "scann",
+            operations: vec!["build", "search"],
+            params: vec!["num_leaves", "num_leaves_to_search", "reorder_k"],
+        }),
+        _ => None,
     }
 }
 

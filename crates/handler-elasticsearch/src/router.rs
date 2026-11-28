@@ -126,6 +126,10 @@ pub fn route(session: &mut SessionState, req: &HttpRequest) -> EsReply {
             let (verb, needle) = classify_search(&req.body, req.query.as_deref());
             dispatch(session, &verb, &[index, needle.as_str()])
         }
+        ("POST", [index, "_knn_search"]) | ("GET", [index, "_knn_search"]) => {
+            let body = std::str::from_utf8(&req.body).unwrap_or("{}");
+            dispatch(session, "KNN_SEARCH", &[index, body])
+        }
         ("PUT", ["_ilm", ..]) | ("POST", ["_ilm", ..]) => dispatch(session, "ILM", &[]),
         ("PUT", ["_ingest", ..]) | ("POST", ["_ingest", ..]) => dispatch(session, "INGEST", &[]),
         ("PUT", ["_ml", ..]) | ("POST", ["_ml", ..]) | ("PUT", ["_xpack", "ml", ..])
@@ -150,6 +154,14 @@ fn classify_search(body: &[u8], query: Option<&str>) -> (String, String) {
             Ok(v) => v,
             Err(_) => return must_not_search_verb(),
         };
+
+        // A top-level `knn` clause is the vector `knn` op (020 US5; FR-130).
+        if v.get("knn").is_some() {
+            return (
+                "KNN_SEARCH".into(),
+                std::str::from_utf8(body).unwrap_or("{}").to_string(),
+            );
+        }
 
         if v.get("query").is_some() && classify_query(&v).is_none() {
             return must_not_search_verb();

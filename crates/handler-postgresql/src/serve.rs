@@ -5,7 +5,7 @@ use crate::auth::{ScramExchange, UserStore, begin_scram, finish_scram, refuse_da
 use crate::cancel_registry;
 use crate::sql::{
     ExecResult, NamespaceCommand, SharedCatalog, drop_session_portals, execute_sql,
-    execute_sql_cancel_tenancy, parse_namespace_command,
+    execute_sql_vector, parse_namespace_command,
 };
 use crate::wire::{
     FEATURE_NOT_SUPPORTED, FrontendMessage, try_read_message, try_read_startup, write_auth_ok,
@@ -85,6 +85,7 @@ pub async fn serve<S>(
     limit_services: LimitServices,
     namespace_control: Arc<dyn NamespaceControl>,
     tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
+    vector: Option<spacestorage_query::capability::SharedVectorCapability>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -340,6 +341,7 @@ pub async fn serve<S>(
                         &limit_services,
                         &namespace_control,
                         tenancy.as_ref(),
+                        vector.as_ref(),
                         msg,
                     )
                     .await
@@ -389,6 +391,7 @@ async fn handle_msg<S>(
     limit_services: &LimitServices,
     namespace_control: &Arc<dyn NamespaceControl>,
     tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
+    vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
     msg: FrontendMessage,
 ) -> Result<(), ()>
 where
@@ -421,6 +424,7 @@ where
                     &stmt,
                     &limits,
                     tenancy,
+                    vector,
                     Some(&session.login),
                 );
             }
@@ -503,6 +507,7 @@ where
                     &sql,
                     &limits,
                     tenancy,
+                    vector,
                     Some(&session.login),
                 );
             }
@@ -558,6 +563,7 @@ async fn render_namespace_command(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_exec(
     out: &mut BytesMut,
     catalog: &SharedCatalog,
@@ -568,9 +574,10 @@ fn render_exec(
     sql: &str,
     limits: &spacestorage_compat::Limits,
     tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
+    vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
     principal: Option<&str>,
 ) {
-    match execute_sql_cancel_tenancy(
+    match execute_sql_vector(
         profile,
         catalog,
         namespace,
@@ -580,6 +587,7 @@ fn render_exec(
         limits,
         tenancy,
         principal,
+        vector,
     ) {
         Ok(res) => write_result(out, &res),
         Err(e) => write_error(out, &e.sqlstate, &e.message),

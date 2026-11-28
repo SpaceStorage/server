@@ -1,5 +1,10 @@
 pub mod s3_live;
 
+/// 020 vector engine: shared live harness (catalog, fixture upsert, brute-force
+/// ground truth) used by every `vector_*` conformance module (T024).
+#[cfg(feature = "complete-product")]
+pub mod vector_live;
+
 /// `017` T013: multi-connection in-process harness for the complete-product
 /// Redis dialect. Serves the real `RedisHandler` on an ephemeral loopback port
 /// over the shared `ContainerCatalog`, so an unmodified stock Redis client can

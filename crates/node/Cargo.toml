@@ -40,6 +40,8 @@ spacestorage-query = { path = "../query", features = ["query-distributed"] }
 spacestorage-controlplane = { path = "../controlplane" }
 spacestorage-placement = { path = "../placement" }
 spacestorage-tenancy = { path = "../tenancy" }
+# 020 T108: the shared vector engine injected into the ES/Redis/PostgreSQL sessions.
+spacestorage-vector = { path = "../vector" }
 tokio = { workspace = true }
 uuid = { workspace = true }
 axum = { workspace = true }

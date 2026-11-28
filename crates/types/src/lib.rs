@@ -4,6 +4,7 @@
 //! and named CDC (intent 16 later-not-first).
 
 pub mod ack;
+pub mod canonical;
 pub mod catalog;
 pub mod cdc;
 pub mod composition;
@@ -14,6 +15,7 @@ pub mod ident;
 pub mod l0;
 pub mod schema;
 pub mod validate;
+pub mod vector_inventory;
 
 pub use ack::{AckKind, WriteAck};
 pub use catalog::{
@@ -28,14 +30,29 @@ pub use definition::{
     ContainerDefinition, EncryptionAlgorithm, EncryptionDeclaration, EncryptionScope,
     StorageModeChoice,
 };
-pub use descriptor::{Kind, Level, ProductVersion, TypeDescriptor};
+pub use descriptor::{
+    AnnDescriptor, CostClass, Kind, Level, OpKind, OperationSpec, Ordering, ProductVersion,
+    TypeDescriptor, VECTOR_OPERATIONS, VECTOR_OPERATION_SPECS, vector_operation_spec,
+};
 pub use error::TypeError;
 pub use ident::{new_container_id, ContainerId, ContainerName, NamespaceName};
 pub use l0::{
     HyperLogLog, L0Catalog, L0Container, L0ContainerSummary, L0CreateRequest, L0_CREATABLE,
     L0_NOT_CREATABLE,
 };
-pub use schema::{ContainerSchema, Field, ValueDomain};
+pub use schema::{
+    ContainerSchema, Field, ScoreOrder, ValueDomain, VectorDatatype, VectorMetric,
+    VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, validate_vector_field,
+};
+pub use canonical::{
+    vector_accepts_version, vector_canonical_kind, CanonicalKind, CANONICAL_ENVELOPE_KEYS,
+    VECTOR_CANONICAL_KINDS,
+};
+pub use vector_inventory::{
+    VectorRegistry, VECTOR_COLLECTION_TYPE, VECTOR_DATATYPES, VECTOR_METRICS,
+    VECTOR_OPTIMIZER_KNOBS, VECTOR_PAYLOAD_INDEX_KINDS, VECTOR_QUANTIZATION_MODES,
+    VECTOR_QUERY_OPERATIONS, VECTOR_SEARCH_TYPE,
+};
 pub use validate::{
     refuse_inplace_codec_rewrite, refuse_inplace_key_rewrite, refuse_inplace_reencode_existing,
     validate_definition, validate_schema_alter,
@@ -48,6 +65,9 @@ pub enum L3Model {
     DocumentStore,
     /// Complete-product byte-object bucket (`019`). Not in the first-binary creatable set.
     ObjectCollection,
+    /// Complete-product vector collection (`020`). L2 abstraction whose content
+    /// model is the `vector_search` L3 storage model. Not first-binary.
+    VectorCollection,
 }
 
 impl L3Model {
@@ -57,6 +77,7 @@ impl L3Model {
             Self::RelationalTable => "relational_table",
             Self::DocumentStore => "document_store",
             Self::ObjectCollection => "object_collection",
+            Self::VectorCollection => "vector_collection",
         }
     }
 
@@ -66,6 +87,7 @@ impl L3Model {
             Self::RelationalTable => "Relational Table",
             Self::DocumentStore => "Document Store",
             Self::ObjectCollection => "Object Collection",
+            Self::VectorCollection => "Vector Collection",
         }
     }
 
@@ -88,6 +110,7 @@ impl L3Model {
             "relational_table" | "Relational Table" => Some(Self::RelationalTable),
             "document_store" | "Document Store" => Some(Self::DocumentStore),
             "object_collection" | "Object Collection" => Some(Self::ObjectCollection),
+            "vector_collection" | "Vector Collection" => Some(Self::VectorCollection),
             _ => None,
         }
     }

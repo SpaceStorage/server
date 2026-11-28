@@ -61,6 +61,8 @@ bytes = { workspace = true }
 [dev-dependencies]
 spacestorage-release-profile = { path = "../release-profile" }
 spacestorage-types = { path = "../types" }
+# 020 vector engine: the in-process engine used by the `vector_*` conformance suite.
+spacestorage-vector = { path = "../vector" }
 # `017` stock Redis client for the complete-product dialect conformance suite (R14).
 redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
 # `017` US3: `StreamExt` for the stock `PubSub::on_message()` stream.

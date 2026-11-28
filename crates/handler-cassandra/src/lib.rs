@@ -4,9 +4,11 @@ mod cql;
 mod dispatch;
 mod frame;
 mod handler;
+mod vector;
 
 pub use dispatch::{CassandraReply, SessionState, dispatch};
 pub use handler::CassandraHandler;
+pub use vector::emit_vector_type_op;
 
 /// CQL native frame codec (integration / wire conformance tests).
 #[doc(hidden)]

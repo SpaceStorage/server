@@ -105,3 +105,41 @@ pub mod elasticsearch;
 pub mod s3;
 pub mod syslog;
 pub mod webdav;
+
+#[cfg(test)]
+mod vector_wiring_tests {
+    use std::sync::{Arc, RwLock};
+
+    use spacestorage_query::capability::SharedVectorCapability;
+    use spacestorage_types::ContainerCatalog;
+
+    use super::{elasticsearch, postgresql, redis};
+
+    /// 020 T108 (FR-133): the node constructs **one** vector engine and injects
+    /// the very same handle into every protocol session, so a collection created
+    /// in one dialect is reachable in all four.
+    #[test]
+    fn node_injects_one_shared_vector_engine_into_every_dialect() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let engine: SharedVectorCapability = Arc::new(spacestorage_vector::VectorEngine::new());
+
+        let pg = postgresql::PostgresqlPortHandler::new(Arc::clone(&cat))
+            .with_vector(Arc::clone(&engine));
+        let rd =
+            redis::RedisPortHandler::new(Arc::clone(&cat)).with_vector(Arc::clone(&engine));
+        let es = elasticsearch::ElasticsearchPortHandler::new(Arc::clone(&cat))
+            .with_vector(Arc::clone(&engine));
+
+        for (name, wired) in [
+            ("postgresql", pg.wired_vector()),
+            ("redis", rd.wired_vector()),
+            ("elasticsearch", es.wired_vector()),
+        ] {
+            let wired = wired.unwrap_or_else(|| panic!("{name} has no wired vector engine"));
+            assert!(
+                Arc::ptr_eq(wired, &engine),
+                "{name} must share the node's single vector engine"
+            );
+        }
+    }
+}

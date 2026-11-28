@@ -33,6 +33,23 @@ impl ElasticsearchPortHandler {
     ) -> Self {
         speak(ElasticsearchHandler::with_limits(catalog, limit_services).with_tenancy(tenancy))
     }
+
+    /// 020 T108: wire the shared vector engine so `_knn_search` is reachable.
+    pub fn with_vector(
+        mut self,
+        vector: spacestorage_query::capability::SharedVectorCapability,
+    ) -> Self {
+        self.inner = self.inner.with_vector(vector);
+        self
+    }
+
+    /// Test-only: the wired capability, to assert the shared-engine injection.
+    #[cfg(test)]
+    pub(crate) fn wired_vector(
+        &self,
+    ) -> Option<&spacestorage_query::capability::SharedVectorCapability> {
+        self.inner.vector.as_ref()
+    }
 }
 
 fn speak(mut inner: ElasticsearchHandler) -> ElasticsearchPortHandler {

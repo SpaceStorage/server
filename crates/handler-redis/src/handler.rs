@@ -53,6 +53,9 @@ pub struct RedisHandler {
     /// Node facts for `INFO` (`017` US4). The default standalone provider omits
     /// facts the handler cannot see; the running node injects real facts.
     pub node_info: Arc<dyn spacestorage_protocol_core::NodeInfoProvider>,
+    /// Wired vector capability (020 T108); `None` before the complete-product
+    /// vector wiring, so `SS.*` is refused naming the dialect and the element.
+    pub vector: Option<spacestorage_query::capability::SharedVectorCapability>,
 }
 
 impl RedisHandler {
@@ -82,7 +85,18 @@ impl RedisHandler {
             stats: Arc::new(RedisStats::new()),
             max_block: None,
             node_info: Arc::new(spacestorage_protocol_core::StandaloneNodeInfo::new()),
+            vector: None,
         }
+    }
+
+    /// Wire a shared vector capability into every connection of this handler
+    /// (020 T108).
+    pub fn with_vector(
+        mut self,
+        vector: spacestorage_query::capability::SharedVectorCapability,
+    ) -> Self {
+        self.vector = Some(vector);
+        self
     }
 
     /// `017` T038: inject the node's `controlplane`-backed leadership-lease
@@ -184,6 +198,7 @@ impl RedisHandler {
             node_info: Arc::clone(&self.node_info),
             max_block: self.max_block,
             client_name: None,
+            vector: self.vector.clone(),
         };
 
         let mut buf = BytesMut::from(peeked.as_slice());

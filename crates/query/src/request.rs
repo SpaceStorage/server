@@ -138,4 +138,23 @@ pub enum LogicalRequest {
         map_expr: String,
         reduce_expr: String,
     },
+    /// Vector `knn`/`nearest` search over one named vector (020 T021). `args` is
+    /// the canonical `vector_search/knn_args` JSON payload.
+    Knn {
+        container: ContainerRef,
+        args: String,
+    },
+    /// Vector `filtered_knn` search with a payload filter (020 T021).
+    FilteredKnn {
+        container: ContainerRef,
+        args: String,
+    },
+    /// A vector Query-API request (scroll/count/retrieve/facet/recommend/…);
+    /// `op` names the operation and `args` is the canonical args payload
+    /// (020 T021).
+    VectorQuery {
+        container: ContainerRef,
+        op: String,
+        args: String,
+    },
 }

@@ -179,6 +179,8 @@ pub enum ResourceGroup {
     Bitmap,
     PubSub,
     Transaction,
+    /// 020 US5: the `SS.*` vector family.
+    Vector,
 }
 
 /// One complete-product Redis capability-table row (`017`).
@@ -402,6 +404,21 @@ pub const REDIS_CAPABILITY_TABLE: &[CapabilityCommand] = &[
     CapabilityCommand { name: "DISCARD", group: ResourceGroup::Transaction, profile: CP, options: &[] },
     CapabilityCommand { name: "WATCH", group: ResourceGroup::Transaction, profile: CP, options: &[] },
     CapabilityCommand { name: "UNWATCH", group: ResourceGroup::Transaction, profile: CP, options: &[] },
+    // ---- R11: Vector (`SS.*`, 020 US5; FR-130) ---- additive, does not touch `017`.
+    CapabilityCommand { name: "SS.CREATE", group: ResourceGroup::Vector, profile: CP, options: &[] },
+    CapabilityCommand { name: "SS.UPSERT", group: ResourceGroup::Vector, profile: CP, options: &["WITHPAYLOAD"] },
+    CapabilityCommand { name: "SS.ADD", group: ResourceGroup::Vector, profile: CP, options: &["WITHPAYLOAD"] },
+    CapabilityCommand { name: "SS.SEARCH", group: ResourceGroup::Vector, profile: CP, options: &["LIMIT", "WITHPAYLOAD", "WITHVECTOR", "FILTER", "EXACT", "EF", "QUORUM", "TIMEOUT"] },
+    CapabilityCommand { name: "SS.KNN", group: ResourceGroup::Vector, profile: CP, options: &["LIMIT", "WITHPAYLOAD", "WITHVECTOR", "FILTER", "EXACT", "EF", "QUORUM", "TIMEOUT"] },
+    CapabilityCommand { name: "SS.GET", group: ResourceGroup::Vector, profile: CP, options: &["WITHPAYLOAD", "WITHVECTOR"] },
+    CapabilityCommand { name: "SS.DELETE", group: ResourceGroup::Vector, profile: CP, options: &[] },
+    CapabilityCommand { name: "SS.DEL", group: ResourceGroup::Vector, profile: CP, options: &[] },
+    CapabilityCommand { name: "SS.SCROLL", group: ResourceGroup::Vector, profile: CP, options: &["LIMIT", "OFFSET"] },
+    CapabilityCommand { name: "SS.COUNT", group: ResourceGroup::Vector, profile: CP, options: &[] },
+    CapabilityCommand { name: "SS.INFO", group: ResourceGroup::Vector, profile: CP, options: &[] },
+    CapabilityCommand { name: "SS.DESCRIBE", group: ResourceGroup::Vector, profile: CP, options: &[] },
+    CapabilityCommand { name: "SS.ALIAS", group: ResourceGroup::Vector, profile: CP, options: &["REPOINT"] },
+    CapabilityCommand { name: "SS.DROP", group: ResourceGroup::Vector, profile: CP, options: &[] },
 ];
 
 /// The always-`MustNot` closed not-supported list (canonical
@@ -517,6 +534,13 @@ fn classify_elasticsearch(profile: DialectProfile, v: &str) -> ClassifyOutcome {
                 ClassifyOutcome::Must
             } else {
                 ClassifyOutcome::MustNot(CompatError::AggNotInProfile)
+            }
+        }
+        "KNN_SEARCH" | "KNN" => {
+            if matches!(profile, DialectProfile::CompleteProduct) {
+                ClassifyOutcome::Must
+            } else {
+                ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
             }
         }
         "ILM" | "INGEST" | "ML" | "CCR" | "SCRIPT" | "SIGNIFICANT_TERMS" | "COMPOSITE"

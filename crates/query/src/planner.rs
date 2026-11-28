@@ -23,6 +23,8 @@ pub enum EngineKind {
     Explain,
     Txn,
     Job,
+    /// Index-backed ANN vector read (020 T022).
+    Ann,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +82,28 @@ pub fn refuse_unsupported(container: &str, ty: &str, op: &str) -> Result<(), Exe
             op: op.into(),
         })
     }
+}
+
+/// Planner-facing capability metadata for a registered vector op (020 T022;
+/// FR-006). Surfaces each op's ordering/filtering/native guarantee (plus cost
+/// class) from its descriptor so the planner can pick an index-backed read —
+/// answered from metadata without reading data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorOpMeta {
+    pub ordering: spacestorage_types::descriptor::Ordering,
+    pub filtering: bool,
+    pub native: bool,
+    pub cost_class: spacestorage_types::descriptor::CostClass,
+}
+
+/// Look up a registered vector op's planner metadata by name (case-insensitive).
+pub fn vector_op_meta(op: &str) -> Option<VectorOpMeta> {
+    spacestorage_types::descriptor::vector_operation_spec(op).map(|spec| VectorOpMeta {
+        ordering: spec.ordering,
+        filtering: spec.filtering,
+        native: spec.native,
+        cost_class: spec.cost_class,
+    })
 }
 
 pub fn plan(
@@ -224,6 +248,21 @@ fn analyze(req: &LogicalRequest) -> Result<(Vec<String>, Vec<String>, Vec<Task>)
             tasks.push(spillable_task(EngineKind::Shuffle, 2 * 1024 * 1024));
             tasks.push(spillable_task(EngineKind::Reduce, 2 * 1024 * 1024));
         }
+        LogicalRequest::Knn { container, .. } => {
+            containers.push(container.clone());
+            ops.push("knn".into());
+            tasks.push(simple(EngineKind::Ann));
+        }
+        LogicalRequest::FilteredKnn { container, .. } => {
+            containers.push(container.clone());
+            ops.push("filtered_knn".into());
+            tasks.push(simple(EngineKind::Ann));
+        }
+        LogicalRequest::VectorQuery { container, op, .. } => {
+            containers.push(container.clone());
+            ops.push(op.clone());
+            tasks.push(simple(EngineKind::Ann));
+        }
     }
     Ok((containers, ops, tasks))
 }
@@ -295,5 +334,48 @@ mod tests {
         assert!(pp.tasks.iter().any(|t| t.engine == EngineKind::Explain));
         let text = explain_text(&lp, &pp);
         assert!(text.contains("Scan") || text.contains("t"));
+    }
+
+    /// T022 (FR-006): the planner surfaces each vector op's
+    /// ordering/filtering/native from its descriptor, without reading data.
+    #[test]
+    fn vector_op_meta_surfaces_ordering_filtering_native() {
+        use spacestorage_types::descriptor::{CostClass, Ordering};
+        let nearest = vector_op_meta("nearest").expect("nearest meta");
+        assert_eq!(nearest.ordering, Ordering::ByScore);
+        assert!(!nearest.filtering);
+        assert!(nearest.native);
+        assert_eq!(nearest.cost_class, CostClass::Ann);
+
+        assert!(vector_op_meta("filtered_knn").unwrap().filtering);
+        assert!(vector_op_meta("KNN").unwrap().native);
+        assert!(vector_op_meta("not_an_op").is_none());
+    }
+
+    /// T022: a vector read plans as an index-backed `Ann` task.
+    #[test]
+    fn vector_request_plans_as_ann_task() {
+        let (lp, pp) = plan(
+            LogicalRequest::Knn {
+                container: "embeddings".into(),
+                args: "{}".into(),
+            },
+            QueryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(lp.containers, vec!["embeddings"]);
+        assert_eq!(lp.ops, vec!["knn"]);
+        assert!(pp.tasks.iter().any(|t| t.engine == EngineKind::Ann));
+
+        let (lp, _) = plan(
+            LogicalRequest::VectorQuery {
+                container: "embeddings".into(),
+                op: "facet".into(),
+                args: "{}".into(),
+            },
+            QueryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(lp.ops, vec!["facet"]);
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::admission::{AdmissionController, AdmissionLimits};
 use crate::cancel::{CancelToken, check_deadline};
+use crate::capability::SharedVectorCapability;
 use crate::catalog_exec::{
     QueryResult, SharedCatalog, copy_in, copy_out, ensure_container, execute_adhoc_sql, key_delete,
     key_get, key_scan, object_delete, object_get, object_put, object_scan,
@@ -76,6 +77,9 @@ pub struct PlannerEngine {
     /// When false, BEGIN/COPY/distributed engines refuse (first-binary / HC dialect).
     distributed: bool,
     tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
+    /// Optional wired vector capability (020 T021). `None` on the baseline engine,
+    /// so a registered vector op with no capability wired still refuses explicitly.
+    vector: Option<SharedVectorCapability>,
 }
 
 impl PlannerEngine {
@@ -105,11 +109,19 @@ impl PlannerEngine {
             shuffle: crate::engines::shuffle::ShuffleTransport::new(),
             distributed,
             tenancy: None,
+            vector: None,
         }
     }
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
         self.tenancy = Some(tenancy);
+        self
+    }
+
+    /// Wire the vector capability (020 T021). Without it, a registered vector op
+    /// is refused as [`ExecError::NotSupportedByType`].
+    pub fn with_vector_capability(mut self, vector: SharedVectorCapability) -> Self {
+        self.vector = Some(vector);
         self
     }
 
@@ -627,7 +639,7 @@ impl PlannerEngine {
                         &format!("DROP TABLE IF EXISTS {container}"),
                     )
                 } else {
-                    Err(ExecError::NotSupported(format!("type_op:{op}")))
+                    self.dispatch_catalog_type_op(namespace, &container, &op)
                 }
             }
             LogicalRequest::Object {
@@ -699,7 +711,110 @@ impl PlannerEngine {
                 }
                 Ok(last)
             }
+            LogicalRequest::Knn { container, args } => {
+                self.dispatch_vector_op(namespace, &container, "knn", &args)
+            }
+            LogicalRequest::FilteredKnn { container, args } => {
+                self.dispatch_vector_op(namespace, &container, "filtered_knn", &args)
+            }
+            LogicalRequest::VectorQuery {
+                container,
+                op,
+                args,
+            } => self.dispatch_vector_op(namespace, &container, &op, &args),
             other => Err(ExecError::NotSupported(format!("{other:?}"))),
+        }
+    }
+
+    /// Catalog-driven capability dispatch for a bare `TypeOp` (020 T021; FR-010).
+    ///
+    /// For a container whose registered operation set is non-empty (e.g.
+    /// `vector_collection`) an op in the set is handed to the wired
+    /// [`SharedVectorCapability`]; an op **not** in the set — or a registered op
+    /// with no capability wired yet — is refused as
+    /// [`ExecError::NotSupportedByType`] naming the type and op. A type with no
+    /// registered op set (or an unknown container) keeps the historical
+    /// `NotSupported("type_op:{op}")` behaviour so the baseline extension path
+    /// (`017`/ES/PG/first-binary) is unchanged.
+    fn dispatch_catalog_type_op(
+        &self,
+        namespace: &str,
+        container: &str,
+        op: &str,
+    ) -> Result<QueryResult, ExecError> {
+        let resolved = {
+            let cat = self.catalog.read().expect("catalog");
+            cat.describe(namespace, container).ok().map(|c| {
+                let ty = c.model.machine_name().to_string();
+                let ops = cat
+                    .types
+                    .get(&ty)
+                    .map(|d| d.operations.clone())
+                    .unwrap_or_default();
+                (ty, ops)
+            })
+        };
+        let Some((ty, ops)) = resolved else {
+            return Err(ExecError::NotSupported(format!("type_op:{op}")));
+        };
+        if ops.is_empty() {
+            return Err(ExecError::NotSupported(format!("type_op:{op}")));
+        }
+        if !ops.iter().any(|o| o.eq_ignore_ascii_case(op)) {
+            return Err(ExecError::NotSupportedByType {
+                ty,
+                op: op.into(),
+            });
+        }
+        match &self.vector {
+            Some(vector) if vector.supports(&ty, op) => {
+                vector.dispatch(namespace, container, &ty, op, "")
+            }
+            _ => Err(ExecError::NotSupportedByType {
+                ty,
+                op: op.into(),
+            }),
+        }
+    }
+
+    /// Dispatch a `Knn`/`FilteredKnn`/`VectorQuery` request (020 T021). The op
+    /// must be registered on the container's type; otherwise it is refused as
+    /// `NotSupportedByType` naming the type and op.
+    fn dispatch_vector_op(
+        &self,
+        namespace: &str,
+        container: &str,
+        op: &str,
+        args: &str,
+    ) -> Result<QueryResult, ExecError> {
+        let ty = {
+            let cat = self.catalog.read().expect("catalog");
+            match cat.describe(namespace, container) {
+                Ok(c) => c.model.machine_name().to_string(),
+                Err(e) => return Err(ExecError::Msg(e.to_string())),
+            }
+        };
+        let registered = {
+            let cat = self.catalog.read().expect("catalog");
+            cat.types
+                .get(&ty)
+                .map(|d| d.operations.iter().any(|o| o.eq_ignore_ascii_case(op)))
+                .unwrap_or(false)
+        };
+        if !registered {
+            return Err(ExecError::NotSupportedByType {
+                ty,
+                op: op.into(),
+            });
+        }
+        match &self.vector {
+            Some(vector) if vector.supports(&ty, op) => {
+                vector.dispatch(namespace, container, &ty, op, args)
+            }
+            _ => Err(ExecError::NotSupportedByType {
+                ty,
+                op: op.into(),
+            }),
         }
     }
 }
@@ -1329,5 +1444,189 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("feature_not_supported: COPY"));
+    }
+
+    // ---- T012: catalog-driven capability dispatch (020 FR-010) ----
+
+    use crate::capability::VectorCapability;
+    use spacestorage_types::{L3Model, StorageModeChoice, TypeCatalog};
+
+    struct MockVector;
+
+    impl VectorCapability for MockVector {
+        fn supports(&self, type_name: &str, op: &str) -> bool {
+            type_name == "vector_collection"
+                && ["nearest", "filtered_knn", "knn"]
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(op))
+        }
+
+        fn dispatch(
+            &self,
+            _namespace: &str,
+            container: &str,
+            _type_name: &str,
+            op: &str,
+            args: &str,
+        ) -> Result<QueryResult, ExecError> {
+            Ok(QueryResult {
+                tag: format!("vector:{op}:{container}:{args}"),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// A catalog with a registered `vector_collection` container.
+    fn vector_catalog() -> Arc<RwLock<ContainerCatalog>> {
+        let mut cat = ContainerCatalog::new();
+        cat.types = TypeCatalog::complete_product();
+        cat.create(
+            "ns",
+            "embeddings",
+            L3Model::VectorCollection,
+            false,
+            None,
+            StorageModeChoice::Persistent,
+        )
+        .unwrap();
+        Arc::new(RwLock::new(cat))
+    }
+
+    fn kv_catalog() -> Arc<RwLock<ContainerCatalog>> {
+        let mut cat = ContainerCatalog::new();
+        cat.create(
+            "ns",
+            "kv",
+            L3Model::KvStore,
+            false,
+            None,
+            StorageModeChoice::Persistent,
+        )
+        .unwrap();
+        Arc::new(RwLock::new(cat))
+    }
+
+    fn run(eng: &PlannerEngine, request: LogicalRequest) -> Result<QueryResult, ExecError> {
+        eng.execute_blocking(
+            "ns",
+            "s",
+            "generic",
+            request,
+            QueryOptions::default(),
+            CancelToken::new(),
+        )
+    }
+
+    /// An op in a vector type's registered operation set dispatches to the wired
+    /// capability (T012).
+    #[test]
+    fn registered_vector_op_dispatches() {
+        let eng = PlannerEngine::new(vector_catalog()).with_vector_capability(Arc::new(MockVector));
+        let out = run(
+            &eng,
+            LogicalRequest::TypeOp {
+                container: "embeddings".into(),
+                op: "nearest".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.tag, "vector:nearest:embeddings:");
+
+        // The typed IR variants dispatch too.
+        let out = run(
+            &eng,
+            LogicalRequest::Knn {
+                container: "embeddings".into(),
+                args: "{\"limit\":3}".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.tag, "vector:knn:embeddings:{\"limit\":3}");
+
+        let out = run(
+            &eng,
+            LogicalRequest::FilteredKnn {
+                container: "embeddings".into(),
+                args: "{}".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.tag, "vector:filtered_knn:embeddings:{}");
+    }
+
+    /// An op not in the set is refused as `NotSupportedByType` naming both
+    /// (T012).
+    #[test]
+    fn unregistered_op_refused_naming_type_and_op() {
+        let eng = PlannerEngine::new(vector_catalog()).with_vector_capability(Arc::new(MockVector));
+        let err = run(
+            &eng,
+            LogicalRequest::TypeOp {
+                container: "embeddings".into(),
+                op: "listen".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            ExecError::NotSupportedByType { ty, op }
+                if ty == "vector_collection" && op == "listen"
+        ));
+        assert_eq!(err.code(), "not_supported_by_type");
+        let msg = err.to_string();
+        assert!(msg.contains("vector_collection") && msg.contains("listen"), "{msg}");
+    }
+
+    /// A registered op with no capability wired still refuses explicitly (T012).
+    #[test]
+    fn registered_op_without_capability_refused() {
+        let eng = PlannerEngine::new(vector_catalog());
+        let err = run(
+            &eng,
+            LogicalRequest::TypeOp {
+                container: "embeddings".into(),
+                op: "nearest".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::NotSupportedByType { .. }));
+        assert_eq!(err.code(), "not_supported_by_type");
+    }
+
+    /// The typed IR variants also refuse unknown ops naming type + op (T012).
+    #[test]
+    fn vector_query_unknown_op_refused() {
+        let eng = PlannerEngine::new(vector_catalog()).with_vector_capability(Arc::new(MockVector));
+        let err = run(
+            &eng,
+            LogicalRequest::VectorQuery {
+                container: "embeddings".into(),
+                op: "teleport".into(),
+                args: "{}".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            ExecError::NotSupportedByType { ty, op }
+                if ty == "vector_collection" && op == "teleport"
+        ));
+    }
+
+    /// A baseline type with an empty op set keeps the historical catch-all so the
+    /// `017`/ES/PG/first-binary paths are unchanged (T012/T021).
+    #[test]
+    fn baseline_type_without_ops_keeps_historical_fallback() {
+        let eng = PlannerEngine::new(kv_catalog()).with_vector_capability(Arc::new(MockVector));
+        let err = run(
+            &eng,
+            LogicalRequest::TypeOp {
+                container: "kv".into(),
+                op: "totally_unknown".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "not_supported");
+        assert!(err.to_string().contains("type_op:totally_unknown"), "{err}");
     }
 }

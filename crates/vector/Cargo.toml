@@ -1,0 +1,44 @@
+[package]
+name = "spacestorage-vector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Vector engine — complete-product vector search behind the 003 abstract datatype interface (020)"
+publish = false
+
+[dependencies]
+# Sibling crates reused at the seam (plan §Project Structure; no parallel hierarchy).
+spacestorage-types = { path = "../types" }
+spacestorage-query = { path = "../query" }
+spacestorage-storage = { path = "../storage" }
+spacestorage-observability = { path = "../observability" }
+spacestorage-placement = { path = "../placement" }
+spacestorage-replication = { path = "../replication" }
+spacestorage-internode = { path = "../internode" }
+spacestorage-crypto = { path = "../crypto" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+bytes = { workspace = true }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+# Pure-Rust runtime deps (T002; constitution I; FR-041/FR-043/FR-064).
+getrandom = { workspace = true }
+uuid = { workspace = true }
+kiddo = { workspace = true }
+half = { workspace = true }
+roaring = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-normalization = { workspace = true }
+memmap2 = { workspace = true }
+
+[dev-dependencies]
+# Recall/recall oracles + property tests — dev-only, never runtime (T003; research R30; SC-005).
+instant-distance = { workspace = true }
+fast-hnsw = { workspace = true }
+vicinity = { workspace = true }
+proptest = { workspace = true }
+tempfile = { workspace = true }

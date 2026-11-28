@@ -42,6 +42,7 @@ pub fn l4_descriptor(name: &str) -> Option<TypeDescriptor> {
         operations: Vec::new(),
         standard_error: None,
         canonical_version: 1,
+        ann: None,
     })
 }
 

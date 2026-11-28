@@ -470,6 +470,37 @@ pub fn execute_sql_cancel_tenancy(
     }
 }
 
+/// Execute one SQL statement through the native pgvector surface when a vector
+/// capability is wired and the statement is a pgvector DDL/DML/SELECT; otherwise
+/// fall through to the ordinary SQL path (020 T104; FR-131/FR-134).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sql_vector(
+    profile: DialectProfile,
+    catalog: &SharedCatalog,
+    namespace: &str,
+    session: &str,
+    sql: &str,
+    cancel: CancelToken,
+    limits: &Limits,
+    tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
+    principal: Option<&str>,
+    vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
+) -> Result<ExecResult, ExecError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if let Some(cap) = vector {
+        if !trimmed.is_empty() && limits.check_query_text(trimmed.len() as u64).is_ok() {
+            if let Some(result) =
+                crate::vector::execute_vector_statement(catalog, namespace, trimmed, cap)
+            {
+                return result;
+            }
+        }
+    }
+    execute_sql_cancel_tenancy(
+        profile, catalog, namespace, session, sql, cancel, limits, tenancy, principal,
+    )
+}
+
 /// Drop all portals for a session (disconnect / force cancel).
 pub fn drop_session_portals(session: &str) {
     let engine =

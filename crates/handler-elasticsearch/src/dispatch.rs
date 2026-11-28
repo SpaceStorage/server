@@ -7,6 +7,8 @@ use spacestorage_compat::{
     classify_outcome, record_must_not, ClassifyOutcome, CompatError, DialectProfile, LimitServices,
     PrincipalHold, ProtocolId,
 };
+use spacestorage_protocol_core::{DialectElementRefusal, KnnArgs};
+use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_query::{
     AggFn, CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult,
 };
@@ -27,6 +29,10 @@ pub struct SessionState {
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     pub connection_quota: Option<spacestorage_tenancy::ConnectionQuotaHold>,
     pub principal: Option<String>,
+    /// Wired vector capability (020 US5). `None` in the first binary, so a kNN
+    /// request is refused naming the dialect and the element rather than
+    /// silently downgraded (FR-132).
+    pub vector: Option<SharedVectorCapability>,
 }
 
 impl SessionState {
@@ -40,7 +46,14 @@ impl SessionState {
             tenancy: None,
             connection_quota: None,
             principal: None,
+            vector: None,
         }
+    }
+
+    /// Wire a shared vector capability into the session (020 T108).
+    pub fn with_vector(mut self, vector: SharedVectorCapability) -> Self {
+        self.vector = Some(vector);
+        self
     }
 
     fn engine(&self) -> PlannerEngine {
@@ -49,6 +62,9 @@ impl SessionState {
             PlannerEngine::with_distributed(Arc::clone(&self.catalog), distributed);
         if let Some(t) = &self.tenancy {
             engine = engine.with_tenancy(Arc::clone(t));
+        }
+        if let Some(vector) = &self.vector {
+            engine = engine.with_vector_capability(Arc::clone(vector));
         }
         engine
     }
@@ -287,6 +303,11 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> EsRepl
                 Err(e) => e,
             }
         }
+        "KNN_SEARCH" => {
+            let index = args.first().copied().unwrap_or("docs");
+            let body = args.get(1).copied().unwrap_or("{}");
+            knn_search(session, index, body)
+        }
         other => refuse(
             other,
             CompatError::CompatMustNot {
@@ -295,6 +316,121 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> EsRepl
             },
         ),
     }
+}
+
+/// Refuse a kNN element with no ES wire form, naming the dialect and the element
+/// (FR-132) — never a silent downgrade or empty success.
+fn knn_refuse(element: &str) -> EsReply {
+    let refusal = DialectElementRefusal::new("elasticsearch", element);
+    error_reply(400, "illegal_argument_exception", &refusal.message())
+}
+
+/// Map an ES `_knn_search` / `_search {"knn": …}` body onto the vector `knn` op
+/// (`contracts/elasticsearch-knn.md`) and render an ES `hits` response.
+fn knn_search(session: &SessionState, index: &str, body: &str) -> EsReply {
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return knn_refuse(&format!("body: {e}")),
+    };
+    let knn = match parsed.get("knn") {
+        Some(k) if k.is_object() => k,
+        _ => return knn_refuse("knn"),
+    };
+    // A non-kNN clause alongside `knn` has no ES wire form here.
+    if parsed.get("aggs").is_some() || parsed.get("aggregations").is_some() {
+        return knn_refuse("aggs");
+    }
+    let name = match knn.get("field").and_then(Value::as_str) {
+        Some(n) => n,
+        None => return knn_refuse("knn.field"),
+    };
+    let query: Vec<f32> = match knn.get("query_vector").and_then(Value::as_array) {
+        Some(arr) => match arr
+            .iter()
+            .map(|v| v.as_f64().map(|f| f as f32))
+            .collect::<Option<Vec<f32>>>()
+        {
+            Some(q) => q,
+            None => return knn_refuse("knn.query_vector"),
+        },
+        None => return knn_refuse("knn.query_vector"),
+    };
+    let limit = knn
+        .get("k")
+        .or_else(|| knn.get("size"))
+        .and_then(Value::as_u64)
+        .unwrap_or(10) as usize;
+    if let Some(filter) = knn.get("filter") {
+        if filter.get("script").is_some() {
+            return knn_refuse("knn.filter.script");
+        }
+    }
+    let with_payload = parsed
+        .get("_source")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut args = KnnArgs::nearest(name, query, limit);
+    args.with_payload = with_payload;
+    if let Some(ef) = knn.get("num_candidates").and_then(Value::as_u64) {
+        args.hnsw_ef = Some(ef as u32);
+    }
+    if let Some(filter) = knn.get("filter") {
+        args.filter = Some(filter.clone());
+    }
+    let Some(cap) = session.vector.as_ref() else {
+        return knn_refuse("knn (no vector capability wired)");
+    };
+    let out = match cap.dispatch(
+        &session.namespace,
+        index,
+        "vector_collection",
+        "knn",
+        &args.to_canonical_string(),
+    ) {
+        Ok(o) => o,
+        Err(e) => return error_reply(400, "illegal_argument_exception", &e.to_string()),
+    };
+    render_knn_hits(index, &out, with_payload)
+}
+
+/// Render the canonical `vector_search/result` as the `002` ES response shape.
+fn render_knn_hits(index: &str, out: &QueryResult, with_payload: bool) -> EsReply {
+    let payloads: Vec<Value> = out
+        .blob
+        .as_ref()
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.get("$d").and_then(|d| d.get("results")).cloned())
+        .and_then(|r| r.as_array().cloned())
+        .unwrap_or_default();
+    let mut hits = Vec::new();
+    for (i, row) in out.rows.iter().enumerate() {
+        let id = row.first().and_then(|x| x.clone()).unwrap_or_default();
+        let score = row
+            .get(1)
+            .and_then(|x| x.clone())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let source = if with_payload {
+            payloads
+                .get(i)
+                .and_then(|r| r.get("payload").cloned())
+                .unwrap_or_else(|| json!({}))
+        } else {
+            Value::Null
+        };
+        hits.push(json!({
+            "_index": index,
+            "_id": id,
+            "_score": score,
+            "_source": source,
+        }));
+    }
+    EsReply::Ok(json!({
+        "hits": {
+            "total": { "value": hits.len(), "relation": "eq" },
+            "hits": hits
+        }
+    }))
 }
 
 #[cfg(test)]

@@ -268,6 +268,11 @@ impl Node {
                     config.load().limits.limits.clone()
                 })
             };
+            // 020 T108: one shared vector engine, injected into every protocol
+            // session so a collection created in one dialect is reachable in all
+            // four (FR-133). It stays out of the first-binary release.
+            let vector: spacestorage_query::capability::SharedVectorCapability =
+                Arc::new(spacestorage_vector::VectorEngine::new());
             reg.register(Arc::new(
                 postgresql::PostgresqlPortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
@@ -275,7 +280,8 @@ impl Node {
                     limit_services.clone(),
                     Arc::clone(&node.controlplane),
                     Arc::clone(&node.tenancy),
-                ),
+                )
+                .with_vector(Arc::clone(&vector)),
             ))
             .unwrap();
             // `017` US4 T051/T054: real node facts for `INFO` and the configured
@@ -294,7 +300,8 @@ impl Node {
                     Arc::clone(&node.tenancy),
                 )
                 .with_node_info(redis_info)
-                .with_max_block(redis_max_block),
+                .with_max_block(redis_max_block)
+                .with_vector(Arc::clone(&vector)),
             ))
             .unwrap();
             reg.register(Arc::new(
@@ -311,7 +318,8 @@ impl Node {
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
                     Arc::clone(&node.tenancy),
-                ),
+                )
+                .with_vector(Arc::clone(&vector)),
             ))
             .unwrap();
             reg.register(Arc::new(

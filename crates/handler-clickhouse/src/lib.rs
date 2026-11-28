@@ -6,11 +6,13 @@ mod http;
 mod namespace_admin;
 mod native;
 mod sql;
+mod vector;
 
 pub use cityhash102::{city_hash128, clickhouse_block_checksum};
 pub use dispatch::{dispatch, ClickHouseReply, SessionState};
 pub use http::ClickHouseHttpHandler;
 pub use native::ClickHouseNativeHandler;
+pub use vector::emit_vector_type_op;
 
 pub const WIRE_VERSION_NATIVE: &str = "native";
 pub const WIRE_VERSION_HTTP: &str = "HTTP";

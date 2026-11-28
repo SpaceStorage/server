@@ -49,6 +49,12 @@ pub enum ExecError {
     },
     #[error("cyclic_composition")]
     CyclicComposition,
+    /// An operation not in a type's registered operation set, or an unknown
+    /// `TypeOp`, refused before touching data naming the type and operation
+    /// (020 FR-010 / `003` FR-041). The vector dispatch seam replaces the old
+    /// `TypeOp → NotSupported` catch-all with this named refusal.
+    #[error("not_supported_by_type{{type:{ty},op:{op}}}")]
+    NotSupportedByType { ty: String, op: String },
     #[error("{0}")]
     Msg(String),
 }
@@ -69,6 +75,7 @@ impl ExecError {
             Self::LimitExceeded(_) => "limit_exceeded",
             Self::UnsupportedByType { .. } => "unsupported_by_type",
             Self::CyclicComposition => "cyclic_composition",
+            Self::NotSupportedByType { .. } => "not_supported_by_type",
             Self::Msg(_) => "exec_error",
         }
     }

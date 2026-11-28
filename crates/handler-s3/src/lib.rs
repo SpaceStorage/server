@@ -10,6 +10,7 @@ mod multipart;
 mod router;
 mod sigv4;
 mod stream;
+mod vector;
 mod xml;
 
 pub use auth::{CredentialStore, S3Credential, check_session_token};
@@ -23,6 +24,7 @@ pub use sigv4::{
     sign_chunk, sign_presigned_query, sign_request,
 };
 pub use stream::CHUNK_WINDOW;
+pub use vector::emit_vector_type_op;
 
 pub const WIRE_VERSION: &str = "SigV4";
 pub const HANDLER_NAME: &str = "s3";

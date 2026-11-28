@@ -69,6 +69,24 @@ impl PostgresqlPortHandler {
             inner: PostgresqlHandler::with_release(catalog, users, builtin_release()),
         }
     }
+
+    /// 020 T108: wire the shared vector engine so the pgvector surface is
+    /// reachable through this session (FR-131).
+    pub fn with_vector(
+        mut self,
+        vector: spacestorage_query::capability::SharedVectorCapability,
+    ) -> Self {
+        self.inner = self.inner.with_vector(vector);
+        self
+    }
+
+    /// Test-only: the wired capability, to assert the shared-engine injection.
+    #[cfg(test)]
+    pub(crate) fn wired_vector(
+        &self,
+    ) -> Option<&spacestorage_query::capability::SharedVectorCapability> {
+        self.inner.vector.as_ref()
+    }
 }
 
 fn builtin_release() -> &'static str {

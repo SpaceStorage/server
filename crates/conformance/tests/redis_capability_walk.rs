@@ -316,6 +316,24 @@ fn extra_args(name: &str) -> Vec<&'static str> {
         "DISCARD" => vec![],
         "WATCH" => vec!["walk:seed"],
         "UNWATCH" => vec![],
+        // ---- R10: vector `SS.*` family (020 US5; T103/T107) ----
+        // The `redis-dialect` walk lab wires no vector capability, so each row
+        // reaches `ss::dispatch` and is refused there (a genuine protocol error,
+        // never the classifier fall-through this walk forbids).
+        "SS.CREATE" => vec!["walk:vc", "vv", "3", "cosine"],
+        "SS.UPSERT" => vec!["walk:vc", "p1", "[1,0,0]"],
+        "SS.ADD" => vec!["walk:vc", "p1", "[1,0,0]"],
+        "SS.SEARCH" => vec!["walk:vc", "vv", "[1,0,0]", "LIMIT", "1"],
+        "SS.KNN" => vec!["walk:vc", "vv", "[1,0,0]", "LIMIT", "1"],
+        "SS.GET" => vec!["walk:vc", "p1"],
+        "SS.DELETE" => vec!["walk:vc", "p1"],
+        "SS.DEL" => vec!["walk:vc", "p1"],
+        "SS.SCROLL" => vec!["walk:vc", "LIMIT", "1"],
+        "SS.COUNT" => vec!["walk:vc"],
+        "SS.INFO" => vec!["walk:vc"],
+        "SS.DESCRIBE" => vec!["walk:vc"],
+        "SS.ALIAS" => vec!["walk:valias", "walk:vc"],
+        "SS.DROP" => vec!["walk:vc"],
         other => panic!("no invocation mapped for capability row {other:?}"),
     }
 }
@@ -384,7 +402,7 @@ async fn capability_table_walk_reaches_every_row() {
         REDIS_CAPABILITY_TABLE.len(),
         "every capability row must be walked exactly once"
     );
-    assert_eq!(walked, 191, "capability table size (contracts/capability-table.md)");
+    assert_eq!(walked, 205, "capability table size (contracts/capability-table.md)");
 
     // The following rows were driven above; assert the real read-back round-trips
     // promised by SC-001 (0 failures).
@@ -455,7 +473,8 @@ fn capability_table_invocations_are_exhaustive() {
             row.name
         );
     }
-    // Table size is pinned by the contract (191 rows); the walk asserts the same
-    // value at runtime, this keeps the constant honest if the table changes.
-    assert_eq!(REDIS_CAPABILITY_TABLE.len(), 191);
+    // Table size is pinned by the contract (191 baseline + 14 vector `SS.*` = 205
+    // rows); the walk asserts the same value at runtime, this keeps the constant
+    // honest if the table changes.
+    assert_eq!(REDIS_CAPABILITY_TABLE.len(), 205);
 }

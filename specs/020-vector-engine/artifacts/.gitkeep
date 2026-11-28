@@ -1,0 +1,20 @@
+# Vector engine artifacts (020)
+
+Generated artifacts for the complete-product vector engine live here.
+
+## `vector-capability-table.{md,json}`
+
+- **Human-readable**: `vector-capability-table.md`
+- **Machine-readable**: `vector-capability-table.json`
+- **Generator entry**: `crates/vector/src/capability.rs` (`render_markdown`,
+  `render_json`; the artifact-producing command is wired at 020 T155).
+- **Source**: the spec capability table (`specs/020-vector-engine/spec.md`
+  §"Vector capability profile") plus conformance results.
+- **Statuses**: exactly two — `Supported` and `Out-of-scope-for-now`. No Preview
+  tier.
+- **Rule** (SC-010): each `Supported` row links its dedicated test module/case;
+  each `Out-of-scope-for-now` row links its probe. The table MUST match
+  implementation and test status at release tag.
+
+This `.gitkeep` reserves the directory; the generated files are produced by the
+T155 generator, never hand-edited.

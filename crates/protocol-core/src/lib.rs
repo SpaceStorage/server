@@ -13,6 +13,7 @@ pub mod options;
 pub mod session;
 pub mod signature;
 pub mod stats;
+pub mod vector;
 
 pub use errors::{MismatchRefusal, ProtocolCoreError};
 pub use handshake::{default_timeout, peek_signature};
@@ -22,4 +23,7 @@ pub use lease::{StreamLeaseError, StreamLeaseProvider};
 pub use session::{ClientSession, SessionCloseReason, SessionState};
 pub use signature::{
     detect_signature, expect_signature, ProtocolFamily, SignatureMatch, DEFAULT_HANDSHAKE_TIMEOUT,
+};
+pub use vector::{
+    lower_vector_typeop, DialectElementRefusal, KnnArgs, LoweredVectorOp, VectorTypeOp,
 };

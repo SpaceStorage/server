@@ -40,3 +40,20 @@ cargo test -p spacestorage-conformance --test release_profile_s3 --test handlers
 ### SC-007 peak RSS
 
 Objects larger than `CHUNK_WINDOW` (64 KiB) are stored and served as fixed windows. The handler must not assemble a second full-object buffer on that path. Process RSS still includes the in-memory catalog's chunk copies, so the suite asserts the **window proxy**: response bodies are HTTP-chunked and SHA256 matches, for two sizes both above the window. Concurrent workers: **N = 8**.
+
+## Vector capability table (`020`)
+
+The vector conformance suite (`vector_*` modules, `complete-product` feature) publishes the two-status capability table as committed artifacts:
+
+- `specs/020-vector-engine/artifacts/vector-capability-table.md` (human)
+- `specs/020-vector-engine/artifacts/vector-capability-table.json` (machine)
+
+The generator lives in `crates/vector/src/capability.rs` (`write_artifacts`). `vector_matrix_audit::capability_table_artifacts_match_the_generator` fails if the committed artifacts drift from a fresh render (SC-010); regenerate them with:
+
+```bash
+SPACESTORAGE_REGEN_ARTIFACTS=1 cargo test -p spacestorage-conformance \
+  --features complete-product --test vector_matrix_audit \
+  capability_table_artifacts_match_the_generator
+```
+
+**Release-tagging rule:** at a release tag the committed capability table MUST match implementation and test status for **100%** of listed capabilities — every Supported row links a live dedicated test module, every Out-of-scope row links a probe, and **0** Out-of-scope probes silently succeed. A mismatch is a defect (SC-010). The mandatory vector cases are live (real in-process `VectorEngine`), never mock-only, and the suite has **zero mandatory `#[ignore]`**.

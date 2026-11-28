@@ -40,8 +40,19 @@ impl TypeCatalog {
         t
     }
 
-    /// Complete-product catalog: first-binary L3 + creatable L0 + L4 compositions.
+    /// Complete-product catalog: baseline ([`Self::complete_product_base`]) plus
+    /// the 020 vector extension registered through the `003` extension path.
     pub fn complete_product() -> Self {
+        let mut t = Self::complete_product_base();
+        t.register_vector_extension();
+        t
+    }
+
+    /// The baseline catalog **before** any vector registration: first-binary L3 +
+    /// creatable L0 + non-creatable L0 + L4 compositions + `object_collection`.
+    /// The FR-154 baseline-preservation proof (020 T008/T150) is taken against
+    /// this set, so registration is provably additive.
+    pub fn complete_product_base() -> Self {
         let mut t = Self::first_binary();
         for name in crate::l0::L0_CREATABLE {
             if let Some(d) = crate::l0::l0_descriptor(name) {
@@ -63,6 +74,43 @@ impl TypeCatalog {
             TypeDescriptor::l3_model("object_collection", "Object Collection", false),
         );
         t
+    }
+
+    /// Register the 020 vector extension (`003` FR-045–FR-049). Additive: inserts
+    /// only the `vector_collection` (L2 Abstraction) and `vector_search` (L3
+    /// StorageModel) descriptors; every pre-existing descriptor and the baseline
+    /// type count are left unchanged (FR-154 / SC-008).
+    pub fn register_vector_extension(&mut self) {
+        self.types.insert(
+            crate::vector_inventory::VECTOR_COLLECTION_TYPE.into(),
+            crate::vector_inventory::vector_collection_descriptor(),
+        );
+        self.types.insert(
+            crate::vector_inventory::VECTOR_SEARCH_TYPE.into(),
+            crate::vector_inventory::vector_search_descriptor(),
+        );
+    }
+
+    /// Number of registered type descriptors (baseline count + any extensions).
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
+    /// Sorted list of registered type names (stable for baseline snapshots).
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.types.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// The vector extension's registered inventory (answered from metadata, no
+    /// data read; FR-006/FR-011).
+    pub fn vector_registry() -> crate::vector_inventory::VectorRegistry {
+        crate::vector_inventory::VectorRegistry::canonical()
     }
 
     pub fn get(&self, name: &str) -> Option<&TypeDescriptor> {
@@ -779,5 +827,69 @@ mod tests {
         c.put(id2, "a", b"1".to_vec()).unwrap();
         c.drop_container("ns", "other").unwrap();
         assert!(c.get(id2, "a").is_err());
+    }
+
+    /// T010 (FR-002/FR-008): the vector extension registers `vector_collection`
+    /// (L2 Abstraction) and `vector_search` (L3 StorageModel, schema_required,
+    /// snapshot_capable) with complete descriptors, and the ANN L0 primitives
+    /// gain non-empty ANN descriptors.
+    #[test]
+    fn vector_extension_registers_containers_and_ann_descriptors() {
+        let cat = TypeCatalog::complete_product();
+
+        let vc = cat.get("vector_collection").expect("vector_collection");
+        assert_eq!(vc.level, crate::descriptor::Level::L2);
+        assert_eq!(vc.kind, crate::descriptor::Kind::Abstraction);
+        assert!(!vc.schema_required);
+        assert_eq!(vc.operations, vec!["nearest", "filtered_knn", "knn"]);
+        assert_eq!(vc.canonical_version, 1);
+
+        let vs = cat.get("vector_search").expect("vector_search");
+        assert_eq!(vs.level, crate::descriptor::Level::L3);
+        assert_eq!(vs.kind, crate::descriptor::Kind::StorageModel);
+        assert!(vs.schema_required);
+        assert!(vs.snapshot_capable);
+
+        for name in ["hnsw", "scann", "kd_tree"] {
+            let d = cat.get(name).unwrap_or_else(|| panic!("{name}"));
+            let ann = d.ann.as_ref().unwrap_or_else(|| panic!("{name} ann"));
+            assert!(!ann.operations.is_empty(), "{name} ann ops");
+            assert!(!ann.params.is_empty(), "{name} ann params");
+            // Baseline top-level ops stay empty (017 isolation contract).
+            assert!(d.operations.is_empty(), "{name} top-level ops");
+        }
+        // `vector` L0 name gains a real vector ANN descriptor too.
+        assert!(cat.get("vector").unwrap().ann.is_some());
+
+        // The two containers are resolvable through the catalog.
+        assert!(cat.resolve("Vector Collection").is_some());
+        assert_eq!(cat.len(), TypeCatalog::complete_product_base().len() + 2);
+    }
+
+    /// The `vector_collection` container is creatable through the L3 model path.
+    #[test]
+    fn vector_collection_is_creatable() {
+        let mut c = ContainerCatalog {
+            types: TypeCatalog::complete_product(),
+            product_version: ProductVersion::FIRST_BINARY,
+            containers: HashMap::new(),
+            rows: HashMap::new(),
+            durable_put: None,
+            durable_create: None,
+            write_interceptor: None,
+        };
+        let id = c
+            .create(
+                "ns",
+                "embeddings",
+                L3Model::VectorCollection,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        let d = c.describe("ns", "embeddings").unwrap();
+        assert_eq!(d.id, id);
+        assert_eq!(d.model, L3Model::VectorCollection);
     }
 }

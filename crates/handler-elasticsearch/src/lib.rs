@@ -2,9 +2,10 @@
 
 mod dispatch;
 mod handler;
-mod router;
+pub mod router;
 
 pub use dispatch::{EsReply, SessionState, dispatch};
+pub use router::{route, HttpRequest};
 pub use handler::ElasticsearchHandler;
 
 pub const WIRE_VERSION: &str = "HTTP/1.1";

@@ -86,6 +86,23 @@ impl RedisPortHandler {
         self.inner = self.inner.with_max_block(max_block);
         self
     }
+
+    /// 020 T108: wire the shared vector engine so the `SS.*` family is reachable.
+    pub fn with_vector(
+        mut self,
+        vector: spacestorage_query::capability::SharedVectorCapability,
+    ) -> Self {
+        self.inner = self.inner.with_vector(vector);
+        self
+    }
+
+    /// Test-only: the wired capability, to assert the shared-engine injection.
+    #[cfg(test)]
+    pub(crate) fn wired_vector(
+        &self,
+    ) -> Option<&spacestorage_query::capability::SharedVectorCapability> {
+        self.inner.vector.as_ref()
+    }
 }
 
 /// `017` US4 T051: this node's real facts for the Redis `INFO` renderer.

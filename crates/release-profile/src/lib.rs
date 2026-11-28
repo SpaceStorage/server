@@ -10,6 +10,7 @@ pub mod nongoals;
 pub mod profile;
 pub mod slice;
 pub mod types;
+pub mod vector;
 
 pub use error::ValidationCode;
 pub use handlers::HandlerBuildSet;
@@ -18,3 +19,4 @@ pub use nongoals::{ProductNonGoal, REQUIRED_MENTIONS, audit_nongoals};
 pub use profile::ReleaseProfile;
 pub use slice::{DEFERRED_AFTER_FIRST, FIRST_BINARY, SliceId, validate_implemented_prefix};
 pub use types::TypeRequirement;
+pub use vector::vector_engine_linked;
