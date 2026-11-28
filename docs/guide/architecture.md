@@ -9,10 +9,10 @@ One async Tokio process owns the listeners, the planner, the catalog, and the lo
 ```mermaid
 flowchart LR
   subgraph clients [Clients]
-    pg[PostgreSQL]
-    rd[Redis]
+    pg[PostgreSQL · pgvector]
+    rd[Redis · SS.*]
     cas[Cassandra]
-    es[Elasticsearch]
+    es[Elasticsearch · kNN]
     ch[ClickHouse]
     s3[S3]
     wd[WebDAV]
@@ -58,12 +58,14 @@ flowchart BT
   l0["L0 primitives"]
   l1["L1 shared capabilities"]
   l2["L2 abstractions"]
-  l3["L3 storage models"]
+  l3["L3 storage models<br/>relational · document · K/V · vector"]
   l4["L4 compositions"]
   l0 --> l1 --> l2 --> l3 --> l4
 ```
 
-L3 models include Relational Table, Document Store, and K/V Store. New models are new types, not a second engine. L0 creatable types and L4 planetary compositions are reached with `spacestorage l0` and `spacestorage composition`.
+L3 models include Relational Table, Document Store, K/V Store, and Vector Search. New models are new types, not a second engine. L0 creatable types and L4 planetary compositions are reached with `spacestorage l0` and `spacestorage composition`.
+
+Vector Search is one of those L3 models. A container's type names its dimension and distance metric, and nearest-neighbour search is one of the type's operations, reached through whichever protocol the client already uses. The indexes behind it — plain / brute-force, HNSW, sparse inverted, KD-tree, ScaNN — together with the datatype and metric choices, the payload filter, and the quantization options, are the layout of that type. They are not a second engine or a separate service.
 
 Isolation is a closed set: `READ COMMITTED` (default) and `SNAPSHOT` when the type is snapshot-capable. `SERIALIZABLE` is refused. Cassandra consistency is not rewritten into SQL isolation.
 
