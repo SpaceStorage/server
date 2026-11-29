@@ -26,6 +26,53 @@ cargo test -p spacestorage-conformance --test release_profile_s3 --test handlers
 
 `compat_handlers_complete.rs` and `compat_wire_handlers_complete.rs` stay smaller S3 smokes; they do not replace Suite A.
 
+## WebDAV Suite A (`dialect_webdav_*`)
+
+RFC 4918 class 1+2 protocol conformance (022), modeled on the S3 suite. Each
+module is its own test binary; the shared live harness is
+`support/webdav_live.rs` (boots the real `WebDavHandler` over one shared
+`ContainerCatalog` on an ephemeral loopback port; SHA256 record/verify; Basic +
+Digest request builders; a second-handler-over-one-catalog helper for the
+cross-node lock scenario).
+
+```bash
+cargo test -p spacestorage-conformance --features handlers-complete \
+  --test dialect_webdav_ops \
+  --test dialect_webdav_props \
+  --test dialect_webdav_locks \
+  --test dialect_webdav_copy_move \
+  --test dialect_webdav_auth_isolation \
+  --test dialect_webdav_transport \
+  --test dialect_webdav_report \
+  --test dialect_webdav_unsupported \
+  --test dialect_webdav_cross_dialect \
+  --test dialect_webdav_boundary
+```
+
+A bare `dialect_webdav_` filter matches test *function* names and runs nothing —
+use the explicit `--test` list above. Mandatory cases are live HTTP; in-crate
+`handler-webdav` unit tests are supplements only ([suite-a.md]). FirstBinary
+regression (`webdav` stays forbidden):
+
+```bash
+cargo test -p spacestorage-conformance --test release_profile_s3 --test handlers_absent
+```
+
+| Module | Coverage |
+|--------|----------|
+| `dialect_webdav_ops` | Each Supported method: positive path + SHA256 round-trip; `OPTIONS` advertises `DAV: 1, 2` |
+| `dialect_webdav_props` | `allprop`/`propname`/named `prop`; dead-property set/remove; live-property protection; `PROPFIND /` container listing |
+| `dialect_webdav_locks` | Exclusive/shared, conflict matrix, `Depth`, `Timeout`+refresh, expired purge, `UNLOCK`; two-handler-over-one-catalog cross-node scenario |
+| `dialect_webdav_copy_move` | `Depth` 0/infinity, `Overwrite` T/F, cross-container move, own-descendant refusal, cross-namespace refusal, partial `207` |
+| `dialect_webdav_auth_isolation` | Basic, Digest `qop=auth`, bad password, unbound credential, both challenges, two-namespace isolation, authz `403` |
+| `dialect_webdav_transport` | Keep-alive, `Range`, conditionals, `100-continue`, chunked, `Content-MD5` mismatch, request-line 1 s, percent-encoding/Unicode |
+| `dialect_webdav_report` | `REPORT` type ops on the shared stack + canonical `op-result`; other reports → `403 supported-report`; non-native type round-trip |
+| `dialect_webdav_unsupported` | Every **Unsupported by design** row and NYI placeholder → explicit refusal naming the method/report |
+| `dialect_webdav_cross_dialect` | WebDAV↔S3 identity: bytes, `Content-Type`, ETag, size, `Last-Modified`, `dav:` user metadata |
+| `dialect_webdav_boundary` | Exactly the infinity cap; empty collections; mixed present/missing props; `collection-get` both values; marker-object persistence |
+
+[suite-a.md]: ../../../specs/022-webdav-protocol/contracts/suite-a.md
+
 | Module | Coverage |
 |--------|----------|
 | `dialect_s3_ops` | Supported bucket/object ops, pagination, checksums, SHA256 read-back |

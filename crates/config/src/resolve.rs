@@ -620,6 +620,53 @@ pub fn resolve(
                                     }
                                 }
                                 cfg.protocols.redis = redis;
+                            } else if pb.name == "webdav" {
+                                let mut webdav = crate::model::WebDavProtocolDecl::default();
+                                for pit in &pb.items {
+                                    if let Item::Directive(d) = pit {
+                                        match d.name.as_str() {
+                                            "realm" => {
+                                                if let Some(a) = d.args.first() {
+                                                    webdav.realm = a.as_str();
+                                                }
+                                            }
+                                            "lock_timeout_default" => match d.args.first() {
+                                                Some(Arg::DurationMs(ms)) => {
+                                                    webdav.lock_timeout_default =
+                                                        Duration::from_millis(*ms);
+                                                }
+                                                Some(Arg::Number(n)) => {
+                                                    webdav.lock_timeout_default =
+                                                        Duration::from_secs(*n);
+                                                }
+                                                _ => {}
+                                            },
+                                            "lock_timeout_max" => match d.args.first() {
+                                                Some(Arg::DurationMs(ms)) => {
+                                                    webdav.lock_timeout_max =
+                                                        Duration::from_millis(*ms);
+                                                }
+                                                Some(Arg::Number(n)) => {
+                                                    webdav.lock_timeout_max =
+                                                        Duration::from_secs(*n);
+                                                }
+                                                _ => {}
+                                            },
+                                            "propfind_cap" => {
+                                                if let Some(Arg::Number(n)) = d.args.first() {
+                                                    webdav.propfind_cap = *n;
+                                                }
+                                            }
+                                            "locks_container" => {
+                                                if let Some(a) = d.args.first() {
+                                                    webdav.locks_container = a.as_str();
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                cfg.protocols.webdav = webdav;
                             }
                         }
                     }

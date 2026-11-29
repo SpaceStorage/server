@@ -4,7 +4,8 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use spacestorage_compat::LimitServices;
-use spacestorage_handler_webdav::WebDavHandler;
+use spacestorage_config::model::WebDavProtocolDecl;
+use spacestorage_handler_webdav::{WebDavHandler, WebDavProtocol};
 use spacestorage_types::ContainerCatalog;
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +33,27 @@ impl WebDavPortHandler {
         tenancy: Arc<spacestorage_tenancy::Tenancy>,
     ) -> Self {
         speak(WebDavHandler::with_limits(catalog, limit_services).with_tenancy(tenancy))
+    }
+
+    /// 022 T015: node wiring for `protocols.webdav.*` + the namespace-bound
+    /// credential resolver (mirrors `S3PortHandler::with_tenancy_and_protocol`).
+    pub fn with_tenancy_and_protocol(
+        catalog: Arc<RwLock<ContainerCatalog>>,
+        limit_services: LimitServices,
+        tenancy: Arc<spacestorage_tenancy::Tenancy>,
+        proto: WebDavProtocolDecl,
+    ) -> Self {
+        speak(
+            WebDavHandler::with_limits(catalog, limit_services)
+                .with_tenancy(tenancy)
+                .with_protocol(WebDavProtocol::new(
+                    proto.realm,
+                    proto.lock_timeout_default,
+                    proto.lock_timeout_max,
+                    proto.propfind_cap,
+                    proto.locks_container,
+                )),
+        )
     }
 }
 

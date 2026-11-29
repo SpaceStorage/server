@@ -7,6 +7,7 @@ mod etag;
 mod handler;
 mod meta;
 mod multipart;
+pub mod object_layer;
 mod router;
 mod sigv4;
 mod stream;

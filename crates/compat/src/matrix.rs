@@ -617,10 +617,13 @@ fn classify_webdav(profile: DialectProfile, v: &str) -> ClassifyOutcome {
         return ClassifyOutcome::MustNot(generic_must_not(ProtocolId::WebDav, v));
     }
     match v {
-        "PROPFIND" | "GET" | "PUT" | "DELETE" | "MKCOL" | "MOVE" | "COPY" => {
-            ClassifyOutcome::Must
-        }
-        "LOCK" | "UNLOCK" | "CALDAV" | "CARDDAV" => {
+        // RFC 4918 class 1+2 surface a complete-product listener MUST serve
+        // (022 R15; T008/T016).
+        "OPTIONS" | "GET" | "HEAD" | "PUT" | "DELETE" | "PROPFIND" | "PROPPATCH" | "MKCOL"
+        | "COPY" | "MOVE" | "LOCK" | "UNLOCK" | "REPORT" => ClassifyOutcome::Must,
+        // Unsupported-by-design capabilities: explicit RFC-shaped refusal with a
+        // stable code carrying the offending verb (FR-004/FR-005).
+        "ACL" | "VERSIONING" | "SEARCH" | "CALDAV" | "CARDDAV" | "BIND" => {
             ClassifyOutcome::MustNot(generic_must_not(ProtocolId::WebDav, v))
         }
         _ => ClassifyOutcome::MustNot(generic_must_not(ProtocolId::WebDav, v)),
@@ -766,21 +769,74 @@ mod tests {
     }
 
     #[test]
-    fn webdav_head_options_must_not() {
-        let p = DialectProfile::HandlersComplete;
-        for verb in ["HEAD", "OPTIONS"] {
+    fn webdav_classify_expanded_must_and_must_not() {
+        // Everything a complete-product WebDAV listener MUST serve.
+        let must = [
+            "OPTIONS",
+            "GET",
+            "HEAD",
+            "PUT",
+            "DELETE",
+            "PROPFIND",
+            "PROPPATCH",
+            "MKCOL",
+            "COPY",
+            "MOVE",
+            "LOCK",
+            "UNLOCK",
+            "REPORT",
+        ];
+        for profile in [
+            DialectProfile::HandlersComplete,
+            DialectProfile::CompleteProduct,
+        ] {
+            for verb in must {
+                assert_eq!(
+                    classify_outcome(profile, ProtocolId::WebDav, verb),
+                    ClassifyOutcome::Must,
+                    "{profile:?} {verb} must be Must"
+                );
+            }
+        }
+
+        // Unsupported-by-design capabilities stay MustNot with a stable code
+        // carrying the offending verb (06 / FR-004/FR-005).
+        let must_not = ["ACL", "VERSIONING", "SEARCH", "CALDAV", "CARDDAV", "BIND"];
+        for profile in [
+            DialectProfile::HandlersComplete,
+            DialectProfile::CompleteProduct,
+        ] {
+            for verb in must_not {
+                match classify_outcome(profile, ProtocolId::WebDav, verb) {
+                    ClassifyOutcome::MustNot(err) => {
+                        assert_eq!(err.code(), "compat_must_not", "{verb} code");
+                        assert_eq!(
+                            err,
+                            CompatError::CompatMustNot {
+                                protocol: "webdav".into(),
+                                verb: verb.into(),
+                            },
+                            "{verb} stable code"
+                        );
+                    }
+                    ClassifyOutcome::Must => panic!("{profile:?} {verb} must be MustNot"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn webdav_first_binary_has_no_handler() {
+        // FirstBinary never links the webdav handler: every verb is MustNot,
+        // including the ones that are Must on HC/CP (R15/R17; FR-013).
+        let p = DialectProfile::FirstBinary;
+        for verb in ["OPTIONS", "GET", "HEAD", "PUT", "PROPFIND", "LOCK", "REPORT"] {
             assert!(
                 matches!(
                     classify_outcome(p, ProtocolId::WebDav, verb),
                     ClassifyOutcome::MustNot(_)
                 ),
-                "{verb}"
-            );
-        }
-        for verb in ["GET", "PROPFIND", "PUT", "DELETE", "MKCOL", "MOVE", "COPY"] {
-            assert_eq!(
-                classify_outcome(p, ProtocolId::WebDav, verb),
-                ClassifyOutcome::Must
+                "{verb} must be MustNot on FirstBinary"
             );
         }
     }

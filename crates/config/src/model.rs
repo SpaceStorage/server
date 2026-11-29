@@ -173,6 +173,9 @@ pub struct ProtocolsDecl {
     pub s3: S3ProtocolDecl,
     #[serde(default)]
     pub redis: RedisProtocolConfig,
+    /// `protocols { webdav { … } }` knobs (022 contracts/config-directives.md).
+    #[serde(default)]
+    pub webdav: WebDavProtocolDecl,
 }
 
 impl Default for ProtocolsDecl {
@@ -180,6 +183,35 @@ impl Default for ProtocolsDecl {
         Self {
             s3: S3ProtocolDecl::default(),
             redis: RedisProtocolConfig::default(),
+            webdav: WebDavProtocolDecl::default(),
+        }
+    }
+}
+
+/// `protocols.webdav` directives (022 contracts/config-directives.md).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebDavProtocolDecl {
+    /// Basic/Digest realm string. Default `"SpaceStorage"` — *not* the directive
+    /// name (the smoke used `"protocols.webdav.realm"`; 022 corrects it, R5).
+    pub realm: String,
+    /// Default `LOCK` timeout when the client omits `Timeout`.
+    pub lock_timeout_default: Duration,
+    /// Maximum `LOCK` timeout (`Timeout: Infinite` clamps here).
+    pub lock_timeout_max: Duration,
+    /// Max entries for `Depth: infinity`; over → `403 propfind-finite-depth`.
+    pub propfind_cap: u64,
+    /// Hidden per-namespace system container for the lock store.
+    pub locks_container: String,
+}
+
+impl Default for WebDavProtocolDecl {
+    fn default() -> Self {
+        Self {
+            realm: "SpaceStorage".into(),
+            lock_timeout_default: Duration::from_secs(3600),
+            lock_timeout_max: Duration::from_secs(604800),
+            propfind_cap: 10_000,
+            locks_container: ".webdav_locks".into(),
         }
     }
 }

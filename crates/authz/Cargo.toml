@@ -27,6 +27,8 @@ zeroize = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 pbkdf2 = { workspace = true }
+# 022 T014: per-realm Digest HA1 = MD5(user:realm:password) on the 014 record.
+md-5 = "0.10"
 
 [dev-dependencies]
 tempfile = { workspace = true }

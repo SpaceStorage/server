@@ -11,7 +11,9 @@ use spacestorage_handler_cassandra::{
 use spacestorage_handler_clickhouse::{ClickHouseReply, SessionState as ChSession, dispatch as ch};
 use spacestorage_handler_elasticsearch::{EsReply, SessionState as EsSession, dispatch as es};
 use spacestorage_handler_s3::{S3Reply, SessionState as S3Session, dispatch as s3};
-use spacestorage_handler_webdav::{SessionState as DavSession, WebDavReply, dispatch as dav};
+use spacestorage_handler_webdav::{
+    SessionState as DavSession, WebDavBody, WebDavRequest, dispatch as dav,
+};
 use spacestorage_release_profile::{HandlerBuildSet, ReleaseProfile};
 use spacestorage_types::ContainerCatalog;
 use std::sync::{Arc, RwLock};
@@ -169,35 +171,121 @@ fn s3_must_smoke_and_versioning_refuse() {
     }
 }
 
+fn dav_req<'a>(
+    method: &'a str,
+    target: &'a str,
+    headers: &'a [(String, String)],
+    body: &'a [u8],
+) -> WebDavRequest<'a> {
+    WebDavRequest {
+        method,
+        target,
+        headers,
+        body: WebDavBody::Buffered(body),
+    }
+}
+
+/// An exclusive write `LOCK` body.
+const DAV_LOCKINFO: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>tester</D:owner></D:lockinfo>"#;
+
+/// A dead-property `PROPPATCH` (`<D:set>`).
+const DAV_PROPPATCH_SET: &[u8] = br#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:z"><D:set><D:prop><Z:author>me</Z:author></D:prop></D:set></D:propertyupdate>"#;
+
+/// A non-SpaceStorage `REPORT` root (refused `403 <D:supported-report>`).
+const DAV_FOREIGN_REPORT: &[u8] =
+    br#"<D:expand-property xmlns:D="DAV:"><D:property name="getetag"/></D:expand-property>"#;
+
+/// 022 turned `MOVE`/`COPY`/`LOCK`/`UNLOCK`/`PROPPATCH`/`REPORT` from honest
+/// `501 not_implemented` placeholders into implemented Must verbs. Assert their
+/// **real** implemented statuses here; keep a genuine `compat_must_not`
+/// assertion against a verb that stays unsupported by design (`ACL`).
 #[test]
-fn webdav_must_smoke_and_lock_refuse() {
+fn webdav_must_smoke_and_unsupported_refuse() {
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
     let mut s = DavSession::demo(cat);
-    assert!(matches!(dav(&mut s, "MKCOL", &["/dir"]), WebDavReply::Ok));
-    assert!(matches!(
-        dav(&mut s, "PUT", &["/dir/f", "hi"]),
-        WebDavReply::Ok
-    ));
-    match dav(&mut s, "GET", &["/dir/f"]) {
-        WebDavReply::Body(b) => assert_eq!(b, b"hi"),
-        other => panic!("{other:?}"),
-    }
-    assert!(matches!(
-        dav(&mut s, "PROPFIND", &["/"]),
-        WebDavReply::MultiStatus(_)
-    ));
-    assert!(matches!(
-        dav(&mut s, "MOVE", &["/dir/f", "/dir/g"]),
-        WebDavReply::Ok
-    ));
-    assert!(matches!(
-        dav(&mut s, "DELETE", &["/dir/g"]),
-        WebDavReply::Ok
-    ));
-    match dav(&mut s, "LOCK", &["/x"]) {
-        WebDavReply::Error { code, .. } => assert_eq!(code, "compat_must_not"),
-        other => panic!("{other:?}"),
-    }
+    let h: Vec<(String, String)> = Vec::new();
+
+    assert_eq!(dav(&mut s, &dav_req("MKCOL", "/dir", &h, b"")).status, 201);
+    assert_eq!(dav(&mut s, &dav_req("PUT", "/dir/f", &h, b"hi")).status, 201);
+    let got = dav(&mut s, &dav_req("GET", "/dir/f", &h, b""));
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"hi");
+    assert_eq!(dav(&mut s, &dav_req("PROPFIND", "/", &h, b"")).status, 207);
+    assert_eq!(dav(&mut s, &dav_req("DELETE", "/dir/f", &h, b"")).status, 204);
+
+    // COPY/MOVE are implemented: a resource copy/move creates `201`.
+    assert_eq!(dav(&mut s, &dav_req("PUT", "/dir/f", &h, b"hi")).status, 201);
+    let copy = dav(
+        &mut s,
+        &dav_req(
+            "COPY",
+            "/dir/f",
+            &[("Destination".into(), "/dir/f2".into())],
+            b"",
+        ),
+    );
+    assert_eq!(copy.status, 201, "COPY: {} {}", copy.status, copy.reason);
+    assert_eq!(dav(&mut s, &dav_req("GET", "/dir/f2", &h, b"")).body, b"hi");
+    let moved = dav(
+        &mut s,
+        &dav_req(
+            "MOVE",
+            "/dir/f2",
+            &[("Destination".into(), "/dir/f3".into())],
+            b"",
+        ),
+    );
+    assert_eq!(moved.status, 201, "MOVE: {} {}", moved.status, moved.reason);
+    assert_eq!(dav(&mut s, &dav_req("GET", "/dir/f3", &h, b"")).status, 200);
+
+    // LOCK grants an exclusive lock: `200` + a `Lock-Token` header; the
+    // matching UNLOCK then removes it (`204`).
+    let lock = dav(&mut s, &dav_req("LOCK", "/dir/f3", &h, DAV_LOCKINFO));
+    assert_eq!(lock.status, 200, "LOCK: {} {}", lock.status, lock.reason);
+    let token = lock
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Lock-Token"))
+        .map(|(_, v)| v.clone())
+        .expect("LOCK must carry a Lock-Token header");
+    let unlock = dav(
+        &mut s,
+        &dav_req(
+            "UNLOCK",
+            "/dir/f3",
+            &[("Lock-Token".into(), token)],
+            b"",
+        ),
+    );
+    assert_eq!(
+        unlock.status, 204,
+        "UNLOCK: {} {}",
+        unlock.status, unlock.reason
+    );
+
+    // PROPPATCH applies a dead property: `207 Multi-Status`.
+    let patch = dav(&mut s, &dav_req("PROPPATCH", "/dir/f3", &h, DAV_PROPPATCH_SET));
+    assert_eq!(patch.status, 207, "PROPPATCH: {} {}", patch.status, patch.reason);
+
+    // A non-type REPORT is refused naming the report with
+    // `403 <D:supported-report>` and nothing executed (FR-011).
+    let report = dav(&mut s, &dav_req("REPORT", "/dir", &h, DAV_FOREIGN_REPORT));
+    assert_eq!(
+        report.status, 403,
+        "REPORT: {} {}",
+        report.status, report.reason
+    );
+    assert!(
+        String::from_utf8_lossy(&report.body).contains("supported-report"),
+        "REPORT refusal must name the unsupported report"
+    );
+
+    // A verb outside the product ceiling stays an RFC-shaped `compat_must_not`
+    // refusal (never a silent 200) (FR-004/FR-005).
+    let acl = dav(&mut s, &dav_req("ACL", "/dir", &h, b""));
+    assert_eq!(acl.status, 403);
+    assert_eq!(acl.code, "compat_must_not");
 }
 
 #[test]
@@ -216,7 +304,7 @@ fn classify_must_not_before_ir_named_codes() {
         ClassifyOutcome::MustNot(_)
     ));
     assert!(matches!(
-        classify_outcome(p, ProtocolId::WebDav, "LOCK"),
+        classify_outcome(p, ProtocolId::WebDav, "ACL"),
         ClassifyOutcome::MustNot(_)
     ));
 }

@@ -25,10 +25,8 @@ pub fn emit_vector_type_op(
     op: &str,
     args: &str,
 ) -> Result<QueryResult, WebDavReply> {
-    let lowered = lower_vector_typeop("webdav", op, args).map_err(|r| WebDavReply::Error {
-        code: "server_error".into(),
-        message: r.message(),
-    })?;
+    let lowered = lower_vector_typeop("webdav", op, args)
+        .map_err(|r| crate::report::not_supported_reply(op, &r.message()))?;
     let engine =
         PlannerEngine::new(Arc::clone(catalog)).with_vector_capability(Arc::clone(vector));
     engine
@@ -44,8 +42,5 @@ pub fn emit_vector_type_op(
             QueryOptions::default(),
             CancelToken::new(),
         )
-        .map_err(|e| WebDavReply::Error {
-            code: "server_error".into(),
-            message: e.to_string(),
-        })
+        .map_err(|e| crate::report::exec_error_reply(op, &e))
 }

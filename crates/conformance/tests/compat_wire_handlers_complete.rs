@@ -964,9 +964,20 @@ async fn wire_s3_sigv4_must_put_get_versioning_must_not() {
 
 // --- WebDAV ---
 
+/// 022 makes `LOCK` a **Must** verb (T008/T016), so it is no longer a
+/// `MustNot`; the wire `LOCK` is now implemented and answers `201 Created`
+/// for a lock-null creation on an unmapped URL and `200 OK` for an existing
+/// resource (RFC 4918 §7.3/§9.10.4), carrying a `Lock-Token` in both cases.
+/// The genuine `MustNot` check moves to `ACL`, which stays unsupported by
+/// design.
 #[tokio::test]
-async fn wire_webdav_must_propfind_lock_must_not() {
-    assert_must_not_classified(ProtocolId::WebDav, "LOCK");
+async fn wire_webdav_must_propfind_and_lock_must_acl_must_not() {
+    assert_eq!(
+        classify_outcome(HC, ProtocolId::WebDav, "LOCK"),
+        ClassifyOutcome::Must,
+        "LOCK is a Must verb for WebDAV in HC"
+    );
+    assert_must_not_classified(ProtocolId::WebDav, "ACL");
 
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
     let handler = WebDavHandler::with_demo(cat);
@@ -977,12 +988,14 @@ async fn wire_webdav_must_propfind_lock_must_not() {
         async move { handler.serve(server, c).await }
     });
 
+    // A container name must satisfy the S3 bucket minimum (>= 3 chars); a
+    // 1-char name is refused exactly like the S3 `"b"` case.
     client
-        .write_all(&http_request("MKCOL", "/w", &[DAV_AUTH], b""))
+        .write_all(&http_request("MKCOL", "/wdir", &[DAV_AUTH], b""))
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert!(resp.contains("200 OK"), "{resp}");
+    assert!(resp.contains("201 Created"), "{resp}");
 
     client
         .write_all(&http_request("PROPFIND", "/", &[DAV_AUTH], b""))
@@ -991,19 +1004,56 @@ async fn wire_webdav_must_propfind_lock_must_not() {
     let resp = http_read(&mut client).await;
     assert!(resp.contains("207 Multi-Status"), "{resp}");
 
+    // LOCK is implemented over the wire: an exclusive write lock carries a
+    // `Lock-Token` (never a `compat_must_not`/`501` refusal). RFC 4918 §7.3
+    // and §9.10.4 require `201 Created` when the LOCK materialises a
+    // lock-null resource on an **unmapped** URL.
+    let lockinfo = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>conformance</D:owner></D:lockinfo>"#;
     client
-        .write_all(&http_request("LOCK", "/w/f", &[DAV_AUTH], b""))
+        .write_all(&http_request(
+            "LOCK",
+            "/wdir/f",
+            &[DAV_AUTH, ("Timeout", "Second-3600")],
+            lockinfo,
+        ))
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
     assert!(
-        resp.contains("compat_must_not") || resp.contains("501") || resp.contains("403"),
-        "{resp}"
+        resp.contains("201 Created"),
+        "LOCK on an unmapped URL must be 201 Created: {resp}"
     );
+    assert!(resp.contains("Lock-Token"), "{resp}");
+    assert!(!resp.contains("compat_must_not"), "{resp}");
+
+    // LOCK on an **existing** resource instead results in `200 OK` while
+    // still carrying the `Lock-Token` (RFC 4918 §9.10.4).
+    client
+        .write_all(&http_request("PUT", "/wdir/g", &[DAV_AUTH], b"body"))
+        .await
+        .unwrap();
+    let resp = http_read(&mut client).await;
     assert!(
-        !resp.contains("200 OK") || resp.contains("compat_must_not"),
-        "{resp}"
+        resp.contains("201 Created") || resp.contains("204 No Content") || resp.contains("200 OK"),
+        "PUT must create the resource: {resp}"
     );
+
+    client
+        .write_all(&http_request(
+            "LOCK",
+            "/wdir/g",
+            &[DAV_AUTH, ("Timeout", "Second-3600")],
+            lockinfo,
+        ))
+        .await
+        .unwrap();
+    let resp = http_read(&mut client).await;
+    assert!(
+        resp.contains("200 OK"),
+        "LOCK on an existing resource must be 200 OK: {resp}"
+    );
+    assert!(resp.contains("Lock-Token"), "{resp}");
+    assert!(!resp.contains("compat_must_not"), "{resp}");
 
     cancel.cancel();
 }

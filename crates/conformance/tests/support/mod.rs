@@ -1,5 +1,9 @@
 pub mod s3_live;
 
+/// 022 T012: shared live harness for the `dialect_webdav_*` Suite A modules
+/// (real `WebDavHandler` over a shared catalog + SHA256 verify + Basic/Digest).
+pub mod webdav_live;
+
 /// 020 vector engine: shared live harness (catalog, fixture upsert, brute-force
 /// ground truth) used by every `vector_*` conformance module (T024).
 #[cfg(feature = "complete-product")]

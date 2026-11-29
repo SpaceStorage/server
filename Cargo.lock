@@ -2484,6 +2484,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "hmac",
+ "md-5",
  "parking_lot",
  "pbkdf2",
  "serde",
@@ -2557,6 +2558,7 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
+ "md-5",
  "openraft",
  "parking_lot",
  "redis",
@@ -2769,7 +2771,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "md-5",
+ "quick-xml",
+ "serde_json",
+ "spacestorage-authz",
  "spacestorage-compat",
+ "spacestorage-handler-s3",
  "spacestorage-protocol-core",
  "spacestorage-query",
  "spacestorage-tenancy",
@@ -2778,6 +2784,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

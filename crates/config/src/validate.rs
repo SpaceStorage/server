@@ -645,6 +645,51 @@ pub fn validate(
         ));
     }
 
+    // 022: protocols.webdav invariants (contracts/config-directives.md).
+    {
+        let wd = &cfg.protocols.webdav;
+        if wd.realm.is_empty() {
+            errors.push(ConfigError::new(
+                file,
+                0,
+                0,
+                "protocols.webdav.realm",
+                ErrorCode::BadLiteral,
+                "protocols.webdav.realm must be a non-empty realm string",
+            ));
+        }
+        if wd.lock_timeout_default > wd.lock_timeout_max {
+            errors.push(ConfigError::new(
+                file,
+                0,
+                0,
+                "protocols.webdav.lock_timeout_max",
+                ErrorCode::BadLiteral,
+                "protocols.webdav.lock_timeout_max must be >= lock_timeout_default",
+            ));
+        }
+        if wd.propfind_cap == 0 {
+            errors.push(ConfigError::new(
+                file,
+                0,
+                0,
+                "protocols.webdav.propfind_cap",
+                ErrorCode::BadLiteral,
+                "protocols.webdav.propfind_cap must be > 0",
+            ));
+        }
+        if !wd.locks_container.starts_with('.') {
+            errors.push(ConfigError::new(
+                file,
+                0,
+                0,
+                "protocols.webdav.locks_container",
+                ErrorCode::BadLiteral,
+                "protocols.webdav.locks_container must be a hidden '.'-prefixed container",
+            ));
+        }
+    }
+
     // 008: observability config
     if let Some(ref ep) = cfg.metrics.otel_endpoint {
         let e = ep.trim();

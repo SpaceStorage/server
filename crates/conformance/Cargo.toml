@@ -75,7 +75,7 @@ spacestorage-handler-cassandra = { path = "../handler-cassandra" }
 spacestorage-handler-elasticsearch = { path = "../handler-elasticsearch" }
 spacestorage-handler-clickhouse = { path = "../handler-clickhouse" }
 spacestorage-handler-s3 = { path = "../handler-s3", features = ["suite-a-demo-auth"] }
-spacestorage-handler-webdav = { path = "../handler-webdav" }
+spacestorage-handler-webdav = { path = "../handler-webdav", features = ["suite-a-demo-auth"] }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-observability = { path = "../observability" }
 spacestorage-conformance = { path = "." }
@@ -94,4 +94,6 @@ uuid = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
 sha2 = { workspace = true }
+# 022 T012: Digest `HA1`/`responses` for the WebDAV Suite A live harness; Rust-only.
+md-5 = "0.10"
 tokio-util = { version = "0.7", features = ["rt"] }

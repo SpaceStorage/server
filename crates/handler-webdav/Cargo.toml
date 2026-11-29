@@ -7,13 +7,26 @@ rust-version.workspace = true
 description = "WebDAV RFC 4918 subset handler (002 HandlersComplete / slice 6)"
 publish = false
 
+[features]
+# Suite A (`022`) resolves a login by name through `x-spacestorage-demo-auth`
+# without a password (mirrors `handler-s3`); production never enables it.
+suite-a-demo-auth = []
+
 [dependencies]
 spacestorage-types = { path = "../types" }
+spacestorage-authz = { path = "../authz" }
 spacestorage-compat = { path = "../compat" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
 spacestorage-tenancy = { path = "../tenancy" }
+# The S3 object/bucket layer, reused through the narrow `object_layer` facade so
+# WebDAV exposes ETag/size/Content-Type/Last-Modified identity by construction
+# (research R2, FR-020/FR-023).
+spacestorage-handler-s3 = { path = "../handler-s3" }
 md-5 = "0.10"
+quick-xml = { version = "0.37", features = ["serialize"] }
+uuid = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }

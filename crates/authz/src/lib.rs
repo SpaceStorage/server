@@ -14,7 +14,7 @@ pub mod session;
 pub use access_key::{AccessKeyRecord, AccessKeyStore};
 pub use error::AuthzError;
 pub use permission::{role_put_custom, Authorizer, CustomRole, Resource, Verb};
-pub use principal::{LoginName, PrincipalId, PrincipalRecord};
+pub use principal::{BasicVerifier, DigestHa1ByRealm, LoginName, PrincipalId, PrincipalRecord};
 pub use affordances::{affordances_for_session, Affordances};
 pub use audit::{AuditEntry, AuditListParams, AuditLog, SharedAuditLog};
 pub use session::{csrf_tokens_equal, Session, SessionToken, SessionTokenStore};

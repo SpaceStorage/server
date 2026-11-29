@@ -209,11 +209,12 @@ fn detect_http(buf: &[u8]) -> SignatureMatch {
             reason: "bad_h2_preface",
         };
     }
-    // Request-line: METHOD SP …
-    let methods = [
-        "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "PROPFIND", "PROPPATCH",
-        "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT",
-    ];
+    // Request-line: METHOD SP … SP HTTP-version. RFC 7230/7231 fix no method
+    // vocabulary — any `token` is a valid HTTP method — so the signature accepts
+    // any well-formed method token here and leaves method support to the
+    // per-dialect classify gate. A WebDAV `ACL`/`SEARCH`/`MKCALENDAR`/… request
+    // then reaches `dispatch()` and is refused there with an RFC-shaped error
+    // naming the verb, instead of being mislabelled "protocol mismatch" (FR-004).
     let Some(line_end) = buf.windows(2).position(|w| w == b"\r\n") else {
         if buf.len() < 8 {
             return SignatureMatch::NeedMore;
@@ -248,15 +249,41 @@ fn detect_http(buf: &[u8]) -> SignatureMatch {
             reason: "bad_http_version",
         };
     }
-    if methods.iter().any(|m| method.eq_ignore_ascii_case(m)) {
+    if is_http_method_token(method) {
         SignatureMatch::Ok {
             peek_len: line_end + 2,
         }
     } else {
         SignatureMatch::Mismatch {
-            reason: "unknown_http_method",
+            reason: "bad_http_method",
         }
     }
+}
+
+/// RFC 7230 `token` (`1*tchar`): any valid token is a legal HTTP method. The
+/// method vocabulary is per-dialect and enforced by the classify gate, not here.
+fn is_http_method_token(method: &str) -> bool {
+    !method.is_empty()
+        && method.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 #[cfg(test)]
@@ -298,6 +325,31 @@ mod tests {
         assert!(matches!(
             detect_signature(ProtocolFamily::Elasticsearch, b"GET / HTTP/1.1\r\n"),
             SignatureMatch::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn http_accepts_any_valid_method_token() {
+        // WebDAV/CalDAV/… verbs outside the built-in list are still HTTP: the
+        // signature accepts them so the classify gate can name them (FR-004).
+        for method in ["ACL", "VERSIONING", "SEARCH", "MKCALENDAR", "BIND"] {
+            let line = format!("{method} / HTTP/1.1\r\n");
+            assert!(
+                matches!(
+                    detect_signature(ProtocolFamily::WebDav, line.as_bytes()),
+                    SignatureMatch::Ok { .. }
+                ),
+                "{method} must be a valid HTTP signature"
+            );
+        }
+    }
+
+    #[test]
+    fn http_rejects_a_malformed_method_token() {
+        // `@` is not an RFC 7230 `tchar` → not a method, not HTTP.
+        assert!(matches!(
+            detect_signature(ProtocolFamily::WebDav, b"G@T / HTTP/1.1\r\n"),
+            SignatureMatch::Mismatch { .. }
         ));
     }
 

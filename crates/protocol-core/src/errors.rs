@@ -33,7 +33,7 @@ impl MismatchRefusal {
             | ProtocolFamily::S3
             | ProtocolFamily::WebDav
             | ProtocolFamily::ClickHouseHttp => {
-                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\nprotocol mismatch"
+                b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\nprotocol mismatch"
                     .to_vec()
             }
         };

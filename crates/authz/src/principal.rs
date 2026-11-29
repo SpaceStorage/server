@@ -1,6 +1,7 @@
 //! Principal id, login, and record shapes (014 foundational stubs).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub type PrincipalId = Uuid;
@@ -37,12 +38,165 @@ pub struct ScramVerifier {
     pub server_key: Vec<u8>,
 }
 
+/// Basic-auth password verifier (PBKDF2-HMAC-SHA256) on the shared `014`
+/// credential record (022 T014; contracts/auth.md — "Basic password verifier").
+/// The salted SCRAM verifier cannot yield a plaintext check, so Basic needs its
+/// own one-way verifier; this is the same store, not a WebDAV-private DB (R5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasicVerifier {
+    pub salt: Vec<u8>,
+    pub iterations: u32,
+    pub password_hash: Vec<u8>,
+}
+
+impl BasicVerifier {
+    /// Derive a verifier from a plaintext password (`014` bootstrap / rotation).
+    pub fn derive(password: &str, salt: Vec<u8>, iterations: u32) -> Self {
+        let mut password_hash = vec![0u8; 32];
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+            password.as_bytes(),
+            &salt,
+            iterations,
+            &mut password_hash,
+        );
+        Self {
+            salt,
+            iterations,
+            password_hash,
+        }
+    }
+
+    /// Constant-time password check.
+    pub fn verify(&self, password: &str) -> bool {
+        use subtle::ConstantTimeEq;
+        let mut out = vec![0u8; self.password_hash.len().max(32)];
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+            password.as_bytes(),
+            &self.salt,
+            self.iterations,
+            &mut out,
+        );
+        out[..self.password_hash.len()]
+            .ct_eq(&self.password_hash[..])
+            .into()
+    }
+}
+
+/// Per-realm Digest HA1 = `MD5(user:realm:password)`, hex-encoded (RFC 2617;
+/// 022 T014). Keyed by realm so one principal may serve several listen realms.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigestHa1ByRealm {
+    pub by_realm: BTreeMap<String, String>,
+}
+
+impl DigestHa1ByRealm {
+    pub fn ha1_for(&self, realm: &str) -> Option<&str> {
+        self.by_realm.get(realm).map(String::as_str)
+    }
+
+    pub fn insert(&mut self, login: &str, realm: &str, password: &str) {
+        self.by_realm.insert(
+            realm.to_string(),
+            md5_hex(format!("{login}:{realm}:{password}").as_bytes()),
+        );
+    }
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    Md5::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrincipalRecord {
     pub id: PrincipalId,
     pub login: LoginName,
     pub scram: ScramVerifier,
+    /// 022 T014: Basic password verifier (shared `014` store; R5).
+    #[serde(default)]
+    pub basic: Option<BasicVerifier>,
+    /// 022 T014: per-realm Digest HA1 (`MD5(user:realm:password)`).
+    #[serde(default)]
+    pub digest_ha1: DigestHa1ByRealm,
     pub credential_generation: u64,
     pub enabled: bool,
     pub bootstrap: bool,
+}
+
+impl PrincipalRecord {
+    /// 022 T014: attach a password to the record, deriving both the Basic
+    /// verifier and the per-realm Digest HA1 for every realm the principal may
+    /// authenticate against. Realm list is normally `[protocols.webdav.realm]`.
+    pub fn set_password(
+        &mut self,
+        password: &str,
+        realms: &[&str],
+        salt: Vec<u8>,
+        iterations: u32,
+    ) {
+        self.basic = Some(BasicVerifier::derive(password, salt, iterations));
+        self.digest_ha1 = DigestHa1ByRealm::default();
+        let login = self.login.as_str().to_string();
+        for realm in realms {
+            self.digest_ha1.insert(&login, realm, password);
+        }
+    }
+
+    /// Verify a Basic password against the stored verifier (false when unset).
+    pub fn verify_basic(&self, password: &str) -> bool {
+        match &self.basic {
+            Some(v) => v.verify(password),
+            None => false,
+        }
+    }
+
+    /// The stored Digest HA1 for `realm`, if any (used by `handler-webdav`).
+    pub fn digest_ha1_for(&self, realm: &str) -> Option<&str> {
+        self.digest_ha1.ha1_for(realm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SCRAM_ITERATIONS_DEFAULT;
+
+    fn record(login: &str) -> PrincipalRecord {
+        PrincipalRecord {
+            id: Uuid::nil(),
+            login: LoginName::parse(login).unwrap(),
+            scram: ScramVerifier {
+                salt: vec![1, 2, 3],
+                iterations: SCRAM_ITERATIONS_DEFAULT,
+                stored_key: vec![4],
+                server_key: vec![5],
+            },
+            basic: None,
+            digest_ha1: DigestHa1ByRealm::default(),
+            credential_generation: 1,
+            enabled: true,
+            bootstrap: false,
+        }
+    }
+
+    #[test]
+    fn basic_verifier_roundtrip() {
+        let mut r = record("alice");
+        r.set_password("s3cret", &["SpaceStorage"], vec![9; 16], 4096);
+        assert!(r.verify_basic("s3cret"));
+        assert!(!r.verify_basic("wrong"));
+    }
+
+    #[test]
+    fn digest_ha1_matches_rfc2617_example() {
+        // RFC 2617 §3.5: Mufasa / testrealm@host.com / "Circle Of Life".
+        let mut r = record("Mufasa");
+        r.set_password("Circle Of Life", &["testrealm@host.com"], vec![0; 16], 4096);
+        assert_eq!(
+            r.digest_ha1_for("testrealm@host.com"),
+            Some("939e7578ed9e3c518a452acee763bce9")
+        );
+        // A realm the principal was not provisioned for yields no HA1.
+        assert_eq!(r.digest_ha1_for("SpaceStorage"), None);
+    }
 }

@@ -1,316 +1,1501 @@
-//! Classify-gated WebDAV methods via shared `PlannerEngine` (005 T086).
+//! Classify-gated WebDAV operations over the shared S3 object/bucket layer
+//! (022 T017/T021/T024/T026; FR-004/FR-020–FR-027).
+//!
+//! There is exactly **one** object model: every object/bucket operation is
+//! delegated to the S3 session through the `object_layer` facade
+//! (`object_layer::s3_dispatch`, `put_object_with_meta`, `commit_staged_object`,
+//! `stored_object_stat`, …), so bodies, ETag, size, `Content-Type`,
+//! `Last-Modified`, and user metadata are identical to the S3 view by
+//! construction (FR-020/FR-023; constitution Arch. Contracts; research R2).
+//!
+//! Path model (R4): the first path segment is the **container** in the
+//! credential-bound namespace, `/` is the namespace root, the remainder is the
+//! object **key**. No namespace prefix ever appears in a path (FR-021).
 
 use std::sync::{Arc, RwLock};
 
 use spacestorage_compat::{
-    classify_outcome, record_must_not, ClassifyOutcome, CompatError, DialectProfile, LimitServices,
-    PrincipalHold, ProtocolId,
+    CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId, record_must_not,
 };
-use spacestorage_query::{CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult};
+use spacestorage_handler_s3::object_layer::{
+    self, ObjectMeta, S3Reply, SessionState as S3Session,
+};
+use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_types::ContainerCatalog;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WebDavReply {
-    Ok,
-    MultiStatus(String),
-    Body(Vec<u8>),
-    Error { code: String, message: String },
+use crate::collections;
+use crate::props::{self, PatchOp, Selector, Target};
+use crate::router::{self, Depth, Route};
+use crate::xml::{self, OutProp, OutResponse, PropName};
+
+/// Default `collection-get` when a container has no stored option (FR-027).
+const DEFAULT_COLLECTION_GET: &str = "method-not-allowed";
+
+/// How the request body reached [`dispatch`].
+pub enum WebDavBody<'a> {
+    /// Fully buffered body (small requests, or any non-`PUT` method).
+    Buffered(&'a [u8]),
+    /// A body already streamed into the shared staged/chunked object path by
+    /// the HTTP loop (`crate::stream::PutStream`). `staging` names the chunks.
+    Staged {
+        staging: &'a str,
+        total: u64,
+        chunks: u32,
+    },
 }
 
+/// A parsed WebDAV request handed to [`dispatch`].
+pub struct WebDavRequest<'a> {
+    pub method: &'a str,
+    pub target: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body: WebDavBody<'a>,
+}
+
+impl WebDavRequest<'_> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        router::header(self.headers, name)
+    }
+}
+
+/// A streaming `GET` body: a large object stored as fixed-window chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStream {
+    pub bucket: String,
+    pub staging: String,
+    pub chunk_count: u32,
+    pub window: usize,
+    pub total: u64,
+}
+
+/// One WebDAV reply: status/reason, headers, body (or a streaming plan), and a
+/// stable named `code` for error/diagnostic replies.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WebDavReply {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Stable named code (`compat_must_not`, `not_found`, `not_implemented`, …).
+    pub code: String,
+    /// Present for a streaming (large-object) `GET`.
+    pub stream: Option<ObjectStream>,
+}
+
+/// Reason phrase for the statuses this dialect emits.
+pub fn reason_for(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        207 => "Multi-Status",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
+        423 => "Locked",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
+        _ => "Status",
+    }
+}
+
+impl WebDavReply {
+    /// A body-less reply with the given status.
+    pub fn empty(status: u16) -> Self {
+        Self {
+            status,
+            reason: reason_for(status).into(),
+            ..Default::default()
+        }
+    }
+
+    /// A `text/plain` reply carrying a stable code + human message.
+    pub fn text(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let mut reply = Self::empty(status);
+        reply.code = code.into();
+        reply
+            .headers
+            .push(("Content-Type".into(), "text/plain; charset=utf-8".into()));
+        reply.body = message.into_bytes();
+        reply
+    }
+
+    /// A byte-body reply with an explicit content type.
+    pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        let mut reply = Self::empty(status);
+        reply
+            .headers
+            .push(("Content-Type".into(), content_type.to_string()));
+        reply.body = body;
+        reply
+    }
+
+    /// A `207 Multi-Status` reply.
+    pub fn multistatus(body: String) -> Self {
+        let mut reply = Self::empty(207);
+        reply.headers.push((
+            "Content-Type".into(),
+            xml::MULTISTATUS_CONTENT_TYPE.to_string(),
+        ));
+        reply.body = body.into_bytes();
+        reply
+    }
+
+    /// Add a response header.
+    pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// Per-connection WebDAV session over the credential-bound namespace.
 pub struct SessionState {
     pub catalog: Arc<RwLock<ContainerCatalog>>,
     pub namespace: String,
-    pub collection: String,
     pub profile: DialectProfile,
     pub limit_services: LimitServices,
     pub principal_hold: Option<PrincipalHold>,
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     pub connection_quota: Option<spacestorage_tenancy::ConnectionQuotaHold>,
     pub principal: Option<String>,
+    /// False for an unbound credential: refuse data ops (FR-006/FR-071).
+    pub namespace_bound: bool,
+    /// Closed-vocabulary grants from the `014` credential (`Verb::bits`).
+    pub grants: u16,
+    /// `protocols.webdav` knobs (realm + lock/propfind limits) (T015).
+    pub protocol: crate::handler::WebDavProtocol,
+    /// The one object model: object/bucket operations run through this S3
+    /// session via the `object_layer` facade (T050; FR-020/FR-023).
+    pub s3: S3Session,
+    /// The shared typed-engine capability `REPORT` type ops dispatch through
+    /// (022 T067). `None` = the vector seam is not wired → honest `501`.
+    pub vector: Option<SharedVectorCapability>,
 }
 
 impl SessionState {
-    pub fn demo(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
+    /// A session bound to `namespace`; the delegated S3 session shares the
+    /// catalog and uses `object_collection` containers (`MKCOL` default type).
+    pub fn with_namespace(
+        catalog: Arc<RwLock<ContainerCatalog>>,
+        namespace: impl Into<String>,
+    ) -> Self {
+        let namespace = namespace.into();
+        let mut s3 = S3Session::demo(Arc::clone(&catalog));
+        s3.namespace = namespace.clone();
+        s3.bucket_type_op = "ensure_object_collection".into();
         Self {
             catalog,
-            namespace: "demo".into(),
-            collection: "dav".into(),
+            namespace,
             profile: DialectProfile::HandlersComplete,
             limit_services: LimitServices::built_in(),
             principal_hold: None,
             tenancy: None,
             connection_quota: None,
             principal: None,
+            namespace_bound: true,
+            grants: spacestorage_authz::Verb::IMPLICIT_TENANT.bits(),
+            protocol: crate::handler::WebDavProtocol::default(),
+            s3,
+            vector: None,
         }
     }
 
-    fn engine(&self) -> PlannerEngine {
-        let mut engine = PlannerEngine::new(Arc::clone(&self.catalog));
-        if let Some(t) = &self.tenancy {
-            engine = engine.with_tenancy(Arc::clone(t));
+    pub fn demo(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
+        Self::with_namespace(catalog, "demo")
+    }
+
+    /// Keep the delegated S3 session aligned with this session's routing state.
+    pub(crate) fn sync_s3(&mut self) {
+        self.s3.namespace = self.namespace.clone();
+        self.s3.profile = self.profile;
+        self.s3.limit_services = self.limit_services.clone();
+        self.s3.tenancy = self.tenancy.clone();
+        self.s3.principal = self.principal.clone();
+        self.s3.namespace_bound = self.namespace_bound;
+        self.s3.grants = self.grants;
+    }
+
+    /// Bind the authenticated `014` credential to this connection (T045/T046):
+    /// set the credential-bound namespace, the closed-vocabulary grants, the
+    /// principal, and the unbound flag, then mirror routing state into the
+    /// delegated S3 session so the one object model enforces them too.
+    pub(crate) fn bind_credential(
+        &mut self,
+        namespace: Option<String>,
+        namespace_bound: bool,
+        grants: u16,
+        login: Option<String>,
+    ) {
+        if let Some(ns) = namespace {
+            self.namespace = ns;
         }
-        engine
-    }
-
-    fn exec_opts(&self) -> QueryOptions {
-        let mut options = QueryOptions::default();
-        if let Some(login) = self.principal.as_deref() {
-            options.principal = Some(login.to_string());
+        self.namespace_bound = namespace_bound;
+        self.grants = grants;
+        if login.is_some() {
+            self.principal = login;
         }
-        options
+        self.sync_s3();
     }
 
-    fn exec(&self, req: LogicalRequest) -> Result<QueryResult, WebDavReply> {
-        self.engine()
-            .execute_blocking(
-                &self.namespace,
-                "dav",
-                "webdav",
-                req,
-                self.exec_opts(),
-                CancelToken::new(),
-            )
-            .map_err(|e| WebDavReply::Error {
-                code: "server_error".into(),
-                message: e.to_string(),
-            })
-    }
-
-    fn ensure_collection(&self) -> Result<(), WebDavReply> {
-        self.exec(LogicalRequest::TypeOp {
-            container: self.collection.clone(),
-            op: "ensure_kv".into(),
-        })?;
-        Ok(())
+    pub(crate) fn bucket_exists(&self, container: &str) -> bool {
+        self.catalog
+            .read()
+            .expect("catalog")
+            .describe(&self.namespace, container)
+            .is_ok()
     }
 }
 
 fn refuse(verb: &str, err: CompatError) -> WebDavReply {
     record_must_not(ProtocolId::WebDav.as_str(), verb);
-    WebDavReply::Error {
-        code: err.code().into(),
-        message: err.to_string(),
+    WebDavReply::text(403, err.code(), err.to_string())
+}
+
+/// HTTP status for a named S3 error code.
+fn status_for_s3(code: &str) -> u16 {
+    match code {
+        "NoSuchKey" | "NoSuchBucket" => 404,
+        "AccessDenied" | "compat_must_not" => 403,
+        "BucketNotEmpty" => 409,
+        "BucketAlreadyOwnedByYou" => 405,
+        "NotModified" => 304,
+        "PreconditionFailed" => 412,
+        "InvalidRange" => 416,
+        "BadDigest" => 400,
+        "InvalidBucketName" | "InvalidArgument" | "InvalidRequest" | "MalformedXML" => 400,
+        "limit_exceeded" => 413,
+        "QuorumUnsatisfiable" => 503,
+        "RequestTimeout" => 504,
+        "NotImplemented" => 501,
+        _ => 500,
     }
 }
 
-fn path_key(path: &str) -> String {
-    path.trim_start_matches('/').to_string()
+/// The `X-SpaceStorage-Error` cause word for an S3 error code (`002` extension
+/// codes on `504/503/501`; [contracts/errors.md]). WebDAV reuses the same header
+/// so its applied status maps to the same cause as the `019` S3 path.
+fn extension_error_word(code: &str) -> Option<&'static str> {
+    match code {
+        "RequestTimeout" => Some("timeout"),
+        "QuorumUnsatisfiable" => Some("quorum_unsatisfiable"),
+        "NotImplemented" => Some("not_supported"),
+        _ => None,
+    }
 }
 
-pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> WebDavReply {
-    let upper = verb.to_ascii_uppercase().replace('-', "_");
-    match classify_outcome(session.profile, ProtocolId::WebDav, &upper) {
-        ClassifyOutcome::Must => {}
-        ClassifyOutcome::MustNot(err) => return refuse(&upper, err),
-    }
-
-    match upper.as_str() {
-        "MKCOL" => {
-            let path = args.first().copied().unwrap_or("/");
-            let key = format!("{}/", path_key(path));
-            if let Err(e) = session.ensure_collection() {
-                return e;
+/// Map an S3 reply onto a WebDAV reply (status + headers + body).
+fn map_s3(reply: S3Reply) -> WebDavReply {
+    match reply {
+        S3Reply::Error { code, message } => {
+            let mut r = WebDavReply::text(status_for_s3(&code), code.clone(), message);
+            if let Some(word) = extension_error_word(&code) {
+                r.headers
+                    .push(("X-SpaceStorage-Error".into(), word.to_string()));
             }
-            match session.exec(LogicalRequest::Object {
-                container: session.collection.clone(),
-                key,
-                bytes: Vec::new(),
-            }) {
-                Ok(_) => WebDavReply::Ok,
-                Err(e) => e,
-            }
+            r
         }
-        "PUT" => {
-            let path = args.first().copied().unwrap_or("/f");
-            let body = args.get(1).copied().unwrap_or("").as_bytes().to_vec();
-            let key = path_key(path);
-            let limits = session.limit_services.limits();
-            if let Err(e) = limits.check_key(key.len() as u64) {
-                return WebDavReply::Error {
-                    code: "limit_exceeded".into(),
-                    message: e.to_string(),
-                };
-            }
-            if let Err(e) = limits.check_value(body.len() as u64) {
-                return WebDavReply::Error {
-                    code: "limit_exceeded".into(),
-                    message: e.to_string(),
-                };
-            }
-            if let Err(e) = session.ensure_collection() {
-                return e;
-            }
-            match session.exec(LogicalRequest::Object {
-                container: session.collection.clone(),
-                key,
-                bytes: body,
-            }) {
-                Ok(_) => WebDavReply::Ok,
-                Err(e) => e,
-            }
+        S3Reply::Ok => WebDavReply::empty(200),
+        S3Reply::NoContent => WebDavReply::empty(204),
+        S3Reply::OkHeaders(headers) => {
+            let mut r = WebDavReply::empty(200);
+            r.headers = headers;
+            r
         }
-        "GET" => {
-            let path = args.first().copied().unwrap_or("/f");
-            if let Err(e) = session.ensure_collection() {
-                return e;
-            }
-            match session.exec(LogicalRequest::Point {
-                container: session.collection.clone(),
-                key: path_key(path),
-            }) {
-                Ok(r) if r.rows.is_empty() => WebDavReply::Error {
-                    code: "not_found".into(),
-                    message: path.into(),
-                },
-                Ok(r) => {
-                    let v = r.rows[0]
-                        .get(1)
-                        .and_then(|x| x.as_ref())
-                        .map(|s| s.as_bytes().to_vec())
-                        .unwrap_or_default();
-                    WebDavReply::Body(v)
-                }
-                Err(e) => e,
-            }
+        S3Reply::Xml(xml) => WebDavReply::bytes(200, "application/xml", xml.into_bytes()),
+        S3Reply::Body(obj) => {
+            let mut r = WebDavReply::empty(obj.status);
+            r.headers = obj.headers;
+            r.body = obj.bytes;
+            r
         }
-        "DELETE" => {
-            let path = args.first().copied().unwrap_or("/f");
-            if let Err(e) = session.ensure_collection() {
-                return e;
+        S3Reply::Head {
+            content_length,
+            mut headers,
+        } => {
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            {
+                headers.push(("Content-Length".into(), content_length.to_string()));
             }
-            let _ = session.exec(LogicalRequest::Mutate {
-                container: session.collection.clone(),
-                op: "delete".into(),
-                sql: path_key(path),
-            });
-            WebDavReply::Ok
+            let mut r = WebDavReply::empty(200);
+            r.headers = headers;
+            r
         }
-        "PROPFIND" => {
-            if let Err(e) = session.ensure_collection() {
-                return e;
-            }
-            match session.exec(LogicalRequest::Scan {
-                container: session.collection.clone(),
-                filter: None,
-            }) {
-                Ok(r) => {
-                    let mut xml =
-                        String::from("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">");
-                    for row in r.rows {
-                        let k = row.first().and_then(|x| x.clone()).unwrap_or_default();
-                        xml.push_str(&format!(
-                            "<D:response><D:href>/{k}</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
-                        ));
-                    }
-                    xml.push_str("</D:multistatus>");
-                    WebDavReply::MultiStatus(xml)
-                }
-                Err(e) => e,
-            }
-        }
-        "MOVE" | "COPY" => {
-            let src = args.first().copied().unwrap_or("/a");
-            let dst = args.get(1).copied().unwrap_or("/b");
-            if let Err(e) = session.ensure_collection() {
-                return e;
-            }
-            let data = match session.exec(LogicalRequest::Point {
-                container: session.collection.clone(),
-                key: path_key(src),
-            }) {
-                Ok(r) if r.rows.is_empty() => {
-                    return WebDavReply::Error {
-                        code: "not_found".into(),
-                        message: src.into(),
-                    }
-                }
-                Ok(r) => r.rows[0]
-                    .get(1)
-                    .and_then(|x| x.as_ref())
-                    .map(|s| s.as_bytes().to_vec())
-                    .unwrap_or_default(),
-                Err(e) => return e,
-            };
-            if let Err(e) = session.exec(LogicalRequest::Object {
-                container: session.collection.clone(),
-                key: path_key(dst),
-                bytes: data,
-            }) {
-                return e;
-            }
-            if upper == "MOVE" {
-                let _ = session.exec(LogicalRequest::Mutate {
-                    container: session.collection.clone(),
-                    op: "delete".into(),
-                    sql: path_key(src),
-                });
-            }
-            WebDavReply::Ok
-        }
-        other => refuse(
-            other,
-            CompatError::CompatMustNot {
-                protocol: ProtocolId::WebDav.as_str().into(),
-                verb: other.into(),
-            },
+        S3Reply::ChunkedObject { .. } => WebDavReply::text(
+            500,
+            "internal_error",
+            "unexpected chunked S3 reply",
         ),
     }
+}
+
+/// Hidden control key holding a container's own dead properties (excluded from
+/// every listing because it is `\0`-prefixed).
+const CONTAINER_DEAD_KEY: &str = "\0dav";
+
+/// Dead properties present in an object's `user_meta` (`dav:<ns>:<name>`).
+fn dead_from_meta(meta: &ObjectMeta) -> Vec<(PropName, String)> {
+    meta.user_meta
+        .iter()
+        .filter_map(|(k, v)| {
+            props::parse_dead_prop_key(k).map(|(ns, name)| (PropName::new(ns, name), v.clone()))
+        })
+        .collect()
+}
+
+/// The container model machine name (`{urn:spacestorage}type`) when known.
+fn container_type(session: &SessionState, container: &str) -> Option<String> {
+    session
+        .catalog
+        .read()
+        .ok()
+        .and_then(|c| c.describe(&session.namespace, container).ok().map(|c| c.model.machine_name().to_string()))
+}
+
+/// The dead properties of a collection (stored in the hidden `\0dav` control
+/// object so they never appear in a listing).
+fn container_dead(session: &mut SessionState, container: &str) -> Vec<(PropName, String)> {
+    match object_layer::read_stored_object(&mut session.s3, container, CONTAINER_DEAD_KEY) {
+        Some((meta, _)) => dead_from_meta(&meta),
+        None => Vec::new(),
+    }
+}
+
+/// Build the `PROPFIND` target for a collection (`name` = container or a
+/// synthesized prefix ending in `/`).
+fn target_collection(session: &mut SessionState, container: &str, name: Option<&str>) -> Target {
+    match name {
+        None => {
+            let href = format!("/{container}/");
+            let lockdiscovery_xml = crate::locks::lockdiscovery_xml(session, &href);
+            Target {
+                href,
+                is_collection: true,
+                display_name: container.to_string(),
+                etag: None,
+                content_length: None,
+                content_type: None,
+                last_modified: None,
+                container_type: container_type(session, container),
+                dead: container_dead(session, container),
+                lockdiscovery_xml,
+            }
+        }
+        Some(prefix) => {
+            let trimmed = prefix.trim_end_matches('/');
+            let display = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+            let href = format!("/{container}/{prefix}");
+            let lockdiscovery_xml = crate::locks::lockdiscovery_xml(session, &href);
+            Target {
+                href,
+                is_collection: true,
+                display_name: display,
+                etag: None,
+                content_length: None,
+                content_type: None,
+                last_modified: None,
+                container_type: None,
+                dead: Vec::new(),
+                lockdiscovery_xml,
+            }
+        }
+    }
+}
+
+/// Build the `PROPFIND` target for an object key; `None` when the key is absent.
+fn target_object(session: &mut SessionState, container: &str, key: &str) -> Option<Target> {
+    let (etag, size, last_modified) =
+        object_layer::stored_object_stat(&session.s3, container, key).ok()?;
+    let (meta, _) = object_layer::read_stored_object(&mut session.s3, container, key)?;
+    let display = key.rsplit('/').next().unwrap_or(key).to_string();
+    let content_type = if meta.content_type.is_empty() {
+        None
+    } else {
+        Some(meta.content_type.clone())
+    };
+    let href = format!("/{container}/{key}");
+    let lockdiscovery_xml = crate::locks::lockdiscovery_xml(session, &href);
+    Some(Target {
+        href,
+        is_collection: false,
+        display_name: display,
+        etag: Some(etag),
+        content_length: Some(size),
+        content_type,
+        last_modified: Some(last_modified),
+        container_type: None,
+        dead: dead_from_meta(&meta),
+        lockdiscovery_xml,
+    })
+}
+
+/// Build a target for a listing member (`name` is a full key or `prefix/`).
+fn target_member(
+    session: &mut SessionState,
+    container: &str,
+    name: &str,
+    is_collection: bool,
+) -> Target {
+    if is_collection {
+        target_collection(session, container, Some(name))
+    } else {
+        target_object(session, container, name).unwrap_or_else(|| Target {
+            href: format!("/{container}/{name}"),
+            is_collection: false,
+            display_name: name.rsplit('/').next().unwrap_or(name).to_string(),
+            etag: None,
+            content_length: None,
+            content_type: None,
+            last_modified: None,
+            container_type: None,
+            dead: Vec::new(),
+            lockdiscovery_xml: String::new(),
+        })
+    }
+}
+
+/// The one classify gate, then routing. `MustNot` → a coded refusal before any
+/// routing / IR (T017; FR-004; `015`).
+pub fn dispatch(session: &mut SessionState, req: &WebDavRequest) -> WebDavReply {
+    let method = req.method.to_ascii_uppercase();
+    let verb = method.replace('-', "_");
+    if let Err(err) = router::classify_gate(session.profile, &verb) {
+        return refuse(&verb, err);
+    }
+
+    // Non-HTTP transports (a WebSocket `Upgrade`) are refused **before** any
+    // routing, never silently served as a long-lived HTTP/1.1 connection
+    // (US10 sc.5; capability table). Only HTTP/1.1 keep-alive and HTTP/2-over-TLS
+    // (a separate TLS path) are supported.
+    if req.header("upgrade").is_some() {
+        return WebDavReply::text(
+            501,
+            "not_supported",
+            "WebSocket / non-HTTP transport upgrade is not supported on this entrypoint",
+        )
+        .header("X-SpaceStorage-Error", "not_supported")
+        .header("X-SpaceStorage-Capability", "websocket");
+    }
+    session.sync_s3();
+
+    // An unbound credential never reached here in production (auth refuses it),
+    // but refuse data access defensively (FR-006/FR-071).
+    if !session.namespace_bound {
+        return WebDavReply::text(401, "unbound_credential", "credential has no namespace binding");
+    }
+    // Authorization after authentication (FR-072; US5 sc.7).
+    if let Some(required) = required_grant(&method) {
+        if !spacestorage_authz::Verb::from_bits(session.grants).contains(required) {
+            return WebDavReply::text(403, "forbidden", "insufficient grants for this operation");
+        }
+    }
+
+    let route = match Route::parse(req.target) {
+        Ok(route) => route,
+        Err(msg) => return WebDavReply::text(400, "invalid_path", msg),
+    };
+
+    match method.as_str() {
+        "OPTIONS" => options_reply(),
+        "GET" => get_resource(session, req, &route, false),
+        "HEAD" => get_resource(session, req, &route, true),
+        "PUT" => put_resource(session, req, &route),
+        "DELETE" => delete_target(session, req, &route),
+        "MKCOL" => make_collection(session, req, &route),
+        "PROPFIND" => propfind(session, req, &route),
+        "PROPPATCH" => proppatch(session, req, &route),
+        "LOCK" => crate::locks::lock(session, req, &route),
+        "UNLOCK" => crate::locks::unlock(session, req, &route),
+        "COPY" => copy_move(session, req, &route, false),
+        "MOVE" => copy_move(session, req, &route, true),
+        // A SpaceStorage type op runs on the shared typed engine; any other
+        // report is refused naming it (US9; FR-011). Never a silent 200 and
+        // never `compat_must_not` (FR-004/FR-005).
+        "REPORT" => crate::report::handle_report(session, req, &route),
+        // Classified Must but not built in US1 (e.g. `SEARCH` is MustNot and is
+        // caught by the gate above): an honest `501 not_supported` naming the
+        // method, with the shared extension cause — never a silent 200 and never
+        // `compat_must_not` (FR-004/FR-005; US10).
+        other => WebDavReply::text(501, "not_supported", format!("{other} is not implemented"))
+            .header("X-SpaceStorage-Error", "not_supported")
+            .header("X-SpaceStorage-Capability", other),
+    }
+}
+
+/// The `014` verb a method requires (`None` = no grant check; `OPTIONS` is
+/// capability advertisement only) (contracts/auth.md §Authorization).
+fn required_grant(method: &str) -> Option<spacestorage_authz::Verb> {
+    use spacestorage_authz::Verb;
+    match method {
+        "GET" | "HEAD" | "PROPFIND" => Some(Verb::READ),
+        "PUT" | "PROPPATCH" | "LOCK" | "UNLOCK" | "COPY" | "MOVE" | "REPORT" => Some(Verb::WRITE),
+        "MKCOL" => Some(Verb::CREATE),
+        "DELETE" => Some(Verb::DROP),
+        _ => None,
+    }
+}
+
+fn options_reply() -> WebDavReply {
+    WebDavReply::empty(200)
+        .header("DAV", "1, 2")
+        .header("Allow", router::ALLOW_METHODS)
+        .header("MS-Author-Via", "DAV")
+        .header("Content-Length", "0")
+}
+
+fn get_resource(
+    session: &mut SessionState,
+    req: &WebDavRequest,
+    route: &Route,
+    head: bool,
+) -> WebDavReply {
+    if route.is_root() {
+        return WebDavReply::text(405, "method_not_allowed", "GET/HEAD / is not supported");
+    }
+    let container = route.container.clone().unwrap();
+    if !session.bucket_exists(&container) {
+        return WebDavReply::text(404, "not_found", format!("/{container}"));
+    }
+    if route.is_collection() {
+        return collection_get(session, &container, head);
+    }
+    let key = route.key.clone().unwrap();
+    let verb = if head { "HEADOBJECT" } else { "GETOBJECT" };
+    let reply = object_layer::s3_dispatch(&mut session.s3, verb, &[&container, &key]);
+    // Range + conditional preconditions reuse the *same* S3 GET/HEAD modifier
+    // path, so `206`/`304`/`412`/`416` map to the same cause as the `019` S3 path
+    // (FR-061/FR-064; T052; no WebDAV-private error channel).
+    let reply = object_layer::apply_get_modifiers(
+        reply,
+        req.headers,
+        &std::collections::HashMap::new(),
+        head,
+    );
+    match reply {
+        S3Reply::Body(obj) => {
+            let mut r = WebDavReply::empty(obj.status);
+            r.headers = obj.headers;
+            r.body = obj.bytes;
+            r
+        }
+        S3Reply::Head {
+            content_length,
+            mut headers,
+        } => {
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            {
+                headers.push(("Content-Length".into(), content_length.to_string()));
+            }
+            let mut r = WebDavReply::empty(200);
+            r.headers = headers;
+            r
+        }
+        S3Reply::ChunkedObject {
+            bucket,
+            staging,
+            total,
+            chunk_count,
+            window,
+            headers,
+            ..
+        } => {
+            let mut r = WebDavReply::empty(200);
+            r.headers = headers;
+            r.headers
+                .push(("Content-Length".into(), total.to_string()));
+            r.stream = Some(ObjectStream {
+                bucket,
+                staging,
+                chunk_count,
+                window,
+                total,
+            });
+            r
+        }
+        other => map_s3(other),
+    }
+}
+
+/// `GET`/`HEAD` on a collection: honours the per-container `collection-get`
+/// option (default `method-not-allowed` → `405`) (T026; FR-027; US1 sc.8).
+fn collection_get(session: &mut SessionState, container: &str, head: bool) -> WebDavReply {
+    let opts = object_layer::read_bucket_opts(&session.s3, container);
+    let value = opts
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("collection-get"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(DEFAULT_COLLECTION_GET);
+    if !value.eq_ignore_ascii_case("listing") {
+        return WebDavReply::text(
+            405,
+            "method_not_allowed",
+            "collection GET disabled (collection-get=method-not-allowed)",
+        );
+    }
+
+    let keys = match object_layer::list_keys(&session.s3, container, "") {
+        Ok(keys) => keys,
+        Err(e) => return map_s3(e),
+    };
+    let mut responses = vec![
+        target_collection(session, container, None).response(&Selector::AllProp),
+    ];
+    for (name, is_collection) in collections::members(&keys, "", Depth::One) {
+        responses.push(
+            target_member(session, container, &name, is_collection).response(&Selector::AllProp),
+        );
+    }
+    let body = xml::render_multistatus(&responses);
+    let mut reply = WebDavReply::empty(200);
+    reply
+        .headers
+        .push(("Content-Type".into(), xml::MULTISTATUS_CONTENT_TYPE.into()));
+    reply
+        .headers
+        .push(("Content-Length".into(), body.len().to_string()));
+    if !head {
+        reply.body = body.into_bytes();
+    }
+    reply
+}
+
+fn put_resource(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> WebDavReply {
+    if route.is_root() || route.is_collection() {
+        return WebDavReply::text(405, "method_not_allowed", "PUT requires a resource path");
+    }
+    // A locked target requires the matching `If:` token (FR-041).
+    if let Some(refusal) = crate::locks::guard_write(session, req, route) {
+        return refusal;
+    }
+    let container = route.container.clone().unwrap();
+    let key = route.key.clone().unwrap();
+    let limits = session.limit_services.limits();
+    if let Err(e) = limits.check_key(key.len() as u64) {
+        return WebDavReply::text(413, "limit_exceeded", e.to_string());
+    }
+    let mut meta = ObjectMeta::default();
+    if let Some(ct) = req.header("content-type") {
+        meta.content_type = ct.to_string();
+    }
+    let existed = object_layer::object_key_exists(&session.s3, &container, &key).unwrap_or(false);
+
+    let reply = match &req.body {
+        WebDavBody::Buffered(bytes) => {
+            if let Err(e) = limits.check_value(bytes.len() as u64) {
+                return WebDavReply::text(413, "limit_exceeded", e.to_string());
+            }
+            // `Content-MD5` / `x-amz-checksum-*` are validated before publish so
+            // a mismatched body is never stored (FR-064; T052).
+            if let Err(e) = object_layer::check_headers(req.headers, bytes) {
+                return map_s3(e);
+            }
+            object_layer::put_object_with_meta(
+                &mut session.s3,
+                &container,
+                &key,
+                bytes.to_vec(),
+                meta,
+            )
+        }
+        WebDavBody::Staged {
+            staging,
+            total,
+            chunks,
+        } => object_layer::commit_staged_object(
+            &mut session.s3,
+            &container,
+            &key,
+            meta,
+            staging,
+            *total,
+            object_layer::CHUNK_WINDOW,
+            *chunks,
+        ),
+    };
+
+    match reply {
+        S3Reply::OkHeaders(headers) => {
+            let mut r = WebDavReply::empty(if existed { 204 } else { 201 });
+            r.headers = headers;
+            r
+        }
+        other => map_s3(other),
+    }
+}
+
+fn delete_target(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> WebDavReply {
+    if route.is_root() {
+        return WebDavReply::text(405, "method_not_allowed", "DELETE / is not supported");
+    }
+    let container = route.container.clone().unwrap();
+    if !session.bucket_exists(&container) {
+        return WebDavReply::text(404, "not_found", format!("/{container}"));
+    }
+    // A locked target requires the matching `If:` token (FR-041).
+    if let Some(refusal) = crate::locks::guard_write(session, req, route) {
+        return refusal;
+    }
+
+    if route.is_collection() {
+        let keys = match object_layer::list_keys(&session.s3, &container, "") {
+            Ok(keys) => keys,
+            Err(e) => return map_s3(e),
+        };
+        if keys.is_empty() {
+            return match object_layer::s3_dispatch(
+                &mut session.s3,
+                "DELETEBUCKET",
+                &[container.as_str()],
+            ) {
+                S3Reply::NoContent | S3Reply::Ok => WebDavReply::empty(204),
+                other => map_s3(other),
+            };
+        }
+        let depth_infinity = req
+            .header("depth")
+            .map(|v| v.trim().eq_ignore_ascii_case("infinity"))
+            .unwrap_or(false);
+        if !depth_infinity {
+            return WebDavReply::text(
+                409,
+                "conflict",
+                "collection is not empty; Depth: infinity required",
+            );
+        }
+        for key in &keys {
+            match object_layer::s3_dispatch(
+                &mut session.s3,
+                "DELETEOBJECT",
+                &[container.as_str(), key],
+            ) {
+                S3Reply::NoContent | S3Reply::Ok => {}
+                other => return map_s3(other),
+            }
+        }
+        return match object_layer::s3_dispatch(
+            &mut session.s3,
+            "DELETEBUCKET",
+            &[container.as_str()],
+        ) {
+            S3Reply::NoContent | S3Reply::Ok => WebDavReply::empty(204),
+            other => map_s3(other),
+        };
+    }
+
+    let key = route.key.clone().unwrap();
+    match object_layer::object_key_exists(&session.s3, &container, &key) {
+        Ok(true) => {}
+        Ok(false) => return WebDavReply::text(404, "not_found", format!("/{container}/{key}")),
+        Err(e) => return map_s3(e),
+    }
+    match object_layer::s3_dispatch(&mut session.s3, "DELETEOBJECT", &[&container, &key]) {
+        S3Reply::NoContent | S3Reply::Ok => WebDavReply::empty(204),
+        other => map_s3(other),
+    }
+}
+
+fn make_collection(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> WebDavReply {
+    if route.is_root() {
+        return WebDavReply::text(405, "method_not_allowed", "MKCOL / is not allowed");
+    }
+    let container = route.container.clone().unwrap();
+
+    // Validate the collection-get option BEFORE any creation so a bad value
+    // leaves no partial container (FR-027; US1 sc.8; quickstart §4).
+    let opts = router::option_pairs(req.headers);
+    for (name, value) in &opts {
+        if name.eq_ignore_ascii_case("collection-get")
+            && !(value.eq_ignore_ascii_case("listing")
+                || value.eq_ignore_ascii_case("method-not-allowed"))
+        {
+            return WebDavReply::text(
+                400,
+                "invalid_option",
+                format!("unsupported collection-get value: {value}"),
+            );
+        }
+    }
+
+    if route.is_collection() {
+        if session.bucket_exists(&container) {
+            return WebDavReply::text(
+                405,
+                "method_not_allowed",
+                format!("/{container} already exists"),
+            );
+        }
+        // Extended MKCOL (RFC 5689): a `DAV:mkcol` body may carry an explicit
+        // `{urn:spacestorage}type` and dead properties. A non-empty body that is
+        // malformed, or that is not an extended-MKCOL document, is refused
+        // **before** any creation so nothing partial is left (US9 sc.4/Edge
+        // Cases; T068).
+        let extended = match props::parse_extended_mkcol(body_bytes(req)) {
+            Ok(e) => e,
+            Err(msg) => return WebDavReply::text(400, "malformed_xml", msg),
+        };
+        // The body `<S:type>` overrides the `X-SpaceStorage-Type` header; either
+        // names the exact model the container is created as.
+        session.s3.requested_type = extended
+            .as_ref()
+            .and_then(|e| e.type_name.clone())
+            .or_else(|| req.header("x-spacestorage-type").map(str::to_string));
+        session.s3.requested_opts = opts;
+        let reply = match object_layer::s3_dispatch(
+            &mut session.s3,
+            "CREATEBUCKET",
+            &[container.as_str()],
+        ) {
+            S3Reply::Ok => WebDavReply::empty(201),
+            other => return map_s3(other),
+        };
+        // Dead properties named in the extended body are stored in the hidden
+        // `\0dav` control object so they never appear in a listing (FR-025/032).
+        if let Some(ext) = &extended {
+            if !ext.dead.is_empty() {
+                let mut meta = ObjectMeta::default();
+                for (name, value) in &ext.dead {
+                    meta.user_meta
+                        .push((props::dead_prop_key(&name.ns, &name.name), value.clone()));
+                }
+                match object_layer::put_object_with_meta(
+                    &mut session.s3,
+                    &container,
+                    CONTAINER_DEAD_KEY,
+                    Vec::new(),
+                    meta,
+                ) {
+                    S3Reply::Ok | S3Reply::OkHeaders(_) => {}
+                    other => return map_s3(other),
+                }
+            }
+        }
+        return reply;
+    }
+
+    // In-container MKCOL persists a zero-length marker object `<key>/` so an
+    // empty folder lists (FR-022; US1 sc.5).
+    let key = route.key.clone().unwrap();
+    let marker = collections::marker_key(&key);
+    match object_layer::put_object_with_meta(
+        &mut session.s3,
+        &container,
+        &marker,
+        Vec::new(),
+        ObjectMeta::default(),
+    ) {
+        S3Reply::OkHeaders(_) => WebDavReply::empty(201),
+        other => map_s3(other),
+    }
+}
+
+/// The buffered request body (`PROPFIND`/`PROPPATCH` bodies are always small).
+pub(crate) fn body_bytes<'a>(req: &'a WebDavRequest) -> &'a [u8] {
+    match &req.body {
+        WebDavBody::Buffered(b) => b,
+        WebDavBody::Staged { .. } => &[],
+    }
+}
+
+/// The `403` body for `Depth: infinity` over the cap: `<D:propfind-finite-depth/>`
+/// with **no partial tree** (FR-030; SC-008).
+fn finite_depth_refusal() -> WebDavReply {
+    WebDavReply::bytes(
+        403,
+        "application/xml; charset=utf-8",
+        xml::propfind_finite_depth_error().into_bytes(),
+    )
+}
+
+fn propfind(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> WebDavReply {
+    let depth = Depth::parse(req.header("depth"));
+    let cap = session.protocol.propfind_cap as usize;
+    let selector = match props::parse_selector(body_bytes(req)) {
+        Ok(s) => s,
+        Err(e) => return WebDavReply::text(400, "malformed_xml", e),
+    };
+    let mut targets: Vec<Target> = Vec::new();
+
+    if route.is_root() {
+        targets.push(Target {
+            href: "/".into(),
+            is_collection: true,
+            display_name: String::new(),
+            etag: None,
+            content_length: None,
+            content_type: None,
+            last_modified: None,
+            container_type: None,
+            dead: Vec::new(),
+            lockdiscovery_xml: String::new(),
+        });
+        if depth != Depth::Zero {
+            let mut containers: Vec<String> = Vec::new();
+            {
+                let catalog = session.catalog.read().expect("catalog");
+                for entry in catalog.list() {
+                    if entry.namespace.as_str() != session.namespace {
+                        continue;
+                    }
+                    let name = entry.name.as_str();
+                    if collections::is_hidden_container(name) {
+                        continue;
+                    }
+                    containers.push(name.to_string());
+                }
+            }
+            containers.sort();
+            containers.dedup();
+            for name in containers {
+                targets.push(target_collection(session, &name, None));
+            }
+        }
+    } else {
+        let container = route.container.clone().unwrap();
+        if !session.bucket_exists(&container) {
+            return WebDavReply::text(404, "not_found", format!("/{container}"));
+        }
+        match route.key.clone() {
+            None => {
+                targets.push(target_collection(session, &container, None));
+                if depth != Depth::Zero {
+                    let keys = match object_layer::list_keys(&session.s3, &container, "") {
+                        Ok(keys) => keys,
+                        Err(e) => return map_s3(e),
+                    };
+                    if depth == Depth::Infinity && keys.len() > cap {
+                        return finite_depth_refusal();
+                    }
+                    for (name, is_collection) in collections::members(&keys, "", depth) {
+                        targets.push(target_member(session, &container, &name, is_collection));
+                    }
+                }
+            }
+            Some(key) => {
+                let object_exists =
+                    object_layer::object_key_exists(&session.s3, &container, &key).unwrap_or(false);
+                let prefix = format!("{key}/");
+                let children =
+                    object_layer::list_keys(&session.s3, &container, &prefix).unwrap_or_default();
+                if object_exists {
+                    match target_object(session, &container, &key) {
+                        Some(t) => targets.push(t),
+                        None => {
+                            return WebDavReply::text(
+                                404,
+                                "not_found",
+                                format!("/{container}/{key}"),
+                            )
+                        }
+                    }
+                } else if !children.is_empty() {
+                    targets.push(target_collection(session, &container, Some(&format!("{key}/"))));
+                    if depth != Depth::Zero {
+                        if depth == Depth::Infinity && children.len() > cap {
+                            return finite_depth_refusal();
+                        }
+                        for (name, is_collection) in collections::members(&children, &prefix, depth)
+                        {
+                            targets.push(target_member(
+                                session,
+                                &container,
+                                &name,
+                                is_collection,
+                            ));
+                        }
+                    }
+                } else {
+                    return WebDavReply::text(404, "not_found", format!("/{container}/{key}"));
+                }
+            }
+        }
+    }
+
+    if depth == Depth::Infinity && targets.len() > cap {
+        return finite_depth_refusal();
+    }
+    let responses: Vec<OutResponse> = targets.iter().map(|t| t.response(&selector)).collect();
+    WebDavReply::multistatus(xml::render_multistatus(&responses))
+}
+
+/// `PROPPATCH` (T029/T032): set/remove dead properties in object `user_meta`;
+/// refuse live-property writes with a `207` per-property `403` status.
+fn proppatch(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> WebDavReply {
+    if route.is_root() {
+        return WebDavReply::text(405, "method_not_allowed", "PROPPATCH / is not supported");
+    }
+    let container = route.container.clone().unwrap();
+    if !session.bucket_exists(&container) {
+        return WebDavReply::text(404, "not_found", format!("/{container}"));
+    }
+    // A locked target requires the matching `If:` token (FR-041).
+    if let Some(refusal) = crate::locks::guard_write(session, req, route) {
+        return refusal;
+    }
+    let ops = match props::parse_proppatch(body_bytes(req)) {
+        Ok(ops) => ops,
+        Err(e) => return WebDavReply::text(400, "malformed_xml", e),
+    };
+    let is_collection = route.is_collection();
+    let key = route.key.clone();
+
+    // Load the current dead properties plus the object body/meta to preserve.
+    let (mut dead, original_meta, original_body) = if is_collection {
+        let (meta, body) = object_layer::read_stored_object(
+            &mut session.s3,
+            &container,
+            CONTAINER_DEAD_KEY,
+        )
+        .unwrap_or_else(|| (ObjectMeta::default(), Vec::new()));
+        (dead_from_meta(&meta), meta, body)
+    } else {
+        let key = key.clone().unwrap();
+        match object_layer::read_stored_object(&mut session.s3, &container, &key) {
+            Some((meta, body)) => (dead_from_meta(&meta), meta, body),
+            None => {
+                return WebDavReply::text(404, "not_found", format!("/{container}/{key}"));
+            }
+        }
+    };
+
+    let protected = Target::protected();
+    let mut applied: Vec<PropName> = Vec::new();
+    let mut refused: Vec<PropName> = Vec::new();
+    for op in ops {
+        match op {
+            PatchOp::Set(name, value) => {
+                if protected.contains(&name) {
+                    refused.push(name);
+                    continue;
+                }
+                dead.retain(|(n, _)| n != &name);
+                dead.push((name.clone(), value));
+                applied.push(name);
+            }
+            PatchOp::Remove(name) => {
+                if protected.contains(&name) {
+                    refused.push(name);
+                    continue;
+                }
+                dead.retain(|(n, _)| n != &name);
+                applied.push(name);
+            }
+        }
+    }
+
+    // Only persist when at least one dead property changed, so a live-only
+    // PROPPATCH leaves the file byte-for-byte unchanged (US2 sc.6).
+    if !applied.is_empty() {
+        let mut meta = original_meta;
+        meta.user_meta.retain(|(k, _)| !k.starts_with(props::DEAD_PROP_PREFIX));
+        for (name, value) in &dead {
+            meta.user_meta
+                .push((props::dead_prop_key(&name.ns, &name.name), value.clone()));
+        }
+        let target = if is_collection {
+            CONTAINER_DEAD_KEY.to_string()
+        } else {
+            key.clone().unwrap()
+        };
+        let reply = object_layer::put_object_with_meta(
+            &mut session.s3,
+            &container,
+            &target,
+            original_body,
+            meta,
+        );
+        if !matches!(
+            reply,
+            object_layer::S3Reply::Ok
+                | object_layer::S3Reply::OkHeaders(_)
+                | object_layer::S3Reply::NoContent
+        ) {
+            return map_s3(reply);
+        }
+    }
+
+    let href = if is_collection {
+        format!("/{container}/")
+    } else {
+        format!("/{container}/{}", key.unwrap())
+    };
+    let mut response = OutResponse::new(href);
+    if !applied.is_empty() {
+        response = response.propstat(200, applied.into_iter().map(OutProp::empty).collect());
+    }
+    if !refused.is_empty() {
+        response = response.propstat(403, refused.into_iter().map(OutProp::empty).collect());
+    }
+    if response.propstats.is_empty() {
+        response = response.propstat(200, Vec::new());
+    }
+    WebDavReply::multistatus(xml::render_multistatus(&[response]))
+}
+
+// --- COPY / MOVE (US4) ------------------------------------------------------
+
+/// A parsed `Destination` header (`absolute URL` or absolute path), resolved
+/// inside the bound namespace only (FR-050/FR-051).
+struct Dest {
+    host: Option<String>,
+    container: String,
+    key: Option<String>,
+}
+
+fn parse_destination(value: &str) -> Result<Dest, String> {
+    let value = value.trim();
+    let (host, path) = if let Some(rest) = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+    {
+        match rest.split_once('/') {
+            Some((h, p)) => (Some(h.to_string()), format!("/{p}")),
+            None => (Some(rest.to_string()), "/".to_string()),
+        }
+    } else {
+        (None, value.to_string())
+    };
+    let route = Route::parse(&path).map_err(|e| e.to_string())?;
+    let container = route
+        .container
+        .ok_or_else(|| "Destination resolves to the namespace root".to_string())?;
+    Ok(Dest {
+        host,
+        container,
+        key: route.key,
+    })
+}
+
+/// True when the addressed resource is a collection: a bucket root, a stored
+/// marker (`…​/`), or a synthesized prefix with children and no exact object.
+fn route_is_collection(session: &SessionState, container: &str, key: Option<&str>) -> bool {
+    match key {
+        None => true,
+        Some(k) if k.ends_with('/') => true,
+        Some(k) => {
+            if object_layer::object_key_exists(&session.s3, container, k).unwrap_or(false) {
+                return false;
+            }
+            let prefix = format!("{k}/");
+            !object_layer::list_keys(&session.s3, container, &prefix)
+                .unwrap_or_default()
+                .is_empty()
+        }
+    }
+}
+
+/// One source→destination member operation for a `COPY`/`MOVE`.
+struct CopyItem {
+    src_key: String,
+    dst_container: String,
+    dst_key: String,
+    /// False for a synthesized (marker-less) collection that must be materialised
+    /// as a zero-length destination marker.
+    existed_src: bool,
+}
+
+fn s3_reply_status(reply: &S3Reply) -> u16 {
+    match reply {
+        S3Reply::Error { code, .. } => status_for_s3(code),
+        S3Reply::NoContent => 204,
+        S3Reply::Ok => 200,
+        _ => 500,
+    }
+}
+
+/// `COPY`/`MOVE` within the namespace with `Depth`/`Overwrite`, own-descendant
+/// refusal, a cross-host `Destination` refusal, source removal on `MOVE`, and a
+/// partial multi-resource `207` (FR-050–FR-053; US4).
+fn copy_move(
+    session: &mut SessionState,
+    req: &WebDavRequest,
+    route: &Route,
+    is_move: bool,
+) -> WebDavReply {
+    let verb = if is_move { "MOVE" } else { "COPY" };
+    if route.is_root() {
+        return WebDavReply::text(405, "method_not_allowed", format!("{verb} / is not supported"));
+    }
+    let container = route.container.clone().unwrap();
+    if !session.bucket_exists(&container) {
+        return WebDavReply::text(404, "not_found", format!("/{container}"));
+    }
+    // MOVE deletes the source, so a locked source needs the matching token.
+    if is_move {
+        if let Some(refusal) = crate::locks::guard_write(session, req, route) {
+            return refusal;
+        }
+    }
+    let Some(dest_header) = req.header("destination") else {
+        return WebDavReply::text(400, "invalid_request", format!("{verb} requires a Destination header"));
+    };
+    let dest = match parse_destination(dest_header) {
+        Ok(d) => d,
+        Err(e) => return WebDavReply::text(400, "invalid_destination", e),
+    };
+    // A Destination on another host is refused before any data is touched.
+    if let Some(dest_host) = &dest.host {
+        let same = req
+            .header("host")
+            .map(|h| h.trim().eq_ignore_ascii_case(dest_host))
+            .unwrap_or(false);
+        if !same {
+            return WebDavReply::text(502, "bad_gateway", "Destination resolves to another host");
+        }
+    }
+
+    let src_key = route.key.clone();
+    let src_is_collection = route_is_collection(session, &container, src_key.as_deref());
+
+    // Into the source's own subtree → `409`, no partial work (FR-053).
+    if src_is_collection && dest.container == container {
+        if let (Some(sk), Some(dk)) = (&src_key, &dest.key) {
+            let src_norm = sk.trim_end_matches('/');
+            let dk_norm = dk.trim_end_matches('/');
+            if dk_norm == src_norm || dk_norm.starts_with(&format!("{src_norm}/")) {
+                return WebDavReply::text(
+                    409,
+                    "conflict",
+                    "destination is inside the source collection",
+                );
+            }
+        }
+    }
+
+    let overwrite_f = req
+        .header("overwrite")
+        .map(|v| v.trim().eq_ignore_ascii_case("f"))
+        .unwrap_or(false);
+    let depth = Depth::parse(req.header("depth"));
+
+    let mut plan: Vec<CopyItem> = Vec::new();
+    if src_is_collection {
+        let src_prefix = match &src_key {
+            Some(k) => format!("{}/", k.trim_end_matches('/')),
+            None => String::new(),
+        };
+        let dst_prefix = match &dest.key {
+            Some(k) => format!("{}/", k.trim_end_matches('/')),
+            None => String::new(),
+        };
+        if depth == Depth::Zero {
+            plan.push(CopyItem {
+                src_key: src_prefix.clone(),
+                dst_container: dest.container.clone(),
+                dst_key: dst_prefix.clone(),
+                existed_src: object_layer::object_key_exists(&session.s3, &container, &src_prefix)
+                    .unwrap_or(false),
+            });
+        } else {
+            let keys =
+                object_layer::list_keys(&session.s3, &container, &src_prefix).unwrap_or_default();
+            for k in keys {
+                let rel = k.strip_prefix(&src_prefix).unwrap_or(&k).to_string();
+                plan.push(CopyItem {
+                    dst_container: dest.container.clone(),
+                    dst_key: format!("{dst_prefix}{rel}"),
+                    src_key: k,
+                    existed_src: true,
+                });
+            }
+            if plan.is_empty() {
+                plan.push(CopyItem {
+                    src_key: src_prefix.clone(),
+                    dst_container: dest.container.clone(),
+                    dst_key: dst_prefix.clone(),
+                    existed_src: false,
+                });
+            }
+        }
+    } else {
+        let sk = src_key.clone().unwrap();
+        let dst_key = match &dest.key {
+            Some(k) => k.clone(),
+            None => sk.rsplit('/').next().unwrap_or(&sk).to_string(),
+        };
+        plan.push(CopyItem {
+            src_key: sk,
+            dst_container: dest.container.clone(),
+            dst_key,
+            existed_src: true,
+        });
+    }
+
+    let mut results: Vec<(String, u16)> = Vec::new();
+    let mut any_fail = false;
+    let mut any_204 = false;
+    for item in &plan {
+        let dest_href = format!("/{}/{}", item.dst_container, item.dst_key);
+        // A member destination may be independently locked.
+        if crate::locks::guard_write_href(session, req, &dest_href).is_some() {
+            any_fail = true;
+            results.push((dest_href, 423));
+            continue;
+        }
+        let dest_exists =
+            object_layer::object_key_exists(&session.s3, &item.dst_container, &item.dst_key)
+                .unwrap_or(false)
+                || (!item.dst_key.is_empty()
+                    && item.dst_key.ends_with('/')
+                    && !object_layer::list_keys(
+                        &session.s3,
+                        &item.dst_container,
+                        &item.dst_key,
+                    )
+                    .unwrap_or_default()
+                    .is_empty());
+        if overwrite_f && dest_exists {
+            any_fail = true;
+            results.push((dest_href, 412));
+            continue;
+        }
+        let created = !dest_exists;
+        let outcome = if item.existed_src {
+            let source = format!("{container}/{}", item.src_key);
+            object_layer::copy_object(
+                &mut session.s3,
+                &item.dst_container,
+                &item.dst_key,
+                &source,
+                "COPY",
+                &ObjectMeta::default(),
+            )
+        } else {
+            // Materialise a synthesized collection as a zero-length marker.
+            object_layer::put_object_with_meta(
+                &mut session.s3,
+                &item.dst_container,
+                &item.dst_key,
+                Vec::new(),
+                ObjectMeta::default(),
+            )
+        };
+        match outcome {
+            S3Reply::Xml(_) | S3Reply::OkHeaders(_) | S3Reply::Ok => {
+                if is_move && item.existed_src {
+                    let _ = object_layer::s3_dispatch(
+                        &mut session.s3,
+                        "DELETEOBJECT",
+                        &[container.as_str(), item.src_key.as_str()],
+                    );
+                }
+                if created {
+                    results.push((dest_href, 201));
+                } else {
+                    any_204 = true;
+                    results.push((dest_href, 204));
+                }
+            }
+            other => {
+                any_fail = true;
+                results.push((dest_href, s3_reply_status(&other)));
+            }
+        }
+    }
+
+    // MOVE of a whole container drops the now-empty source bucket.
+    if is_move && src_is_collection && src_key.is_none() {
+        let _ = object_layer::s3_dispatch(&mut session.s3, "DELETEBUCKET", &[container.as_str()]);
+    }
+
+    if !any_fail {
+        return WebDavReply::empty(if any_204 { 204 } else { 201 });
+    }
+    if results.len() == 1 {
+        let (href, status) = &results[0];
+        if *status == 423 {
+            return WebDavReply::bytes(
+                423,
+                "application/xml; charset=utf-8",
+                xml::lock_token_submitted_error().into_bytes(),
+            );
+        }
+        return WebDavReply::text(*status, "copy_move_failed", href.clone());
+    }
+    WebDavReply::multistatus(xml::render_status_multistatus(&results))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn req<'a>(method: &'a str, target: &'a str, headers: &'a [(String, String)], body: &'a [u8]) -> WebDavRequest<'a> {
+        WebDavRequest {
+            method,
+            target,
+            headers,
+            body: WebDavBody::Buffered(body),
+        }
+    }
+
     #[test]
     fn must_verbs_smoke() {
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo(cat);
-        assert!(matches!(dispatch(&mut s, "MKCOL", &["/dir"]), WebDavReply::Ok));
-        assert!(matches!(
-            dispatch(&mut s, "PUT", &["/dir/f", "hi"]),
-            WebDavReply::Ok
-        ));
-        match dispatch(&mut s, "GET", &["/dir/f"]) {
-            WebDavReply::Body(b) => assert_eq!(b, b"hi"),
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(
-            dispatch(&mut s, "COPY", &["/dir/f", "/dir/g"]),
-            WebDavReply::Ok
-        ));
-        assert!(matches!(
-            dispatch(&mut s, "MOVE", &["/dir/g", "/dir/h"]),
-            WebDavReply::Ok
-        ));
-        assert!(matches!(
-            dispatch(&mut s, "PROPFIND", &["/"]),
-            WebDavReply::MultiStatus(_)
-        ));
-        assert!(matches!(
-            dispatch(&mut s, "DELETE", &["/dir/h"]),
-            WebDavReply::Ok
-        ));
+        let h: Vec<(String, String)> = Vec::new();
+        assert_eq!(dispatch(&mut s, &req("MKCOL", "/dir", &h, b"")).status, 201);
+        assert_eq!(dispatch(&mut s, &req("PUT", "/dir/f", &h, b"hi")).status, 201);
+        let r = dispatch(&mut s, &req("GET", "/dir/f", &h, b""));
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"hi");
+        assert_eq!(dispatch(&mut s, &req("PROPFIND", "/", &h, b"")).status, 207);
+        assert_eq!(dispatch(&mut s, &req("DELETE", "/dir/f", &h, b"")).status, 204);
     }
 
     #[test]
-    fn head_and_options_must_not() {
+    fn must_verbs_pass_the_classify_gate() {
+        // R15/T016: HEAD, OPTIONS, LOCK, UNLOCK and REPORT are Must verbs now.
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
-        let mut s = SessionState::demo(cat);
-        for verb in ["HEAD", "OPTIONS"] {
-            match dispatch(&mut s, verb, &["/f"]) {
-                WebDavReply::Error { code, .. } => assert_eq!(code, "compat_must_not"),
-                other => panic!("{verb}: {other:?}"),
-            }
+        let s = SessionState::demo(cat);
+        for verb in ["HEAD", "OPTIONS", "LOCK", "UNLOCK", "REPORT"] {
+            assert!(
+                crate::router::classify_gate(s.profile, verb).is_ok(),
+                "{verb} must be Must, not compat_must_not"
+            );
         }
     }
 
     #[test]
-    fn lock_must_not() {
+    fn unsupported_verb_refused_with_stable_code() {
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo(cat);
-        match dispatch(&mut s, "LOCK", &["/f"]) {
-            WebDavReply::Error { code, .. } => assert_eq!(code, "compat_must_not"),
-            other => panic!("{other:?}"),
-        }
+        let h: Vec<(String, String)> = Vec::new();
+        let r = dispatch(&mut s, &req("ACL", "/f", &h, b""));
+        assert_eq!(r.status, 403);
+        assert_eq!(r.code, "compat_must_not");
+    }
+
+    #[test]
+    fn options_advertises_class_1_and_2() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo(cat);
+        let h: Vec<(String, String)> = Vec::new();
+        let r = dispatch(&mut s, &req("OPTIONS", "/", &h, b""));
+        assert_eq!(r.status, 200);
+        assert!(r.headers.iter().any(|(k, v)| k == "DAV" && v == "1, 2"));
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Allow" && v.contains("PROPFIND")));
+        assert!(r.headers.iter().any(|(k, _)| k == "MS-Author-Via"));
     }
 }

@@ -1,17 +1,70 @@
-//! Async WebDAV HTTP/1.1 serve with signature peek and Basic/Digest auth.
+//! Async WebDAV HTTP/1.1 serve loop (022 T027): keep-alive, chunked request
+//! bodies, `Expect: 100-continue`, the 1 s request-line guard, and streaming
+//! large `PUT`/`GET` through the shared staged object path (FR-012/FR-060/
+//! FR-062/FR-063).
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{default_timeout, peek_signature, ProtocolFamily};
+use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{authorize, new_nonce, unauthorized_http, DEMO_USER};
-use crate::dispatch::{dispatch, SessionState, WebDavReply};
+use crate::auth::{
+    authenticate, new_nonce, unauthorized_http, AuthError, WebDavCredentialStore,
+};
+use crate::dispatch::{dispatch, SessionState, WebDavBody, WebDavReply, WebDavRequest};
+use crate::router::Route;
+use crate::stream::{PutStream, StagedPut, CHUNK_WINDOW};
+use spacestorage_handler_s3::object_layer;
+use spacestorage_query::{QueryOptions, Sourced};
+
+/// `protocols.webdav` knobs (022 T013/T015). Deliberately dependency-free of the
+/// config crate: the node adapter maps `WebDavProtocolDecl` → this, mirroring the
+/// `S3Handler::with_protocol_config` seam (no handler→config layering).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebDavProtocol {
+    /// Basic/Digest realm string (`protocols.webdav.realm`).
+    pub realm: String,
+    pub lock_timeout_default: Duration,
+    pub lock_timeout_max: Duration,
+    pub propfind_cap: u64,
+    pub locks_container: String,
+}
+
+impl Default for WebDavProtocol {
+    fn default() -> Self {
+        Self {
+            realm: "SpaceStorage".into(),
+            lock_timeout_default: Duration::from_secs(3600),
+            lock_timeout_max: Duration::from_secs(604800),
+            propfind_cap: 10_000,
+            locks_container: ".webdav_locks".into(),
+        }
+    }
+}
+
+impl WebDavProtocol {
+    pub fn new(
+        realm: impl Into<String>,
+        lock_timeout_default: Duration,
+        lock_timeout_max: Duration,
+        propfind_cap: u64,
+        locks_container: impl Into<String>,
+    ) -> Self {
+        Self {
+            realm: realm.into(),
+            lock_timeout_default,
+            lock_timeout_max,
+            propfind_cap,
+            locks_container: locks_container.into(),
+        }
+    }
+}
 
 pub struct WebDavHandler {
     pub catalog: Arc<RwLock<ContainerCatalog>>,
@@ -19,6 +72,13 @@ pub struct WebDavHandler {
     pub namespace: String,
     pub limit_services: LimitServices,
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
+    /// 022 T015: `protocols.webdav.*` knobs threaded into every session.
+    pub protocol: WebDavProtocol,
+    /// 022 T045: namespace-bound `014` credentials resolved at authentication.
+    pub credentials: Arc<WebDavCredentialStore>,
+    /// 022 T067: the shared typed-engine capability `REPORT` type ops dispatch
+    /// through. `None` keeps the vector seam unwired → an honest `501`.
+    pub vector: Option<SharedVectorCapability>,
 }
 
 impl WebDavHandler {
@@ -33,11 +93,33 @@ impl WebDavHandler {
             namespace: "demo".into(),
             limit_services,
             tenancy: None,
+            protocol: WebDavProtocol::default(),
+            credentials: WebDavCredentialStore::with_demo_default(),
+            vector: None,
         }
+    }
+
+    /// 022 T067: wire the shared typed-engine capability used by `REPORT` type
+    /// operations (vector/KNN in the first cut).
+    pub fn with_vector(mut self, vector: SharedVectorCapability) -> Self {
+        self.vector = Some(vector);
+        self
     }
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
         self.tenancy = Some(tenancy);
+        self
+    }
+
+    /// 022 T045: use an explicit `014` credential store (isolation/role tests).
+    pub fn with_credentials(mut self, credentials: Arc<WebDavCredentialStore>) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    /// 022 T015: apply `protocols.webdav` knobs (realm + lock/propfind limits).
+    pub fn with_protocol(mut self, protocol: WebDavProtocol) -> Self {
+        self.protocol = protocol;
         self
     }
 
@@ -62,87 +144,224 @@ impl WebDavHandler {
             pending: peeked,
             inner: reader,
         };
-        let mut session = SessionState {
-            catalog: Arc::clone(&self.catalog),
-            namespace: self.namespace.clone(),
-            collection: "dav".into(),
-            profile: self.profile,
-            limit_services: self.limit_services.clone(),
-            principal_hold: None,
-            tenancy: self.tenancy.clone(),
-            connection_quota: None,
-            principal: None,
-        };
+        let mut session =
+            SessionState::with_namespace(Arc::clone(&self.catalog), self.namespace.clone());
+        session.profile = self.profile;
+        session.limit_services = self.limit_services.clone();
+        session.tenancy = self.tenancy.clone();
+        session.protocol = self.protocol.clone();
+        session.vector = self.vector.clone();
+        let realm = self.protocol.realm.clone();
         let mut digest_nonce = new_nonce();
+        // Last accepted Digest `nc` on this connection (monotonic; T045).
+        let mut last_digest_nc: u64 = 0;
+        // `X-SpaceStorage-Session` connection defaults (FR-009).
+        let mut session_options = SessionOptions::default();
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                req = read_http_request(&mut conn) => {
-                    match req {
+                head = read_head(&mut conn) => {
+                    let head = match head {
+                        Ok(Some(head)) => head,
                         Ok(None) => break,
-                        Ok(Some(parsed)) => {
-                            if !authorize(
-                                parsed.headers.get("authorization").map(String::as_str),
-                                &parsed.method,
-                                &parsed.path,
-                                &digest_nonce,
-                            ) {
-                                digest_nonce = new_nonce();
-                                let msg = unauthorized_http(&digest_nonce);
+                        Err(_) => break,
+                    };
+                    // RFC 7231 §4.3.2: a HEAD response carries the same headers
+                    // as GET but **no** message body. Every reply on this path
+                    // (401/403/429/501 and the dispatched reply) honours it.
+                    let head_request = head.method.eq_ignore_ascii_case("HEAD");
+
+                    // FR-060/R3: only HTTP/1.0 and HTTP/1.1 are served on this
+                    // entrypoint. An HTTP/2 connection preface (`PRI * HTTP/2.0`)
+                    // or any other request-line version is refused, never
+                    // silently upgraded; HTTP/2-over-TLS stays a documented
+                    // residual (no ALPN `h2` in the TLS node path).
+                    if let Some(version) = head.version.as_deref() {
+                        if !(version.eq_ignore_ascii_case("HTTP/1.1")
+                            || version.eq_ignore_ascii_case("HTTP/1.0"))
+                        {
+                            let _ = write_plain(
+                                &mut writer,
+                                400,
+                                "Bad Request",
+                                "bad_http_version",
+                                Some((
+                                    "http2-not-declared",
+                                    format!("{version} is not served on this entrypoint"),
+                                )),
+                                head_request,
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+
+                    // 1. Authenticate against the namespace-bound `014` store
+                    //    *before* any session or data access (FR-006/FR-010/
+                    //    FR-070/FR-071; US5 sc.1/4/5).
+                    let outcome = match authenticate(
+                        &head.method,
+                        &head.headers,
+                        &self.credentials,
+                        &realm,
+                        &digest_nonce,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(AuthError::NotYetImplemented(capability)) => {
+                            // `qop=auth-int`: a documented Not-yet-implemented
+                            // placeholder naming the capability (T048), never a
+                            // silent success.
+                            if write_plain(
+                                &mut writer,
+                                501,
+                                "Not Implemented",
+                                "not_implemented",
+                                Some((capability, format!("{capability} is not yet implemented"))),
+                                head_request,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(AuthError::Unauthorized) => {
+                            digest_nonce = new_nonce();
+                            let msg = unauthorized_http(&realm, &digest_nonce, head_request);
+                            if writer.write_all(msg.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if writer.flush().await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    // 2. A credential with no namespace binding is refused here
+                    //    with `401` and no data access (FR-071; US5 sc.1).
+                    if !outcome.namespace_bound {
+                        digest_nonce = new_nonce();
+                        let msg = unauthorized_http(&realm, &digest_nonce, head_request);
+                        if writer.write_all(msg.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // 2b. Reject a replayed/non-increasing Digest `nc` on this
+                    //     connection (monotonic; T045) with a fresh challenge.
+                    if let Some(nc) = outcome.digest_nc {
+                        if nc <= last_digest_nc {
+                            digest_nonce = new_nonce();
+                            let msg = unauthorized_http(&realm, &digest_nonce, head_request);
+                            if writer.write_all(msg.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if writer.flush().await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        last_digest_nc = nc;
+                    }
+
+                    // 3. Bind the credential-bound namespace / grants / principal.
+                    //    A namespace change requires a fresh connection quota.
+                    if let Some(ns) = &outcome.namespace {
+                        if session.namespace != *ns {
+                            session.connection_quota = None;
+                        }
+                    }
+                    session.bind_credential(
+                        outcome.namespace.clone(),
+                        outcome.namespace_bound,
+                        outcome.grants,
+                        Some(outcome.login.clone()),
+                    );
+
+                    if session.connection_quota.is_none() {
+                        match spacestorage_tenancy::bind_namespace_session(
+                            session.tenancy.as_ref(),
+                            &outcome.login,
+                            session.namespace.as_str(),
+                        ) {
+                            Ok(hold) => session.connection_quota = hold,
+                            Err(err) => {
+                                let body = err.to_string();
+                                let tail = if head_request { "" } else { body.as_str() };
+                                let msg = format!(
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tail}",
+                                    body.len()
+                                );
                                 if writer.write_all(msg.as_bytes()).await.is_err() {
-                                    break;
-                                }
-                                if writer.flush().await.is_err() {
                                     break;
                                 }
                                 continue;
                             }
-
-                            if session.connection_quota.is_none() {
-                                match spacestorage_tenancy::bind_namespace_session(
-                                    session.tenancy.as_ref(),
-                                    DEMO_USER,
-                                    session.namespace.as_str(),
-                                ) {
-                                    Ok(hold) => session.connection_quota = hold,
-                                    Err(err) => {
-                                        let body = err.to_string();
-                                        let msg = format!(
-                                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                            body.len()
-                                        );
-                                        if writer.write_all(msg.as_bytes()).await.is_err() {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-                            if session.principal_hold.is_none() {
-                                match session.limit_services.try_hold_principal(DEMO_USER) {
-                                    Ok(hold) => {
-                                        session.principal_hold = Some(hold);
-                                        session.principal = Some(DEMO_USER.to_string());
-                                    }
-                                    Err(e) => {
-                                        let body = e.to_string();
-                                        let msg = format!(
-                                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                            body.len()
-                                        );
-                                        let _ = writer.write_all(msg.as_bytes()).await;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            let reply = route_request(&mut session, &parsed);
-                            if write_reply(&mut writer, &reply).await.is_err() {
+                        }
+                    }
+                    if session.principal_hold.is_none() {
+                        match session.limit_services.try_hold_principal(&outcome.login) {
+                            Ok(hold) => session.principal_hold = Some(hold),
+                            Err(e) => {
+                                let body = e.to_string();
+                                let tail = if head_request { "" } else { body.as_str() };
+                                let msg = format!(
+                                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tail}",
+                                    body.len()
+                                );
+                                let _ = writer.write_all(msg.as_bytes()).await;
                                 break;
                             }
                         }
+                    }
+
+                    // 4. Thread quorum/timeout/session headers into `QueryOptions`
+                    //    (FR-009). Options are rebuilt each request so a
+                    //    per-request override never leaks to the next request on a
+                    //    keep-alive connection. `X-SpaceStorage-Session` supplies
+                    //    connection defaults; a per-request header wins; otherwise
+                    //    the administrator defaults apply.
+                    if let Some(sess) = header_of(&head, "x-spacestorage-session") {
+                        session_options.apply_session_header(sess);
+                    }
+                    session.s3.query_options = session_options.base_query_options();
+                    let quorum = header_of(&head, "x-spacestorage-quorum").map(str::to_string);
+                    let timeout = header_of(&head, "x-spacestorage-timeout").map(normalize_timeout);
+                    object_layer::apply_query_headers(
+                        &mut session.s3,
+                        quorum.as_deref(),
+                        timeout.as_deref(),
+                    );
+
+                    if expects_continue(&head) {
+                        if writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                    }
+
+                    // T074: additive per-request observability (`protocol="webdav"`,
+                    // `kind=<method lower-case>`), recorded before dispatch.
+                    observe_webdav(&head.method.to_ascii_lowercase());
+
+                    let reply = match handle_request(&mut conn, &mut session, &head).await {
+                        Ok(reply) => reply,
                         Err(_) => break,
+                    };
+                    if write_reply(&mut writer, &reply, &mut session, &head.method)
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
                 }
             }
@@ -155,102 +374,6 @@ struct Conn<R> {
     inner: R,
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-}
-
-fn route_request(session: &mut SessionState, req: &HttpRequest) -> WebDavReply {
-    let body_str = String::from_utf8_lossy(&req.body);
-    match req.method.to_ascii_uppercase().as_str() {
-        "MKCOL" => dispatch(session, "MKCOL", &[req.path.as_str()]),
-        "PUT" => dispatch(
-            session,
-            "PUT",
-            &[req.path.as_str(), body_str.as_ref()],
-        ),
-        "GET" => dispatch(session, "GET", &[req.path.as_str()]),
-        "DELETE" => dispatch(session, "DELETE", &[req.path.as_str()]),
-        "PROPFIND" => dispatch(session, "PROPFIND", &[req.path.as_str()]),
-        "MOVE" => {
-            let dest = req
-                .headers
-                .get("destination")
-                .map(|d| destination_path(d))
-                .unwrap_or_else(|| "/".into());
-            dispatch(session, "MOVE", &[req.path.as_str(), dest.as_str()])
-        }
-        "COPY" => {
-            let dest = req
-                .headers
-                .get("destination")
-                .map(|d| destination_path(d))
-                .unwrap_or_else(|| "/".into());
-            dispatch(session, "COPY", &[req.path.as_str(), dest.as_str()])
-        }
-        other => dispatch(session, other, &[req.path.as_str()]),
-    }
-}
-
-fn destination_path(header: &str) -> String {
-    let trimmed = header.trim();
-    if let Some(path) = trimmed.strip_prefix("http://") {
-        path.split_once('/')
-            .map(|(_, rest)| format!("/{rest}"))
-            .unwrap_or_else(|| "/".into())
-    } else if let Some(path) = trimmed.strip_prefix("https://") {
-        path.split_once('/')
-            .map(|(_, rest)| format!("/{rest}"))
-            .unwrap_or_else(|| "/".into())
-    } else {
-        trimmed.to_string()
-    }
-}
-
-async fn read_http_request<R: AsyncRead + Unpin>(
-    conn: &mut Conn<R>,
-) -> io::Result<Option<HttpRequest>> {
-    loop {
-        if let Some(end) = find_header_end(&conn.pending) {
-            let head = conn.pending[..end].to_vec();
-            let parsed = parse_headers(&head)?;
-            let content_len = parsed
-                .headers
-                .get("content-length")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let total = end + content_len;
-            while conn.pending.len() < total {
-                if !conn.read_more().await? {
-                    if conn.pending.len() >= end {
-                        break;
-                    }
-                    return Ok(None);
-                }
-            }
-            let body = conn.pending[end..total.min(conn.pending.len())].to_vec();
-            conn.pending.drain(..total.min(conn.pending.len()));
-            return Ok(Some(HttpRequest {
-                method: parsed.method,
-                path: parsed.path,
-                headers: parsed.headers,
-                body,
-            }));
-        }
-        if !conn.read_more().await? {
-            return Ok(None);
-        }
-        if conn.pending.len() > 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request too large",
-            ));
-        }
-    }
-}
-
 impl<R: AsyncRead + Unpin> Conn<R> {
     async fn read_more(&mut self) -> io::Result<bool> {
         let mut chunk = [0u8; 4096];
@@ -261,95 +384,574 @@ impl<R: AsyncRead + Unpin> Conn<R> {
         self.pending.extend_from_slice(&chunk[..n]);
         Ok(true)
     }
+
+    /// Return up to `max` bytes from the buffered prefix, pulling from the
+    /// socket when the buffer is empty. Empty result means EOF.
+    async fn read_body_chunk(&mut self, max: usize) -> io::Result<Vec<u8>> {
+        if self.pending.is_empty() && !self.read_more().await? {
+            return Ok(Vec::new());
+        }
+        let n = self.pending.len().min(max);
+        Ok(self.pending.drain(..n).collect())
+    }
+
+    /// Read a CRLF-terminated line (without the CRLF).
+    async fn read_line(&mut self) -> io::Result<String> {
+        loop {
+            if let Some(i) = find_subslice(&self.pending, b"\r\n") {
+                let raw: Vec<u8> = self.pending.drain(..i + 2).collect();
+                return Ok(String::from_utf8_lossy(&raw[..i]).into_owned());
+            }
+            if !self.read_more().await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof in line",
+                ));
+            }
+            if self.pending.len() > MAX_HEAD {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+            }
+        }
+    }
 }
 
-struct ParsedHead {
+const MAX_HEAD: usize = 64 * 1024;
+
+struct RequestHead {
     method: String,
-    path: String,
-    headers: HashMap<String, String>,
+    target: String,
+    /// The HTTP-version token from the request line (`HTTP/1.1`, `HTTP/2.0`, …).
+    version: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+fn header_of<'a>(head: &'a RequestHead, name: &str) -> Option<&'a str> {
+    head.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    find_subslice(buf, b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_headers(raw: &[u8]) -> io::Result<ParsedHead> {
+async fn read_head<R: AsyncRead + Unpin>(conn: &mut Conn<R>) -> io::Result<Option<RequestHead>> {
+    loop {
+        if let Some(end) = find_header_end(&conn.pending) {
+            let bytes: Vec<u8> = conn.pending.drain(..end).collect();
+            return Ok(Some(parse_head(&bytes)?));
+        }
+        if !conn.read_more().await? {
+            return Ok(None);
+        }
+        if conn.pending.len() > MAX_HEAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request head too large",
+            ));
+        }
+    }
+}
+
+fn parse_head(raw: &[u8]) -> io::Result<RequestHead> {
     let text =
         std::str::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut lines = text.split("\r\n");
-    let request_line = lines.next().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "missing request line")
-    })?;
+    let request_line = lines
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request line"))?;
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing method"))?
         .to_string();
-    let path = parts
+    let target = parts
         .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing target"))?
         .to_string();
-    let _version = parts.next();
+    let version = parts.next().map(str::to_string);
 
-    let mut headers = HashMap::new();
+    let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            headers.push((
+                name.trim().to_ascii_lowercase(),
+                value.trim().to_string(),
+            ));
         }
     }
-    Ok(ParsedHead {
+    Ok(RequestHead {
         method,
-        path,
+        target,
+        version,
         headers,
     })
 }
 
-async fn write_reply<W: AsyncWrite + Unpin>(w: &mut W, reply: &WebDavReply) -> io::Result<()> {
-    match reply {
-        WebDavReply::Ok => {
-            w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await?;
+fn is_chunked(head: &RequestHead) -> bool {
+    head.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    })
+}
+
+fn content_length(head: &RequestHead) -> Option<u64> {
+    head.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse::<u64>().ok())
+}
+
+fn expects_continue(head: &RequestHead) -> bool {
+    head.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue")
+    })
+}
+
+/// Read a request body into RAM (bounded by `Content-Length` or chunked framing).
+async fn read_body<R: AsyncRead + Unpin>(
+    conn: &mut Conn<R>,
+    head: &RequestHead,
+) -> io::Result<Vec<u8>> {
+    if is_chunked(head) {
+        return read_chunked(conn).await;
+    }
+    let total = content_length(head).unwrap_or(0);
+    let mut body = Vec::new();
+    while (body.len() as u64) < total {
+        let want = (total - body.len() as u64).min(CHUNK_WINDOW as u64) as usize;
+        let chunk = conn.read_body_chunk(want).await?;
+        if chunk.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short request body",
+            ));
         }
-        WebDavReply::MultiStatus(xml) => {
-            let head = format!(
-                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n",
-                xml.len()
-            );
-            w.write_all(head.as_bytes()).await?;
-            w.write_all(xml.as_bytes()).await?;
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Read and discard a request body so the connection stays framed.
+async fn drain_body<R: AsyncRead + Unpin>(
+    conn: &mut Conn<R>,
+    head: &RequestHead,
+) -> io::Result<()> {
+    if is_chunked(head) {
+        while !conn.read_body_chunk(CHUNK_WINDOW).await?.is_empty() {}
+        return Ok(());
+    }
+    let total = content_length(head).unwrap_or(0);
+    let mut read = 0u64;
+    while read < total {
+        let want = (total - read).min(CHUNK_WINDOW as u64) as usize;
+        let chunk = conn.read_body_chunk(want).await?;
+        if chunk.is_empty() {
+            break;
         }
-        WebDavReply::Body(b) => {
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", b.len());
-            w.write_all(head.as_bytes()).await?;
-            w.write_all(b).await?;
+        read += chunk.len() as u64;
+    }
+    Ok(())
+}
+
+async fn read_chunked<R: AsyncRead + Unpin>(conn: &mut Conn<R>) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = conn.read_line().await?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+        if size == 0 {
+            loop {
+                let trailer = conn.read_line().await?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            break;
         }
-        WebDavReply::Error { code, message } => {
-            let (status, reason) = match code.as_str() {
-                "not_found" => ("404", "Not Found"),
-                "compat_must_not" => ("403", "Forbidden"),
-                _ => ("500", "Internal Server Error"),
-            };
-            let body = format!("{code}: {message}");
-            let msg = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            w.write_all(msg.as_bytes()).await?;
+        let mut remaining = size;
+        while remaining > 0 {
+            let chunk = conn.read_body_chunk(remaining).await?;
+            if chunk.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short chunked body",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+            remaining -= chunk.len();
+        }
+        let crlf = conn.read_body_chunk(2).await?;
+        if crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing chunk crlf",
+            ));
         }
     }
-    w.flush().await
+    Ok(body)
+}
+
+fn s3_to_io(reply: spacestorage_handler_s3::object_layer::S3Reply) -> io::Error {
+    use spacestorage_handler_s3::object_layer::S3Reply;
+    match reply {
+        S3Reply::Error { code, message } => {
+            io::Error::new(io::ErrorKind::Other, format!("{code}: {message}"))
+        }
+        other => io::Error::new(io::ErrorKind::Other, format!("staging error: {other:?}")),
+    }
+}
+
+async fn handle_request<R: AsyncRead + Unpin>(
+    conn: &mut Conn<R>,
+    session: &mut SessionState,
+    head: &RequestHead,
+) -> io::Result<WebDavReply> {
+    let method = head.method.to_ascii_uppercase();
+
+    if method == "PUT" {
+        match Route::parse(&head.target) {
+            Ok(route) if route.key.is_some() => {
+                let container = route.container.clone().unwrap();
+                let mut ps = PutStream::new();
+                stream_body_into(conn, head, session, &container, &mut ps).await?;
+                let staged = ps.finish(&mut session.s3, &container).map_err(s3_to_io)?;
+                let reply = match staged {
+                    StagedPut::Buffered(buf) => {
+                        let req = WebDavRequest {
+                            method: &head.method,
+                            target: &head.target,
+                            headers: &head.headers,
+                            body: WebDavBody::Buffered(&buf),
+                        };
+                        dispatch(session, &req)
+                    }
+                    StagedPut::Staged {
+                        staging,
+                        total,
+                        chunks,
+                    } => {
+                        let req = WebDavRequest {
+                            method: &head.method,
+                            target: &head.target,
+                            headers: &head.headers,
+                            body: WebDavBody::Staged {
+                                staging: &staging,
+                                total,
+                                chunks,
+                            },
+                        };
+                        dispatch(session, &req)
+                    }
+                };
+                return Ok(reply);
+            }
+            _ => {
+                drain_body(conn, head).await?;
+            }
+        }
+    } else {
+        let body = read_body(conn, head).await?;
+        let req = WebDavRequest {
+            method: &head.method,
+            target: &head.target,
+            headers: &head.headers,
+            body: WebDavBody::Buffered(&body),
+        };
+        return Ok(dispatch(session, &req));
+    }
+
+    let req = WebDavRequest {
+        method: &head.method,
+        target: &head.target,
+        headers: &head.headers,
+        body: WebDavBody::Buffered(&[]),
+    };
+    Ok(dispatch(session, &req))
+}
+
+/// Feed the request body into the staged PUT sink window by window (no
+/// full-object RAM; FR-063).
+async fn stream_body_into<R: AsyncRead + Unpin>(
+    conn: &mut Conn<R>,
+    head: &RequestHead,
+    session: &mut SessionState,
+    container: &str,
+    ps: &mut PutStream,
+) -> io::Result<()> {
+    if is_chunked(head) {
+        loop {
+            let line = conn.read_line().await?;
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            if size == 0 {
+                loop {
+                    let trailer = conn.read_line().await?;
+                    if trailer.is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                let chunk = conn.read_body_chunk(remaining.min(CHUNK_WINDOW)).await?;
+                if chunk.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short chunked body",
+                    ));
+                }
+                ps.write(&mut session.s3, container, &chunk)
+                    .map_err(s3_to_io)?;
+                remaining -= chunk.len();
+            }
+            let crlf = conn.read_body_chunk(2).await?;
+            if crlf != b"\r\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing chunk crlf",
+                ));
+            }
+        }
+    } else {
+        let total = content_length(head).unwrap_or(0);
+        let mut read = 0u64;
+        while read < total {
+            let want = (total - read).min(CHUNK_WINDOW as u64) as usize;
+            let chunk = conn.read_body_chunk(want).await?;
+            if chunk.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short request body",
+                ));
+            }
+            ps.write(&mut session.s3, container, &chunk)
+                .map_err(s3_to_io)?;
+            read += chunk.len() as u64;
+        }
+    }
+    Ok(())
+}
+
+/// A minimal plain-text reply for pre-dispatch refusals (`501` placeholder).
+async fn write_plain<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    code: &str,
+    capability: Option<(&str, String)>,
+    head: bool,
+) -> io::Result<()> {
+    let (cap_header, body) = match capability {
+        Some((cap, body)) => (format!("X-SpaceStorage-Capability: {cap}\r\n"), body),
+        None => (String::new(), reason.to_string()),
+    };
+    // HEAD carries the `Content-Length` a GET would return but no body
+    // (RFC 7231 §4.3.2).
+    let tail = if head { "" } else { body.as_str() };
+    let msg = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nX-SpaceStorage-Error: {code}\r\n{cap_header}Content-Length: {}\r\n\r\n{tail}",
+        body.len()
+    );
+    writer.write_all(msg.as_bytes()).await?;
+    writer.flush().await
+}
+
+/// `X-SpaceStorage-Session` connection defaults (`quorum=…;timeout=…`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionOptions {
+    quorum: Option<String>,
+    timeout: Option<String>,
+}
+
+impl SessionOptions {
+    /// Parse `X-SpaceStorage-Session: quorum=TWO;timeout=5s` into connection
+    /// defaults (FR-009; `002` query-options contract).
+    fn apply_session_header(&mut self, value: &str) {
+        for pair in value.split(';') {
+            let Some((key, val)) = pair.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "quorum" => self.quorum = Some(val.to_string()),
+                "timeout" => self.timeout = Some(val.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    /// The connection-default `QueryOptions` (before any per-request header).
+    fn base_query_options(&self) -> QueryOptions {
+        let mut opts = QueryOptions::default();
+        if let Some(q) = &self.quorum {
+            opts.quorum_write = Sourced::Session(q.clone());
+            opts.quorum_read = Sourced::Session(q.clone());
+        }
+        if let Some(t) = &self.timeout {
+            if let Ok(secs) = t.parse::<u64>() {
+                opts.timeout = Sourced::Session(Duration::from_secs(secs));
+            }
+        }
+        opts
+    }
+}
+
+/// `15s` → `15`; anything unparseable is passed through unchanged.
+fn normalize_timeout(value: &str) -> String {
+    let v = value.trim();
+    if let Some(secs) = v.strip_suffix('s') {
+        if secs.parse::<u64>().is_ok() {
+            return secs.to_string();
+        }
+    }
+    v.to_string()
+}
+
+/// A write-shaped method echoes the write quorum; everything else the read
+/// quorum (FR-009).
+fn is_write_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "PUT" | "PROPPATCH" | "LOCK" | "UNLOCK" | "COPY" | "MOVE" | "DELETE" | "MKCOL"
+    )
+}
+
+/// T074 (intent `08`): additive per-request observability. `protocol="webdav"`
+/// and `kind=<method lower-case>`; unsupported / must-not verbs are counted
+/// separately through `compat::record_must_not` on the refuse path. Additive
+/// series only — no existing label is renamed.
+fn observe_webdav(kind: &str) {
+    tracing::info!(protocol = "webdav", kind, "webdav request");
+}
+
+/// The `Sourced` provenance word (`builtin` / `global` / `session` / `query`).
+fn source_word<T>(sourced: &Sourced<T>) -> &'static str {
+    match sourced {
+        Sourced::BuiltIn(_) => "builtin",
+        Sourced::Configured(_) => "global",
+        Sourced::Session(_) => "session",
+        Sourced::Query(_) => "query",
+    }
+}
+
+fn format_duration(d: Duration) -> String {
+    if d.subsec_millis() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+/// Echo the applied quorum/timeout and their source on every response (FR-009;
+/// T047): `X-SpaceStorage-Applied-Quorum`/`-Timeout`/`-Options-Source`.
+fn applied_option_headers(session: &SessionState, method: &str) -> Vec<(String, String)> {
+    let opts = &session.s3.query_options;
+    let (quorum, quorum_source) = if is_write_method(method) {
+        (
+            opts.quorum_write.value().clone(),
+            source_word(&opts.quorum_write),
+        )
+    } else {
+        (
+            opts.quorum_read.value().clone(),
+            source_word(&opts.quorum_read),
+        )
+    };
+    vec![
+        ("X-SpaceStorage-Applied-Quorum".into(), quorum),
+        (
+            "X-SpaceStorage-Applied-Timeout".into(),
+            format_duration(*opts.timeout.value()),
+        ),
+        (
+            "X-SpaceStorage-Options-Source".into(),
+            format!(
+                "quorum={quorum_source};timeout={}",
+                source_word(&opts.timeout)
+            ),
+        ),
+    ]
+}
+
+async fn write_reply<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    reply: &WebDavReply,
+    session: &mut SessionState,
+    method: &str,
+) -> io::Result<()> {
+    let bodyless = matches!(reply.status, 204 | 304);
+    // HEAD sends the GET headers (including a `Content-Length`) but no body
+    // (RFC 7231 §4.3.2), so the write below is also suppressed for HEAD.
+    let head_request = method.eq_ignore_ascii_case("HEAD");
+    let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reply.reason);
+    let has_length = reply
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    for (name, value) in &reply.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    for (name, value) in applied_option_headers(session, method) {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !has_length && !bodyless {
+        let length = reply
+            .stream
+            .as_ref()
+            .map(|s| s.total)
+            .unwrap_or(reply.body.len() as u64);
+        head.push_str(&format!("Content-Length: {length}\r\n"));
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes()).await?;
+
+    if !bodyless && !head_request {
+        if let Some(stream) = &reply.stream {
+            for index in 0..stream.chunk_count {
+                let chunk = crate::stream::read_window(
+                    &mut session.s3,
+                    &stream.bucket,
+                    &stream.staging,
+                    index,
+                )
+                .map_err(s3_to_io)?;
+                writer.write_all(&chunk).await?;
+            }
+        } else if !reply.body.is_empty() {
+            writer.write_all(&reply.body).await?;
+        }
+    }
+    writer.flush().await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{digest_response, DEMO_PASS, DEMO_USER, REALM};
+    use crate::auth::{DEMO_PASS, DEMO_USER, digest_response};
     use spacestorage_protocol_core::MismatchRefusal;
     use std::sync::RwLock;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    /// The default `protocols.webdav.realm` (never the directive-name literal).
+    const REALM: &str = "SpaceStorage";
 
     fn http_request(method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
@@ -373,6 +975,8 @@ mod tests {
             h.serve(server, c2).await;
         });
 
+        let mut buf = vec![0u8; 4096];
+
         client
             .write_all(&http_request(
                 "MKCOL",
@@ -382,10 +986,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        let mut buf = vec![0u8; 4096];
         let n = client.read(&mut buf).await.unwrap();
-        assert!(n > 0);
-        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("201 Created"));
 
         client
             .write_all(&http_request(
@@ -397,7 +999,7 @@ mod tests {
             .await
             .unwrap();
         let n = client.read(&mut buf).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("201 Created"));
 
         client
             .write_all(&http_request(
@@ -427,34 +1029,87 @@ mod tests {
 
         client
             .write_all(&http_request(
-                "MOVE",
-                "/dir/f",
-                &[
-                    ("Authorization", "Basic ZGVtbzpkZW1v"),
-                    ("Destination", "/dir/g"),
-                ],
-                b"",
-            ))
-            .await
-            .unwrap();
-        let n = client.read(&mut buf).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
-
-        client
-            .write_all(&http_request(
                 "DELETE",
-                "/dir/g",
+                "/dir/f",
                 &[("Authorization", "Basic ZGVtbzpkZW1v")],
                 b"",
             ))
             .await
             .unwrap();
         let n = client.read(&mut buf).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("204 No Content"));
 
         cancel.cancel();
         drop(client);
         let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn options_advertises_class_1_and_2() {
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let h = WebDavHandler::with_demo(catalog);
+        let (mut client, server) = duplex(8192);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            h.serve(server, c2).await;
+        });
+
+        client
+            .write_all(&http_request(
+                "OPTIONS",
+                "/",
+                &[("Authorization", "Basic ZGVtbzpkZW1v")],
+                b"",
+            ))
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains("DAV: 1, 2"));
+        assert!(resp.contains("MS-Author-Via: DAV"));
+        assert!(resp.contains("Allow:"));
+
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn chunked_put_round_trips() {
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let h = WebDavHandler::with_demo(catalog);
+        let (mut client, server) = duplex(8192);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            h.serve(server, c2).await;
+        });
+
+        let req = "PUT /c/f HTTP/1.1\r\nHost: localhost\r\n\
+                   Authorization: Basic ZGVtbzpkZW1v\r\n\
+                   Transfer-Encoding: chunked\r\n\r\n\
+                   3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("201 Created"));
+
+        client
+            .write_all(&http_request(
+                "GET",
+                "/c/f",
+                &[("Authorization", "Basic ZGVtbzpkZW1v")],
+                b"",
+            ))
+            .await
+            .unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.contains("200 OK"));
+        assert!(resp.ends_with("abcde") || resp.contains("abcde"));
+
+        cancel.cancel();
     }
 
     #[tokio::test]

@@ -176,8 +176,17 @@ impl SessionState {
             };
 
         outcome.map_err(|e| {
+            let is_timeout = matches!(e, spacestorage_query::ExecError::Timeout);
             let msg = e.to_string();
-            if msg.contains("quorum") || msg.contains("Quorum") {
+            if is_timeout {
+                // A request that exceeds its timeout maps to the shared
+                // `RequestTimeout` cause (`504` on the wire) instead of a
+                // generic `InternalError`, so WebDAV/`019` S3 agree (FR-064).
+                S3Reply::Error {
+                    code: "RequestTimeout".into(),
+                    message: msg,
+                }
+            } else if msg.contains("quorum") || msg.contains("Quorum") {
                 S3Reply::Error {
                     code: "QuorumUnsatisfiable".into(),
                     message: msg,
@@ -222,7 +231,9 @@ impl SessionState {
     /// `Ok(false)` only when the point read succeeded and the key is absent.
     /// A quorum miss or `exec` error fails closed so `If-None-Match: *` cannot
     /// overwrite a key the session could not confirm (FR-009).
-    pub(crate) fn object_key_exists(&self, bucket: &str, key: &str) -> Result<bool, S3Reply> {
+    ///
+    /// Public so the `object_layer` facade exposes it to non-S3 dialects (022 R2).
+    pub fn object_key_exists(&self, bucket: &str, key: &str) -> Result<bool, S3Reply> {
         if !self.bucket_exists(bucket) {
             return Ok(false);
         }
@@ -478,6 +489,18 @@ pub fn read_staged_chunk(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Raw stored object read (metadata envelope + decoded body) exposed through the
+/// `object_layer` facade so non-S3 dialects (WebDAV `PROPPATCH` dead properties,
+/// live `getcontenttype`/`creationdate`) can inspect the same envelope S3 writes
+/// (022 R2/R10).
+pub fn read_stored_object(
+    session: &mut SessionState,
+    bucket: &str,
+    key: &str,
+) -> Option<(ObjectMeta, Vec<u8>)> {
+    load_stored(session, bucket, key)
 }
 
 fn load_stored(
@@ -1019,7 +1042,9 @@ pub fn upload_part_bytes(
     )
 }
 
-fn list_keys(session: &SessionState, bucket: &str, prefix: &str) -> Result<Vec<String>, S3Reply> {
+/// Prefix listing over the container row map, exposed through the `object_layer`
+/// facade (022 R2). Hidden `\0`-prefixed control keys are excluded.
+pub fn list_keys(session: &SessionState, bucket: &str, prefix: &str) -> Result<Vec<String>, S3Reply> {
     let keys = session.user_keys(bucket)?;
     Ok(keys
         .into_iter()
@@ -1040,7 +1065,10 @@ fn stored_etag(session: &SessionState, bucket: &str, key: &str) -> Result<String
     Ok(stored_object_stat(session, bucket, key)?.0)
 }
 
-fn stored_object_stat(
+/// `(etag, size, last_modified)` for one stored object; exposed through the
+/// `object_layer` facade so non-S3 dialects (WebDAV PROPFIND) compute live
+/// properties from the same stat S3 uses (022 R2/R10).
+pub fn stored_object_stat(
     session: &SessionState,
     bucket: &str,
     key: &str,
@@ -1159,7 +1187,10 @@ fn paginate_items(
 
 const OPTS_KEY: &str = "\0opts";
 
-fn store_bucket_opts(session: &mut SessionState, bucket: &str, opts: &[(String, String)]) {
+/// Persist the container-options control record (S3 `\0opts`). Public through the
+/// `object_layer` facade so WebDAV can set `collection-get` in the same record
+/// (022 R6). Hidden from every listing.
+pub fn store_bucket_opts(session: &mut SessionState, bucket: &str, opts: &[(String, String)]) {
     let body = opts
         .iter()
         .map(|(k, v)| format!("{k}\t{v}"))
@@ -1173,7 +1204,10 @@ fn store_bucket_opts(session: &mut SessionState, bucket: &str, opts: &[(String, 
     });
 }
 
-fn bucket_opt_headers(session: &SessionState, bucket: &str) -> Vec<(String, String)> {
+/// Read the raw `name`/`value` container-options pairs from the S3 `\0opts`
+/// control record (022 R6). Unlike [`bucket_opt_headers`], keys keep their raw
+/// `name` (no `x-spacestorage-opt-` prefix). Absent record → empty vec.
+pub fn read_bucket_opts(session: &SessionState, bucket: &str) -> Vec<(String, String)> {
     let raw = match session.exec(LogicalRequest::Point {
         container: bucket.into(),
         key: OPTS_KEY.into(),
@@ -1193,8 +1227,15 @@ fn bucket_opt_headers(session: &SessionState, bucket: &str) -> Vec<(String, Stri
             if k.is_empty() {
                 return None;
             }
-            Some((format!("x-spacestorage-opt-{k}"), v.to_string()))
+            Some((k.to_string(), v.to_string()))
         })
+        .collect()
+}
+
+fn bucket_opt_headers(session: &SessionState, bucket: &str) -> Vec<(String, String)> {
+    read_bucket_opts(session, bucket)
+        .into_iter()
+        .map(|(k, v)| (format!("x-spacestorage-opt-{k}"), v))
         .collect()
 }
 
@@ -1332,6 +1373,10 @@ fn header_meta(headers: &[(String, String)]) -> ObjectMeta {
             meta.content_encoding = v.clone();
         } else if k.eq_ignore_ascii_case("etag") {
             meta.etag = v.clone();
+        } else if k.eq_ignore_ascii_case("last-modified") {
+            if let Some(ts) = crate::meta::parse_http_date(v) {
+                meta.last_modified = ts;
+            }
         } else if let Some(name) = k
             .strip_prefix("x-amz-meta-")
             .or_else(|| k.strip_prefix("X-Amz-Meta-"))

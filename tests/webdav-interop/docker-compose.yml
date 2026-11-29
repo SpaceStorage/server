@@ -1,0 +1,46 @@
+# Suite B — WebDAV headless interop. Client images MUST NOT build spacestoraged
+# (FR-081): the server runs externally; every client targets WEBDAV_ENDPOINT.
+#
+# Orchestration lives in `harness/run.sh` (T059–T065): one `docker compose run`
+# per mandatory headless row, aggregated into `matrix/results.json`.
+
+x-webdav: &webdav
+  WEBDAV_ENDPOINT_DOCKER: ${WEBDAV_ENDPOINT_DOCKER:-http://host.docker.internal:9021}
+  WEBDAV_USER: ${WEBDAV_USER:-demo}
+  WEBDAV_PASSWORD: ${WEBDAV_PASSWORD:-demo}
+  WEBDAV_CONTAINER: ${WEBDAV_CONTAINER:-suiteb}
+  WEBDAV_INSECURE: ${WEBDAV_INSECURE:-1}
+
+x-hosts: &hosts
+  - "host.docker.internal:host-gateway"
+
+services:
+  curl:
+    build: ./clients/curl
+    environment: *webdav
+    extra_hosts: *hosts
+
+  cadaver:
+    build: ./clients/cadaver
+    environment: *webdav
+    extra_hosts: *hosts
+
+  davfs2:
+    build: ./clients/davfs2
+    privileged: true
+    devices:
+      - "/dev/fuse"
+    cap_add:
+      - SYS_ADMIN
+    environment: *webdav
+    extra_hosts: *hosts
+
+  rclone:
+    build: ./clients/rclone
+    environment: *webdav
+    extra_hosts: *hosts
+
+  cyberduck:
+    build: ./clients/cyberduck
+    environment: *webdav
+    extra_hosts: *hosts

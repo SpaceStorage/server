@@ -1685,7 +1685,13 @@ fn head_from_stored_length(
     }
 }
 
-fn apply_get_modifiers(
+/// Apply `Range` + conditional (`If-Match`/`If-None-Match`/`If-Modified-Since`/
+/// `If-Unmodified-Since`) modifiers to a `GETOBJECT`/`HEADOBJECT` reply.
+///
+/// Public so the `object_layer` facade exposes it to non-S3 dialects (022 R2):
+/// WebDAV reuses the *same* modifier path so its `206`/`304`/`412`/`416`
+/// statuses map to the same cause as the `019` S3 path (FR-061/FR-064; T052).
+pub fn apply_get_modifiers(
     reply: S3Reply,
     headers: &[(String, String)],
     query: &HashMap<String, String>,
