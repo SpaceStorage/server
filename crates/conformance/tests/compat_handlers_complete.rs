@@ -148,24 +148,27 @@ fn clickhouse_native_and_http_must_and_dictionary_refuse() {
 fn s3_must_smoke_and_versioning_refuse() {
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
     let mut s = S3Session::demo(cat);
-    assert!(matches!(s3(&mut s, "CREATEBUCKET", &["b"]), S3Reply::Ok));
+    // `b` is shorter than S3's 3-character minimum, so the bucket name is a
+    // valid one (`022` tightened `s3_bucket_name_valid` to the real rule set).
+    assert!(matches!(s3(&mut s, "CREATEBUCKET", &["bbb"]), S3Reply::Ok));
     assert!(matches!(
-        s3(&mut s, "PUTOBJECT", &["b", "k", "v"]),
+        s3(&mut s, "PUTOBJECT", &["bbb", "k", "v"]),
         S3Reply::OkHeaders(_)
     ));
-    match s3(&mut s, "GETOBJECT", &["b", "k"]) {
+    match s3(&mut s, "GETOBJECT", &["bbb", "k"]) {
         S3Reply::Body(b) => assert_eq!(b.bytes, b"v"),
         other => panic!("{other:?}"),
     }
     assert!(matches!(
-        s3(&mut s, "LISTOBJECTSV2", &["b"]),
+        s3(&mut s, "LISTOBJECTSV2", &["bbb"]),
         S3Reply::Xml(_)
     ));
+    // `022` moved a durable delete onto the real path: S3 answers `204`.
     assert!(matches!(
-        s3(&mut s, "DELETEOBJECT", &["b", "k"]),
-        S3Reply::Ok
+        s3(&mut s, "DELETEOBJECT", &["bbb", "k"]),
+        S3Reply::NoContent
     ));
-    match s3(&mut s, "VERSIONING", &["b"]) {
+    match s3(&mut s, "VERSIONING", &["bbb"]) {
         S3Reply::Error { code, .. } => assert_eq!(code, "compat_must_not"),
         other => panic!("{other:?}"),
     }
@@ -207,15 +210,24 @@ fn webdav_must_smoke_and_unsupported_refuse() {
     let h: Vec<(String, String)> = Vec::new();
 
     assert_eq!(dav(&mut s, &dav_req("MKCOL", "/dir", &h, b"")).status, 201);
-    assert_eq!(dav(&mut s, &dav_req("PUT", "/dir/f", &h, b"hi")).status, 201);
+    assert_eq!(
+        dav(&mut s, &dav_req("PUT", "/dir/f", &h, b"hi")).status,
+        201
+    );
     let got = dav(&mut s, &dav_req("GET", "/dir/f", &h, b""));
     assert_eq!(got.status, 200);
     assert_eq!(got.body, b"hi");
     assert_eq!(dav(&mut s, &dav_req("PROPFIND", "/", &h, b"")).status, 207);
-    assert_eq!(dav(&mut s, &dav_req("DELETE", "/dir/f", &h, b"")).status, 204);
+    assert_eq!(
+        dav(&mut s, &dav_req("DELETE", "/dir/f", &h, b"")).status,
+        204
+    );
 
     // COPY/MOVE are implemented: a resource copy/move creates `201`.
-    assert_eq!(dav(&mut s, &dav_req("PUT", "/dir/f", &h, b"hi")).status, 201);
+    assert_eq!(
+        dav(&mut s, &dav_req("PUT", "/dir/f", &h, b"hi")).status,
+        201
+    );
     let copy = dav(
         &mut s,
         &dav_req(
@@ -251,12 +263,7 @@ fn webdav_must_smoke_and_unsupported_refuse() {
         .expect("LOCK must carry a Lock-Token header");
     let unlock = dav(
         &mut s,
-        &dav_req(
-            "UNLOCK",
-            "/dir/f3",
-            &[("Lock-Token".into(), token)],
-            b"",
-        ),
+        &dav_req("UNLOCK", "/dir/f3", &[("Lock-Token".into(), token)], b""),
     );
     assert_eq!(
         unlock.status, 204,
@@ -265,8 +272,15 @@ fn webdav_must_smoke_and_unsupported_refuse() {
     );
 
     // PROPPATCH applies a dead property: `207 Multi-Status`.
-    let patch = dav(&mut s, &dav_req("PROPPATCH", "/dir/f3", &h, DAV_PROPPATCH_SET));
-    assert_eq!(patch.status, 207, "PROPPATCH: {} {}", patch.status, patch.reason);
+    let patch = dav(
+        &mut s,
+        &dav_req("PROPPATCH", "/dir/f3", &h, DAV_PROPPATCH_SET),
+    );
+    assert_eq!(
+        patch.status, 207,
+        "PROPPATCH: {} {}",
+        patch.status, patch.reason
+    );
 
     // A non-type REPORT is refused naming the report with
     // `403 <D:supported-report>` and nothing executed (FR-011).

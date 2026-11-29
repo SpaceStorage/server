@@ -13,17 +13,27 @@ pub mod options;
 pub mod session;
 pub mod signature;
 pub mod stats;
+pub mod timeseries;
 pub mod vector;
 
 pub use errors::{MismatchRefusal, ProtocolCoreError};
 pub use handshake::{default_timeout, peek_signature};
-pub use http::{parse_http_request_line, split_target, HttpRequestLine};
+pub use http::{HttpRequestLine, parse_http_request_line, split_target};
 pub use info::{NodeInfoProvider, NodeInfoSnapshot, StandaloneNodeInfo};
 pub use lease::{StreamLeaseError, StreamLeaseProvider};
+pub use namespace::{
+    BoundNamespace, NAMESPACE_HEADER, NAMESPACE_QUERY_PARAM, NamespaceBindingError,
+    NamespaceSource, bind_credential_namespace, namespace_source,
+};
 pub use session::{ClientSession, SessionCloseReason, SessionState};
 pub use signature::{
-    detect_signature, expect_signature, ProtocolFamily, SignatureMatch, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_HANDSHAKE_TIMEOUT, ProtocolFamily, SignatureMatch, detect_signature, expect_signature,
+};
+pub use timeseries::{
+    CassandraConsistency, LoweredTimeseriesOp, Matcher as TimeseriesMatcher, TimeseriesAppendArgs,
+    TimeseriesAppendRow, TimeseriesDeleteArgs, TimeseriesQueryArgs, TimeseriesTypeOp,
+    lower_timeseries_typeop, matchers_from_labels,
 };
 pub use vector::{
-    lower_vector_typeop, DialectElementRefusal, KnnArgs, LoweredVectorOp, VectorTypeOp,
+    DialectElementRefusal, KnnArgs, LoweredVectorOp, VectorTypeOp, lower_vector_typeop,
 };

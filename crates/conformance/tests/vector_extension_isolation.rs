@@ -70,17 +70,22 @@ fn registering_vector_additions_leaves_the_baseline_byte_for_byte_unchanged() {
     assert!(baseline.get("vector_collection").is_none());
     assert!(baseline.get("vector_search").is_none());
 
-    // `complete_product()` is exactly base + extension.
+    // `complete_product()` is now base + vector (+2) + time-series (+3). The
+    // `+ 2` above still describes the vector extension alone, so the `020`
+    // isolation proof is untouched (`021` T031).
     let complete = TypeCatalog::complete_product();
-    assert_eq!(complete.len(), baseline_count + 2);
-    assert_eq!(dump(&complete).len(), extended.len());
+    assert_eq!(complete.len(), baseline_count + 5);
+    assert_eq!(dump(&complete).len(), complete.len());
 }
 
 /// The two new descriptors resolve through both machine and display names.
 #[test]
 fn the_two_new_descriptors_resolve() {
     let cat = TypeCatalog::complete_product();
-    assert_eq!(cat.get("vector_collection").unwrap().name, "vector_collection");
+    assert_eq!(
+        cat.get("vector_collection").unwrap().name,
+        "vector_collection"
+    );
     assert_eq!(cat.get("vector_search").unwrap().name, "vector_search");
     assert!(cat.resolve("Vector Collection").is_some());
     // `vector_search` is a StorageModel (not an `L3Model`), so it resolves by

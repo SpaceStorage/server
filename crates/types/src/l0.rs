@@ -3,10 +3,10 @@
 //! Storage primitives (`memtable`, `sstable`, `wal`, `append_segment`) and layout
 //! `lsm_tree` remain **not creatable** ([type-inventory.md](../../specs/003-type-system/contracts/type-inventory.md)).
 
+use crate::definition::StorageModeChoice;
 use crate::descriptor::{AnnDescriptor, Kind, Level, TypeDescriptor};
 use crate::error::TypeError;
-use crate::ident::{new_container_id, ContainerId, ContainerName, NamespaceName};
-use crate::definition::StorageModeChoice;
+use crate::ident::{ContainerId, ContainerName, NamespaceName, new_container_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -297,7 +297,11 @@ impl HyperLogLog {
 /// stable across runs and platforms. A fixed algorithm keeps the accuracy bound
 /// testable; FNV-1a was rejected because its low-order bits are not uniform
 /// enough for a 14-bit bucket index.
-fn hll_hash64(bytes: &[u8]) -> u64 {
+///
+/// This is **the** stable hash of the workspace (`021` FR-020/FR-034): series
+/// ids and other on-disk identifiers reuse it rather than introducing a second
+/// implementation, so a value pinned here stays pinned everywhere.
+pub fn hll_hash64(bytes: &[u8]) -> u64 {
     const M: u64 = 0xc6a4a7935bd1e995;
     const R: u32 = 47;
     const SEED: u64 = 0xadc83b19;
@@ -418,16 +422,16 @@ impl L0Container {
         match &self.store {
             L0Store::HashTable(m) | L0Store::Kv(m) => Ok(m.get(key).cloned()),
             L0Store::Vector(v) => {
-                let i: usize = key.parse().map_err(|_| TypeError::Msg("vector index".into()))?;
+                let i: usize = key
+                    .parse()
+                    .map_err(|_| TypeError::Msg("vector index".into()))?;
                 Ok(v.get(i).cloned())
             }
-            L0Store::BloomFilter { bits, .. } => {
-                Ok(Some(if bloom_maybe(bits, key.as_bytes()) {
-                    b"1".to_vec()
-                } else {
-                    b"0".to_vec()
-                }))
-            }
+            L0Store::BloomFilter { bits, .. } => Ok(Some(if bloom_maybe(bits, key.as_bytes()) {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            })),
             L0Store::HyperLogLog(hll) => Ok(Some(hll.count().to_string().into_bytes())),
         }
     }
@@ -436,7 +440,9 @@ impl L0Container {
         match &mut self.store {
             L0Store::HashTable(m) | L0Store::Kv(m) => Ok(m.remove(key).is_some()),
             L0Store::Vector(v) => {
-                let i: usize = key.parse().map_err(|_| TypeError::Msg("vector index".into()))?;
+                let i: usize = key
+                    .parse()
+                    .map_err(|_| TypeError::Msg("vector index".into()))?;
                 if i < v.len() {
                     v[i].clear();
                     Ok(true)
@@ -582,6 +588,19 @@ pub struct L0CreateRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hll_hash64_is_pinned() {
+        // Pinned literals: changing the seed, the multiplier or the tail handling
+        // moves every derived series id and is a data-format change (FR-020).
+        assert_eq!(hll_hash64(b""), 0xd8df_ea65_85bc_9732);
+        assert_eq!(hll_hash64(b"a"), 0x53d2_470a_9b43_b1a7);
+        assert_eq!(
+            hll_hash64(b"__name__\x00http_requests_total\xff"),
+            0x8bff_b755_8610_76cc
+        );
+        assert_eq!(hll_hash64(b"series\x00value\xff"), 0xb163_5c59_43e9_2944);
+    }
 
     #[test]
     fn creatable_count_is_16() {

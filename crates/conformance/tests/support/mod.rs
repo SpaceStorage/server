@@ -4,6 +4,15 @@ pub mod s3_live;
 /// (real `WebDavHandler` over a shared catalog + SHA256 verify + Basic/Digest).
 pub mod webdav_live;
 
+/// 021 time-series engine: shared in-process lab, ground-truth evaluators and
+/// the deterministic `ts-perf-v1` fixture (T019).
+#[cfg(feature = "complete-product")]
+pub mod ts_live;
+
+/// 021 Phase 5: live loopback Prometheus entrypoint (T093–T098).
+#[cfg(feature = "complete-product")]
+pub mod prometheus_live;
+
 /// 020 vector engine: shared live harness (catalog, fixture upsert, brute-force
 /// ground truth) used by every `vector_*` conformance module (T024).
 #[cfg(feature = "complete-product")]

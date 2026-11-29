@@ -11,6 +11,7 @@ pub mod object_layer;
 mod router;
 mod sigv4;
 mod stream;
+mod timeseries;
 mod vector;
 mod xml;
 
@@ -25,6 +26,7 @@ pub use sigv4::{
     sign_chunk, sign_presigned_query, sign_request,
 };
 pub use stream::CHUNK_WINDOW;
+pub use timeseries::emit_timeseries_type_op;
 pub use vector::emit_vector_type_op;
 
 pub const WIRE_VERSION: &str = "SigV4";

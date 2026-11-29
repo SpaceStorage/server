@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
-use spacestorage_protocol_core::{default_timeout, peek_signature, ProtocolFamily};
+use spacestorage_protocol_core::{ProtocolFamily, default_timeout, peek_signature};
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -13,7 +13,7 @@ use spacestorage_tenancy::NamespaceControl;
 
 use crate::dispatch::{ClickHouseReply, SessionState};
 use crate::namespace_admin::try_namespace_admin_sql;
-use crate::sql::execute_sql;
+use crate::sql::execute_sql_async;
 
 pub struct ClickHouseNativeHandler {
     pub catalog: Arc<RwLock<ContainerCatalog>>,
@@ -22,6 +22,10 @@ pub struct ClickHouseNativeHandler {
     pub limit_services: LimitServices,
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     pub namespace_control: Option<Arc<dyn NamespaceControl>>,
+    /// The node's single time-series engine handle (`021` T180).
+    pub timeseries: Option<spacestorage_query::SharedTimeseriesOps>,
+    /// Whether sessions of this handler hold the `014` `container_admin` right.
+    pub admin_granted: bool,
 }
 
 impl ClickHouseNativeHandler {
@@ -29,7 +33,10 @@ impl ClickHouseNativeHandler {
         Self::with_limits(catalog, LimitServices::built_in())
     }
 
-    pub fn with_limits(catalog: Arc<RwLock<ContainerCatalog>>, limit_services: LimitServices) -> Self {
+    pub fn with_limits(
+        catalog: Arc<RwLock<ContainerCatalog>>,
+        limit_services: LimitServices,
+    ) -> Self {
         Self {
             catalog,
             profile: DialectProfile::HandlersComplete,
@@ -37,7 +44,21 @@ impl ClickHouseNativeHandler {
             limit_services,
             tenancy: None,
             namespace_control: None,
+            timeseries: None,
+            admin_granted: false,
         }
+    }
+
+    /// Inject the node's one time-series engine handle (`021` T180; FR-116).
+    pub fn with_timeseries(mut self, timeseries: spacestorage_query::SharedTimeseriesOps) -> Self {
+        self.timeseries = Some(timeseries);
+        self
+    }
+
+    /// Grant (or withhold) the `014` `container_admin` right.
+    pub fn with_admin_granted(mut self, granted: bool) -> Self {
+        self.admin_granted = granted;
+        self
     }
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
@@ -45,10 +66,7 @@ impl ClickHouseNativeHandler {
         self
     }
 
-    pub fn with_namespace_control(
-        mut self,
-        control: Arc<dyn NamespaceControl>,
-    ) -> Self {
+    pub fn with_namespace_control(mut self, control: Arc<dyn NamespaceControl>) -> Self {
         self.namespace_control = Some(control);
         self
     }
@@ -86,6 +104,8 @@ impl ClickHouseNativeHandler {
             connection_charged_namespace: None,
             principal: None,
             registry_accepted: false,
+            timeseries: self.timeseries.clone(),
+            admin_granted: self.admin_granted,
         };
 
         // Finish Hello if incomplete, then reply.
@@ -143,7 +163,7 @@ impl ClickHouseNativeHandler {
                                 {
                                     r
                                 } else {
-                                    execute_sql(&mut session, &sql)
+                                    execute_sql_async(&mut session, &sql).await
                                 };
                                 if stream.write_all(&encode_query_result(&reply)).await.is_err() {
                                     return;
@@ -235,9 +255,7 @@ fn consume_client_hello(buf: &mut BytesMut) -> HelloParse {
     }
     let snap = buf.clone();
     match read_string(buf) {
-        Some(db) if !db.is_empty() => HelloParse::Complete {
-            database: Some(db),
-        },
+        Some(db) if !db.is_empty() => HelloParse::Complete { database: Some(db) },
         Some(_) => HelloParse::Complete { database: None },
         None => {
             *buf = snap;
@@ -300,6 +318,13 @@ fn encode_query_result(reply: &ClickHouseReply) -> Vec<u8> {
             write_var_uint(&mut out, 5);
             out
         }
+        ClickHouseReply::Payload(payload) => {
+            let mut out = Vec::new();
+            write_var_uint(&mut out, 2); // Data
+            write_string(&mut out, &format!("payload\t{payload}\n"));
+            write_var_uint(&mut out, 5);
+            out
+        }
         ClickHouseReply::Error { code, message } => {
             let mut out = Vec::new();
             write_var_uint(&mut out, 2);
@@ -338,10 +363,13 @@ mod tests {
         client.write_all(&hello).await.unwrap();
 
         let mut resp = vec![0u8; 256];
-        let n = tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut resp))
-            .await
-            .expect("hello timeout")
-            .unwrap();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.read(&mut resp),
+        )
+        .await
+        .expect("hello timeout")
+        .unwrap();
         assert!(n > 0);
         assert_eq!(resp[0], 0);
 
@@ -350,10 +378,13 @@ mod tests {
             write_var_uint(&mut q, 1);
             write_string(&mut q, sql);
             client.write_all(&q).await.unwrap();
-            let n = tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut resp))
-                .await
-                .expect("query timeout")
-                .unwrap();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                client.read(&mut resp),
+            )
+            .await
+            .expect("query timeout")
+            .unwrap();
             assert!(n > 0, "empty reply for {sql}");
         }
         cancel.cancel();
@@ -375,10 +406,13 @@ mod tests {
 
         // Read server Hello
         let mut resp = vec![0u8; 256];
-        let n = tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut resp))
-            .await
-            .expect("hello timeout")
-            .unwrap();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.read(&mut resp),
+        )
+        .await
+        .expect("hello timeout")
+        .unwrap();
         assert!(n > 0);
         assert_eq!(resp[0], 0); // server Hello type
 
@@ -391,10 +425,13 @@ mod tests {
             write_var_uint(&mut q, 1);
             write_string(&mut q, sql);
             client.write_all(&q).await.unwrap();
-            let n = tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut resp))
-                .await
-                .expect("query timeout")
-                .unwrap();
+            let n = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                client.read(&mut resp),
+            )
+            .await
+            .expect("query timeout")
+            .unwrap();
             assert!(n > 0, "empty reply for {sql}");
         }
         cancel.cancel();

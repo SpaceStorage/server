@@ -2,7 +2,7 @@
 
 use crate::admission::{AdmissionController, AdmissionLimits};
 use crate::cancel::{CancelToken, check_deadline};
-use crate::capability::SharedVectorCapability;
+use crate::capability::{SharedTimeseriesCapability, SharedVectorCapability};
 use crate::catalog_exec::{
     QueryResult, SharedCatalog, copy_in, copy_out, ensure_container, execute_adhoc_sql, key_delete,
     key_get, key_scan, object_delete, object_get, object_put, object_scan,
@@ -80,6 +80,10 @@ pub struct PlannerEngine {
     /// Optional wired vector capability (020 T021). `None` on the baseline engine,
     /// so a registered vector op with no capability wired still refuses explicitly.
     vector: Option<SharedVectorCapability>,
+    /// Optional wired time-series capability (`021` T086). `None` on the
+    /// baseline engine, so a registered time-series op with no capability wired
+    /// still refuses explicitly.
+    timeseries: Option<SharedTimeseriesCapability>,
 }
 
 impl PlannerEngine {
@@ -110,6 +114,7 @@ impl PlannerEngine {
             distributed,
             tenancy: None,
             vector: None,
+            timeseries: None,
         }
     }
 
@@ -122,6 +127,13 @@ impl PlannerEngine {
     /// is refused as [`ExecError::NotSupportedByType`].
     pub fn with_vector_capability(mut self, vector: SharedVectorCapability) -> Self {
         self.vector = Some(vector);
+        self
+    }
+
+    /// Wire the time-series capability (`021` T086). Without it, a registered
+    /// time-series op is refused as [`ExecError::NotSupportedByType`].
+    pub fn with_timeseries_capability(mut self, timeseries: SharedTimeseriesCapability) -> Self {
+        self.timeseries = Some(timeseries);
         self
     }
 
@@ -722,6 +734,11 @@ impl PlannerEngine {
                 op,
                 args,
             } => self.dispatch_vector_op(namespace, &container, &op, &args),
+            LogicalRequest::TimeSeriesQuery {
+                container,
+                op,
+                args,
+            } => self.dispatch_timeseries_op(namespace, &container, &op, &args),
             other => Err(ExecError::NotSupported(format!("{other:?}"))),
         }
     }
@@ -761,19 +778,64 @@ impl PlannerEngine {
             return Err(ExecError::NotSupported(format!("type_op:{op}")));
         }
         if !ops.iter().any(|o| o.eq_ignore_ascii_case(op)) {
-            return Err(ExecError::NotSupportedByType {
-                ty,
-                op: op.into(),
-            });
+            return Err(ExecError::NotSupportedByType { ty, op: op.into() });
         }
-        match &self.vector {
-            Some(vector) if vector.supports(&ty, op) => {
-                vector.dispatch(namespace, container, &ty, op, "")
+        // Catalog-driven dispatch: whichever wired capability answers this
+        // registered (type, op) pair does so; time-series first because its
+        // type names are the newer additive layer.
+        if let Some(timeseries) = &self.timeseries {
+            if timeseries.supports(&ty, op) {
+                return timeseries.dispatch(namespace, container, &ty, op, "");
             }
-            _ => Err(ExecError::NotSupportedByType {
-                ty,
-                op: op.into(),
-            }),
+        }
+        if let Some(vector) = &self.vector {
+            if vector.supports(&ty, op) {
+                return vector.dispatch(namespace, container, &ty, op, "");
+            }
+        }
+        Err(ExecError::NotSupportedByType { ty, op: op.into() })
+    }
+
+    /// Dispatch a typed `TimeSeriesQuery` (`021` T086; FR-006/FR-064).
+    ///
+    /// The typed IR is the lowered form of the registered read operations, so it
+    /// accepts the six declared ops plus the executor form `eval` (a lowered
+    /// expression plan, never a client `TypeOp`, and therefore not advertised in
+    /// the type's operation set). A type with no registered operation set keeps
+    /// the historical `NotSupported` fallback; an op outside the declared set is
+    /// refused naming the type and op.
+    fn dispatch_timeseries_op(
+        &self,
+        namespace: &str,
+        container: &str,
+        op: &str,
+        args: &str,
+    ) -> Result<QueryResult, ExecError> {
+        let ty = {
+            let cat = self.catalog.read().expect("catalog");
+            match cat.describe(namespace, container) {
+                Ok(described) => described.model.machine_name().to_string(),
+                Err(error) => return Err(ExecError::Msg(error.to_string())),
+            }
+        };
+        let registered = {
+            let cat = self.catalog.read().expect("catalog");
+            cat.types
+                .get(&ty)
+                .map(|descriptor| !descriptor.operations.is_empty())
+                .unwrap_or(false)
+        };
+        if !registered {
+            return Err(ExecError::NotSupported(format!("timeseries_op:{op}")));
+        }
+        if !timeseries_op_declared(op) {
+            return Err(ExecError::NotSupportedByType { ty, op: op.into() });
+        }
+        match &self.timeseries {
+            Some(timeseries) if timeseries.supports(&ty, op) => {
+                timeseries.dispatch(namespace, container, &ty, op, args)
+            }
+            _ => Err(ExecError::NotSupportedByType { ty, op: op.into() }),
         }
     }
 
@@ -802,21 +864,31 @@ impl PlannerEngine {
                 .unwrap_or(false)
         };
         if !registered {
-            return Err(ExecError::NotSupportedByType {
-                ty,
-                op: op.into(),
-            });
+            return Err(ExecError::NotSupportedByType { ty, op: op.into() });
         }
         match &self.vector {
             Some(vector) if vector.supports(&ty, op) => {
                 vector.dispatch(namespace, container, &ty, op, args)
             }
-            _ => Err(ExecError::NotSupportedByType {
-                ty,
-                op: op.into(),
-            }),
+            _ => Err(ExecError::NotSupportedByType { ty, op: op.into() }),
         }
     }
+}
+
+/// Whether `op` is one the typed `TimeSeriesQuery` IR may carry: the six
+/// declared engine ops plus the executor form `eval` (`021` T086).
+fn timeseries_op_declared(op: &str) -> bool {
+    [
+        "append",
+        "range",
+        "aggregate_window",
+        "downsample",
+        "retention_apply",
+        "last",
+        "eval",
+    ]
+    .iter()
+    .any(|declared| declared.eq_ignore_ascii_case(op))
 }
 
 fn consumes_ops(request: &LogicalRequest) -> bool {
@@ -1492,6 +1564,267 @@ mod tests {
         Arc::new(RwLock::new(cat))
     }
 
+    // ---- T069: the `005` time-series seam (FR-006 / FR-064) ----
+
+    struct MockTimeseries;
+
+    impl crate::capability::TimeseriesCapability for MockTimeseries {
+        fn supports(&self, type_name: &str, op: &str) -> bool {
+            matches!(type_name, "timeseries" | "timeseries_segment")
+                && ["range", "last", "aggregate_window", "eval"]
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(op))
+        }
+
+        fn dispatch(
+            &self,
+            _namespace: &str,
+            container: &str,
+            _type_name: &str,
+            op: &str,
+            args: &str,
+        ) -> Result<QueryResult, ExecError> {
+            Ok(QueryResult {
+                tag: format!("timeseries:{op}:{container}:{args}"),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn timeseries_schema() -> spacestorage_types::ContainerSchema {
+        use spacestorage_types::{ContainerSchema, Field, ValueDomain};
+        ContainerSchema {
+            fields: vec![
+                Field {
+                    name: "ts".into(),
+                    domain: ValueDomain::Timestamp,
+                    nullable: false,
+                },
+                Field {
+                    name: "host".into(),
+                    domain: ValueDomain::Utf8,
+                    nullable: false,
+                },
+                Field {
+                    name: "value".into(),
+                    domain: ValueDomain::Float64,
+                    nullable: false,
+                },
+            ],
+        }
+    }
+
+    /// A complete-product catalog with one registered `timeseries` container,
+    /// so the 021 descriptors and their operation set are live.
+    fn timeseries_catalog() -> Arc<RwLock<ContainerCatalog>> {
+        let mut cat = ContainerCatalog::complete_product();
+        cat.create(
+            "ns",
+            "metrics",
+            L3Model::TimeSeries,
+            false,
+            Some(timeseries_schema()),
+            StorageModeChoice::Persistent,
+        )
+        .unwrap();
+        Arc::new(RwLock::new(cat))
+    }
+
+    /// A registered time-series op — the bare `TypeOp` form and the typed
+    /// `TimeSeriesQuery` form — dispatches through the wired capability (T069).
+    #[test]
+    fn registered_timeseries_op_dispatches() {
+        let eng = PlannerEngine::new(timeseries_catalog())
+            .with_timeseries_capability(Arc::new(MockTimeseries));
+        let out = run(
+            &eng,
+            LogicalRequest::TypeOp {
+                container: "metrics".into(),
+                op: "range".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.tag, "timeseries:range:metrics:");
+
+        let out = run(
+            &eng,
+            LogicalRequest::TimeSeriesQuery {
+                container: "metrics".into(),
+                op: "eval".into(),
+                args: "{\"plan\":\"last\"}".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.tag, "timeseries:eval:metrics:{\"plan\":\"last\"}");
+    }
+
+    /// The typed IR refuses an op outside the declared set naming type + op, and
+    /// a declared op with no wired support is refused the same way (T069).
+    #[test]
+    fn timeseries_query_refuses_undeclared_or_unsupported_ops() {
+        let eng = PlannerEngine::new(timeseries_catalog())
+            .with_timeseries_capability(Arc::new(MockTimeseries));
+
+        let err = run(
+            &eng,
+            LogicalRequest::TimeSeriesQuery {
+                container: "metrics".into(),
+                op: "teleport".into(),
+                args: "{}".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            ExecError::NotSupportedByType { ty, op }
+                if ty == "timeseries" && op == "teleport"
+        ));
+        assert_eq!(err.code(), "not_supported_by_type");
+
+        // `append` is declared on the type but is a write op the read capability
+        // does not answer, so it is still an explicit refusal.
+        let err = run(
+            &eng,
+            LogicalRequest::TimeSeriesQuery {
+                container: "metrics".into(),
+                op: "append".into(),
+                args: "{}".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            ExecError::NotSupportedByType { ty, op }
+                if ty == "timeseries" && op == "append"
+        ));
+    }
+
+    /// A registered time-series op with no capability wired still refuses, and a
+    /// baseline type without an op set keeps the historical fallback (T069).
+    #[test]
+    fn timeseries_query_keeps_the_baseline_fallback() {
+        let eng = PlannerEngine::new(timeseries_catalog());
+        let err = run(
+            &eng,
+            LogicalRequest::TimeSeriesQuery {
+                container: "metrics".into(),
+                op: "range".into(),
+                args: "{}".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::NotSupportedByType { .. }));
+        assert_eq!(err.code(), "not_supported_by_type");
+
+        let eng =
+            PlannerEngine::new(kv_catalog()).with_timeseries_capability(Arc::new(MockTimeseries));
+        let err = run(
+            &eng,
+            LogicalRequest::TimeSeriesQuery {
+                container: "kv".into(),
+                op: "last".into(),
+                args: "{}".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "not_supported");
+        assert!(err.to_string().contains("timeseries_op:last"), "{err}");
+    }
+
+    /// T174 (FR-006; `contracts/timeseries-operations` §3): the bare `TypeOp`
+    /// path resolves the registered op set from the catalog alone. A type with
+    /// no op set keeps the historical `NotSupported` fallback, and an op outside
+    /// a registered set is refused `NotSupportedByType` before any data is read.
+    #[test]
+    fn type_op_refusal_is_catalog_only_and_precedes_data() {
+        struct PanicOnDispatch;
+        impl crate::capability::TimeseriesCapability for PanicOnDispatch {
+            fn supports(&self, _type_name: &str, _op: &str) -> bool {
+                true
+            }
+
+            fn dispatch(
+                &self,
+                _namespace: &str,
+                _container: &str,
+                _type_name: &str,
+                _op: &str,
+                _args: &str,
+            ) -> Result<QueryResult, ExecError> {
+                panic!("engine touched before the op was refused");
+            }
+        }
+
+        // The three `017` baseline families register no operation set: the
+        // historical `NotSupported("type_op:<op>")` answer is retained and is a
+        // catalog answer, not a catalog miss.
+        let mut cat = ContainerCatalog::new();
+        cat.create(
+            "ns",
+            "kv",
+            L3Model::KvStore,
+            false,
+            None,
+            StorageModeChoice::Persistent,
+        )
+        .unwrap();
+        cat.create(
+            "ns",
+            "rel",
+            L3Model::RelationalTable,
+            false,
+            Some(timeseries_schema()),
+            StorageModeChoice::Persistent,
+        )
+        .unwrap();
+        cat.create(
+            "ns",
+            "doc",
+            L3Model::DocumentStore,
+            false,
+            None,
+            StorageModeChoice::Persistent,
+        )
+        .unwrap();
+        let eng = PlannerEngine::new(Arc::new(RwLock::new(cat)))
+            .with_timeseries_capability(Arc::new(PanicOnDispatch));
+        for container in ["kv", "rel", "doc"] {
+            let err = run(
+                &eng,
+                LogicalRequest::TypeOp {
+                    container: container.into(),
+                    op: "range".into(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "not_supported", "{container}: {err}");
+            assert!(
+                err.to_string().contains("type_op:range"),
+                "{container}: {err}"
+            );
+        }
+
+        // A registered op set is consulted from the catalog: an op outside it is
+        // refused even though the wired capability would answer anything, so the
+        // data plane was never reached.
+        let eng = PlannerEngine::new(timeseries_catalog())
+            .with_timeseries_capability(Arc::new(PanicOnDispatch));
+        let err = run(
+            &eng,
+            LogicalRequest::TypeOp {
+                container: "metrics".into(),
+                op: "teleport".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            ExecError::NotSupportedByType { ty, op }
+                if ty == "timeseries" && op == "teleport"
+        ));
+        assert_eq!(err.code(), "not_supported_by_type");
+    }
+
     fn kv_catalog() -> Arc<RwLock<ContainerCatalog>> {
         let mut cat = ContainerCatalog::new();
         cat.create(
@@ -1574,7 +1907,10 @@ mod tests {
         ));
         assert_eq!(err.code(), "not_supported_by_type");
         let msg = err.to_string();
-        assert!(msg.contains("vector_collection") && msg.contains("listen"), "{msg}");
+        assert!(
+            msg.contains("vector_collection") && msg.contains("listen"),
+            "{msg}"
+        );
     }
 
     /// A registered op with no capability wired still refuses explicitly (T012).

@@ -35,6 +35,11 @@ members = [
     "crates/authz",
     "crates/compat",
     "crates/observability",
+    # 021 time-series engine: shared codecs, the engine, and the Prometheus
+    # entrypoint. Complete-product only — never in `default-members`.
+    "crates/codec",
+    "crates/timeseries",
+    "crates/handler-prometheus",
 ]
 default-members = [
     "crates/release-profile",
@@ -103,10 +108,28 @@ instant-distance = "0.6"
 fast-hnsw = "1"
 vicinity = "0.11"
 proptest = "1"
+# Time-series engine (021) runtime deps — all pure Rust (constitution I; 021 R24).
+# `structured-zstd` is the pure-Rust zstd codec `003` `contracts/codecs.md` names;
+# it carries no `zstd-sys` and no build-time C toolchain. `snap`, `lz4_flex` and
+# `regex` are pure Rust as well.
+snap = "1"
+lz4_flex = "0.14"
+structured-zstd = "0.4"
+regex = "1"
 
 [package]
 name = "spacestorage-workspace"
 version = "0.0.0"
 edition.workspace = true
 publish = false
+
+# Dev artifacts are regenerable and dwarf the source tree: the workspace debug
+# build reached 121G, of which 62G was stale rustc incremental cache (3310
+# session dirs). Keep incremental off so it cannot regrow, and keep line-table
+# debuginfo only (`debug = 1`) — breakpoints and backtraces still resolve to
+# file:line, while debug rlibs shrink several-fold. Switch to `debug = 2`
+# locally when full variable/type inspection in lldb is needed.
+[profile.dev]
+incremental = false
+debug = 1
 

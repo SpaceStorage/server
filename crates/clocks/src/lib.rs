@@ -2,9 +2,11 @@
 
 pub mod skew;
 pub mod stamp;
+pub mod wall;
 
 pub use skew::SkewMonitor;
 pub use stamp::{HlcCompareError, HlcStamp};
+pub use wall::{WallTime, now_ms};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};

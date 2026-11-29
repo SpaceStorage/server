@@ -176,6 +176,9 @@ pub struct ProtocolsDecl {
     /// `protocols { webdav { … } }` knobs (022 contracts/config-directives.md).
     #[serde(default)]
     pub webdav: WebDavProtocolDecl,
+    /// `protocols { prometheus { routing { … } } }` (`021` FR-117).
+    #[serde(default)]
+    pub prometheus: PrometheusProtocolDecl,
 }
 
 impl Default for ProtocolsDecl {
@@ -184,8 +187,165 @@ impl Default for ProtocolsDecl {
             s3: S3ProtocolDecl::default(),
             redis: RedisProtocolConfig::default(),
             webdav: WebDavProtocolDecl::default(),
+            prometheus: PrometheusProtocolDecl::default(),
         }
     }
+}
+
+/// `protocols.prometheus` directives (`021` contracts/prometheus-http §4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrometheusProtocolDecl {
+    #[serde(default)]
+    pub routing: PrometheusRoutingDecl,
+}
+
+/// Namespace-scoped label-selector routing plus the declared default.
+///
+/// Rules keep **declaration order**: the table evaluates them first match wins,
+/// so the order is part of the configuration, not a set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrometheusRoutingDecl {
+    /// The container that serves a series no rule matches.
+    pub default_container: Option<String>,
+    /// Rules in declaration order.
+    #[serde(default)]
+    pub rules: Vec<PrometheusRoutingRuleDecl>,
+    /// Set when `default_container` was declared more than once; `validate`
+    /// names it (`021` T111). The last declaration is kept.
+    #[serde(default)]
+    pub default_repeated: bool,
+}
+
+/// One `rule "<name>" { container …; selector …; }`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrometheusRoutingRuleDecl {
+    pub name: String,
+    pub container: String,
+    /// The selector as declared, e.g. `{job="app"}`.
+    pub selector: String,
+}
+
+/// The canonical form of a Prometheus label selector, or `None` when it is not
+/// a valid selector.
+///
+/// Two rules with the same canonical form select exactly the same series, so
+/// canonicalisation is what makes duplicate detection independent of spacing
+/// and matcher order. A rule needs at least one matcher (`021` FR-117).
+pub fn canonical_prometheus_selector(text: &str) -> Option<String> {
+    let text = text.trim();
+    let inner = match text.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}')?,
+        None => text,
+    };
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in inner.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(open) => {
+                current.push(character);
+                if character == '\\' {
+                    escaped = true;
+                } else if character == open {
+                    quote = None;
+                }
+            }
+            None => match character {
+                '"' | '\'' => {
+                    quote = Some(character);
+                    current.push(character);
+                }
+                ',' => {
+                    if current.trim().is_empty() {
+                        return None;
+                    }
+                    parts.push(current.trim().to_string());
+                    current.clear();
+                }
+                other => current.push(other),
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+
+    let mut canonical = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (name, op, value) = split_selector_matcher(&part)?;
+        if name.is_empty() {
+            return None;
+        }
+        canonical.push(format!("{name}{op}\"{}\"", escape_selector_value(value)));
+    }
+    canonical.sort();
+    Some(format!("{{{}}}", canonical.join(",")))
+}
+
+/// Split `name<op>value` on the first operator outside a quoted value.
+fn split_selector_matcher(text: &str) -> Option<(&str, &str, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) => {
+                if byte == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if byte == open {
+                    quote = None;
+                }
+                index += 1;
+            }
+            None => {
+                if !text.is_char_boundary(index) {
+                    index += 1;
+                    continue;
+                }
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                    index += 1;
+                    continue;
+                }
+                for op in ["!~", "=~", "!=", "="] {
+                    if text[index..].starts_with(op) {
+                        let name = text[..index].trim();
+                        let rest = text[index + op.len()..].trim();
+                        if rest.len() < 2 {
+                            return None;
+                        }
+                        let first = rest.as_bytes()[0];
+                        let last = rest.as_bytes()[rest.len() - 1];
+                        if first != last || (first != b'"' && first != b'\'') {
+                            return None;
+                        }
+                        return Some((name, op, &rest[1..rest.len() - 1]));
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+fn escape_selector_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// `protocols.webdav` directives (022 contracts/config-directives.md).
@@ -310,6 +470,8 @@ pub struct JobsDecl {
     /// Default off on first-binary; on when slice 10 compiled.
     pub enabled: bool,
     pub catchup_concurrency: u32,
+    /// Scheduled time-series rollups (`021` T152).
+    pub rollups: Vec<RollupJobDecl>,
 }
 
 impl Default for JobsDecl {
@@ -317,8 +479,25 @@ impl Default for JobsDecl {
         Self {
             enabled: false,
             catchup_concurrency: 4,
+            rollups: Vec::new(),
         }
     }
+}
+
+/// One `jobs { rollup NAME { … } }` declaration (`021` T152; FR-118).
+///
+/// The declaration is the node's source of truth for the scheduled rollup: the
+/// container, the source selector, the window interval, the pinned functions and
+/// the resolution label value. `functions` mirrors the time-series declaration
+/// syntax (`sum`, `min`, `quantile(0.99)`) so one rule set is described once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollupJobDecl {
+    pub name: String,
+    pub container: String,
+    pub selector: String,
+    pub interval_ms: i64,
+    pub functions: Vec<String>,
+    pub resolution: String,
 }
 
 /// Bootstrap `ingest kafka NAME { … }` (009); cluster store wins after apply.

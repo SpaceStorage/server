@@ -2,12 +2,12 @@
 
 use crate::definition::{ContainerDefinition, StorageModeChoice};
 use crate::descriptor::{ProductVersion, TypeDescriptor};
-use spacestorage_compat::refuse_type_too_new;
 use crate::error::TypeError;
-use crate::ident::{new_container_id, ContainerId, ContainerName, NamespaceName};
+use crate::ident::{ContainerId, ContainerName, NamespaceName, new_container_id};
 use crate::schema::ContainerSchema;
 use crate::validate::{validate_definition, validate_schema_alter};
 use crate::{Container, L3Model};
+use spacestorage_compat::refuse_type_too_new;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -41,10 +41,12 @@ impl TypeCatalog {
     }
 
     /// Complete-product catalog: baseline ([`Self::complete_product_base`]) plus
-    /// the 020 vector extension registered through the `003` extension path.
+    /// the 020 vector extension and the 021 time-series extension, both
+    /// registered through the `003` extension path.
     pub fn complete_product() -> Self {
         let mut t = Self::complete_product_base();
         t.register_vector_extension();
+        t.register_timeseries_extension();
         t
     }
 
@@ -89,6 +91,16 @@ impl TypeCatalog {
             crate::vector_inventory::VECTOR_SEARCH_TYPE.into(),
             crate::vector_inventory::vector_search_descriptor(),
         );
+    }
+
+    /// Register the 021 time-series extension (`003` FR-045–FR-049). Additive:
+    /// inserts exactly `timeseries` (L3 StorageModel), `timeseries_segment` (L2
+    /// Abstraction) and `mergetree` (L0 StorageLayout). No baseline descriptor
+    /// and no baseline count changes (`021` FR-114 / SC-007).
+    pub fn register_timeseries_extension(&mut self) {
+        for descriptor in crate::timeseries_inventory::timeseries_descriptors() {
+            self.types.insert(descriptor.name.clone(), descriptor);
+        }
     }
 
     /// Number of registered type descriptors (baseline count + any extensions).
@@ -188,10 +200,19 @@ impl ContainerCatalog {
         }
     }
 
+    /// A complete-product node: the extended type catalog plus the matching
+    /// product version, so the version gate accepts the 021 descriptors while
+    /// [`Self::new`] (first binary) still refuses them.
+    pub fn complete_product() -> Self {
+        let mut catalog = Self::new();
+        catalog.types = TypeCatalog::complete_product();
+        catalog.product_version = ProductVersion::COMPLETE_PRODUCT;
+        catalog
+    }
+
     pub fn product_version(&self) -> ProductVersion {
         self.product_version
     }
-
     pub fn set_product_version(&mut self, version: ProductVersion) {
         self.product_version = version;
     }
@@ -334,10 +355,7 @@ impl ContainerCatalog {
     ) -> Result<(), TypeError> {
         let key = (namespace.into(), name.into());
         let (id, prev_mode, prev_schema, prev_model) = {
-            let c = self
-                .containers
-                .get(&key)
-                .ok_or(TypeError::NotFound)?;
+            let c = self.containers.get(&key).ok_or(TypeError::NotFound)?;
             (c.id, c.mode, c.schema.clone(), c.model)
         };
 
@@ -366,10 +384,7 @@ impl ContainerCatalog {
             }
         }
 
-        let c = self
-            .containers
-            .get_mut(&key)
-            .ok_or(TypeError::NotFound)?;
+        let c = self.containers.get_mut(&key).ok_or(TypeError::NotFound)?;
         if let Some(next_schema) = schema {
             c.schema = Some(next_schema);
         }
@@ -385,11 +400,7 @@ impl ContainerCatalog {
         crate::validate::refuse_inplace_key_rewrite()
     }
 
-    pub fn describe(
-        &self,
-        namespace: &str,
-        name: &str,
-    ) -> Result<&Container, TypeError> {
+    pub fn describe(&self, namespace: &str, name: &str) -> Result<&Container, TypeError> {
         self.containers
             .get(&(namespace.into(), name.into()))
             .ok_or(TypeError::NotFound)
@@ -726,8 +737,14 @@ mod tests {
                 },
             ],
         };
-        c.alter("ns", "t", None, Some(wider), Some(StorageModeChoice::Memory))
-            .unwrap();
+        c.alter(
+            "ns",
+            "t",
+            None,
+            Some(wider),
+            Some(StorageModeChoice::Memory),
+        )
+        .unwrap();
         let d = c.describe("ns", "t").unwrap();
         assert_eq!(d.schema.as_ref().unwrap().fields.len(), 2);
         assert_eq!(d.mode, StorageModeChoice::Memory);
@@ -764,8 +781,11 @@ mod tests {
                 && err.contains("local:1"),
             "{err}"
         );
-        c.types
-            .register_descriptor(TypeDescriptor::l3_model("relational_table", "Relational Table", true));
+        c.types.register_descriptor(TypeDescriptor::l3_model(
+            "relational_table",
+            "Relational Table",
+            true,
+        ));
         assert!(
             c.create(
                 "ns",
@@ -810,8 +830,7 @@ mod tests {
             )
             .unwrap();
         c.put(id, "k", b"v".to_vec()).unwrap();
-        c.rename_container("ns", "t", "t__pre_transform_x")
-            .unwrap();
+        c.rename_container("ns", "t", "t__pre_transform_x").unwrap();
         assert!(c.describe("ns", "t").is_err());
         assert_eq!(c.get(id, "k").unwrap(), Some(b"v".as_slice()));
         let id2 = c
@@ -863,7 +882,9 @@ mod tests {
 
         // The two containers are resolvable through the catalog.
         assert!(cat.resolve("Vector Collection").is_some());
-        assert_eq!(cat.len(), TypeCatalog::complete_product_base().len() + 2);
+        // base + 2 vector + 3 time-series (`021` T031); the baseline set stays
+        // untouched, which `registration_is_additive_over_the_baseline` proves.
+        assert_eq!(cat.len(), TypeCatalog::complete_product_base().len() + 5);
     }
 
     /// The `vector_collection` container is creatable through the L3 model path.

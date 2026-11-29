@@ -11,6 +11,12 @@ impl ProductVersion {
     /// Compiled-in first-binary product version.
     pub const FIRST_BINARY: Self = Self(1);
 
+    /// Complete-product build: the additive product version whose only new
+    /// type descriptors are the `021` time-series names. This is not a disk
+    /// format major; it stays inside the N/N+1 peer window of
+    /// [`Self::FIRST_BINARY`].
+    pub const COMPLETE_PRODUCT: Self = Self(2);
+
     pub fn get(self) -> u16 {
         self.0
     }
@@ -95,5 +101,18 @@ mod tests {
             ProductVersion::from_config(0).unwrap_err(),
             CompatError::ProductVersionZero
         );
+    }
+
+    #[test]
+    fn complete_product_is_the_additive_peer_version() {
+        let first = ProductVersion::FIRST_BINARY;
+        let complete = ProductVersion::COMPLETE_PRODUCT;
+        assert_eq!(complete.get(), 2);
+        // A first-binary node must refuse a complete-product-only type...
+        assert!(ProductVersion::check_type_intro(first, "timeseries", complete).is_err());
+        // ...while a complete-product node accepts it.
+        assert!(ProductVersion::check_type_intro(complete, "timeseries", complete).is_ok());
+        // The two versions share the N/N+1 peer window.
+        assert!(peers_ok(first, complete));
     }
 }

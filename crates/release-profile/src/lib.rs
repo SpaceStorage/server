@@ -13,7 +13,7 @@ pub mod types;
 pub mod vector;
 
 pub use error::ValidationCode;
-pub use handlers::HandlerBuildSet;
+pub use handlers::{CP_ONLY_REQUIRED, HC_REQUIRED, HandlerBuildSet};
 pub use ledger::{DeferredSlice, MilestoneRecord};
 pub use nongoals::{ProductNonGoal, REQUIRED_MENTIONS, audit_nongoals};
 pub use profile::ReleaseProfile;

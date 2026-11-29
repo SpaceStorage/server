@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{
-    default_timeout, parse_http_request_line, peek_signature, split_target, ProtocolFamily,
+    ProtocolFamily, default_timeout, parse_http_request_line, peek_signature, split_target,
 };
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -16,7 +16,7 @@ use spacestorage_tenancy::NamespaceControl;
 
 use crate::dispatch::{ClickHouseReply, SessionState};
 use crate::namespace_admin::try_namespace_admin_sql;
-use crate::sql::execute_sql;
+use crate::sql::execute_sql_async;
 
 pub struct ClickHouseHttpHandler {
     pub catalog: Arc<RwLock<ContainerCatalog>>,
@@ -25,6 +25,10 @@ pub struct ClickHouseHttpHandler {
     pub limit_services: LimitServices,
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     pub namespace_control: Option<Arc<dyn NamespaceControl>>,
+    /// The node's single time-series engine handle (`021` T180).
+    pub timeseries: Option<spacestorage_query::SharedTimeseriesOps>,
+    /// Whether sessions of this handler hold the `014` `container_admin` right.
+    pub admin_granted: bool,
 }
 
 impl ClickHouseHttpHandler {
@@ -32,7 +36,10 @@ impl ClickHouseHttpHandler {
         Self::with_limits(catalog, LimitServices::built_in())
     }
 
-    pub fn with_limits(catalog: Arc<RwLock<ContainerCatalog>>, limit_services: LimitServices) -> Self {
+    pub fn with_limits(
+        catalog: Arc<RwLock<ContainerCatalog>>,
+        limit_services: LimitServices,
+    ) -> Self {
         Self {
             catalog,
             profile: DialectProfile::HandlersComplete,
@@ -40,7 +47,21 @@ impl ClickHouseHttpHandler {
             limit_services,
             tenancy: None,
             namespace_control: None,
+            timeseries: None,
+            admin_granted: false,
         }
+    }
+
+    /// Inject the node's one time-series engine handle (`021` T180; FR-116).
+    pub fn with_timeseries(mut self, timeseries: spacestorage_query::SharedTimeseriesOps) -> Self {
+        self.timeseries = Some(timeseries);
+        self
+    }
+
+    /// Grant (or withhold) the `014` `container_admin` right.
+    pub fn with_admin_granted(mut self, granted: bool) -> Self {
+        self.admin_granted = granted;
+        self
     }
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
@@ -48,10 +69,7 @@ impl ClickHouseHttpHandler {
         self
     }
 
-    pub fn with_namespace_control(
-        mut self,
-        control: Arc<dyn NamespaceControl>,
-    ) -> Self {
+    pub fn with_namespace_control(mut self, control: Arc<dyn NamespaceControl>) -> Self {
         self.namespace_control = Some(control);
         self
     }
@@ -88,6 +106,8 @@ impl ClickHouseHttpHandler {
             connection_charged_namespace: None,
             principal: None,
             registry_accepted: false,
+            timeseries: self.timeseries.clone(),
+            admin_granted: self.admin_granted,
         };
 
         let mut buf = BytesMut::from(peeked.as_slice());
@@ -136,7 +156,7 @@ impl ClickHouseHttpHandler {
                             {
                                 r
                             } else {
-                                execute_sql(&mut session, &sql)
+                                execute_sql_async(&mut session, &sql).await
                             };
                             let (status, body) = render(&reply);
                             if write_http(&mut stream, status, &body).await.is_err() {
@@ -291,9 +311,8 @@ fn render(reply: &ClickHouseReply) -> (u16, String) {
             }
             (200, s)
         }
-        ClickHouseReply::Error { code, message } => {
-            (400, format!("Code: {code}. {message}\n"))
-        }
+        ClickHouseReply::Payload(payload) => (200, format!("payload\t{payload}\n")),
+        ClickHouseReply::Error { code, message } => (400, format!("Code: {code}. {message}\n")),
     }
 }
 
@@ -400,10 +419,13 @@ mod tests {
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let mut resp = vec![0u8; 512];
-        let n = tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut resp))
-            .await
-            .unwrap()
-            .unwrap();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.read(&mut resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let s = String::from_utf8_lossy(&resp[..n]);
         assert!(s.contains("200") && s.contains("Ok."), "{s}");
         cancel.cancel();
@@ -425,10 +447,13 @@ mod tests {
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let mut resp = vec![0u8; 512];
-        let n = tokio::time::timeout(std::time::Duration::from_millis(500), client.read(&mut resp))
-            .await
-            .unwrap()
-            .unwrap();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.read(&mut resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let s = String::from_utf8_lossy(&resp[..n]);
         assert!(s.contains("200") && s.contains("Ok."), "{s}");
         cancel.cancel();

@@ -3,7 +3,7 @@ use crate::error::{ConfigError, ErrorCode};
 use crate::model::{
     ClusterDecl, DriveDecl, EntrypointDecl, JobsDecl, KafkaIngestDecl, KeysDecl, LogKafkaDecl,
     LogSyslogDecl, MetricsDecl, NamespaceDecl, NodeConfig, ProtocolsDecl, QueryDecl, QueryDefaults,
-    S3ProtocolDecl, StorageDecl, SyslogIngestDecl, TlsDecl, Transport,
+    RollupJobDecl, S3ProtocolDecl, StorageDecl, SyslogIngestDecl, TlsDecl, Transport,
 };
 use spacestorage_compat::{EffectiveLimits, Limits};
 use std::collections::BTreeMap;
@@ -667,6 +667,69 @@ pub fn resolve(
                                     }
                                 }
                                 cfg.protocols.webdav = webdav;
+                            } else if pb.name == "prometheus" {
+                                // `021` FR-117: `routing { default_container …;
+                                // rule "<name>" { container …; selector …; } }`
+                                let mut prometheus =
+                                    crate::model::PrometheusProtocolDecl::default();
+                                for pit in &pb.items {
+                                    let Item::Block(rb) = pit else {
+                                        continue;
+                                    };
+                                    if rb.name != "routing" {
+                                        continue;
+                                    }
+                                    for rit in &rb.items {
+                                        match rit {
+                                            Item::Directive(d) if d.name == "default_container" => {
+                                                if prometheus.routing.default_container.is_some() {
+                                                    prometheus.routing.default_repeated = true;
+                                                }
+                                                if let Some(arg) = d.args.first() {
+                                                    prometheus.routing.default_container =
+                                                        Some(arg.as_str());
+                                                }
+                                            }
+                                            Item::Block(rule) if rule.name == "rule" => {
+                                                let mut decl =
+                                                    crate::model::PrometheusRoutingRuleDecl {
+                                                        name: rule
+                                                            .args
+                                                            .first()
+                                                            .map(|arg| arg.as_str())
+                                                            .unwrap_or_default(),
+                                                        ..Default::default()
+                                                    };
+                                                for x in &rule.items {
+                                                    let Item::Directive(d) = x else {
+                                                        continue;
+                                                    };
+                                                    match d.name.as_str() {
+                                                        "container" => {
+                                                            decl.container = d
+                                                                .args
+                                                                .first()
+                                                                .map(|arg| arg.as_str())
+                                                                .unwrap_or_default();
+                                                        }
+                                                        "selector" => {
+                                                            decl.selector = d
+                                                                .args
+                                                                .first()
+                                                                .map(|arg| arg.as_str())
+                                                                .unwrap_or_default();
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                                // Declaration order is preserved.
+                                                prometheus.routing.rules.push(decl);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                cfg.protocols.prometheus = prometheus;
                             }
                         }
                     }
@@ -1159,8 +1222,8 @@ pub fn resolve(
                         cfg.jobs.enabled = true;
                     }
                     for it in &b.items {
-                        if let Item::Directive(d) = it {
-                            match d.name.as_str() {
+                        match it {
+                            Item::Directive(d) => match d.name.as_str() {
                                 "enabled" => {
                                     if let Some(a) = d.args.first() {
                                         let v = a.as_str();
@@ -1177,7 +1240,72 @@ pub fn resolve(
                                     }
                                 }
                                 _ => {}
+                            },
+                            Item::Block(rb) if rb.name == "rollup" => {
+                                let mut decl = RollupJobDecl {
+                                    name: rb.args.first().map(|a| a.as_str()).unwrap_or_default(),
+                                    container: String::new(),
+                                    selector: String::new(),
+                                    interval_ms: 0,
+                                    functions: Vec::new(),
+                                    resolution: String::new(),
+                                };
+                                for item in &rb.items {
+                                    let Item::Directive(d) = item else {
+                                        continue;
+                                    };
+                                    match d.name.as_str() {
+                                        "container" => {
+                                            decl.container = d
+                                                .args
+                                                .first()
+                                                .map(|a| a.as_str())
+                                                .unwrap_or_default();
+                                        }
+                                        "selector" => {
+                                            decl.selector = d
+                                                .args
+                                                .first()
+                                                .map(|a| a.as_str())
+                                                .unwrap_or_default();
+                                        }
+                                        "interval" => match d.args.first() {
+                                            Some(Arg::DurationMs(ms)) => {
+                                                decl.interval_ms = *ms as i64;
+                                            }
+                                            Some(arg) => {
+                                                decl.interval_ms =
+                                                    parse_duration_ms(&arg.as_str()).unwrap_or(0);
+                                            }
+                                            None => {}
+                                        },
+                                        "functions" => {
+                                            for arg in &d.args {
+                                                decl.functions.extend(
+                                                    arg.as_str()
+                                                        .split(',')
+                                                        .map(str::trim)
+                                                        .filter(|name| !name.is_empty())
+                                                        .map(str::to_string),
+                                                );
+                                            }
+                                        }
+                                        "resolution" => {
+                                            decl.resolution = d
+                                                .args
+                                                .first()
+                                                .map(|a| a.as_str())
+                                                .unwrap_or_default();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if decl.resolution.is_empty() && decl.interval_ms > 0 {
+                                    decl.resolution = interval_label(decl.interval_ms);
+                                }
+                                cfg.jobs.rollups.push(decl);
                             }
+                            Item::Block(_) => {}
                         }
                     }
                 }
@@ -1260,4 +1388,49 @@ fn parse_size_override(v: &str) -> Result<u64, ()> {
         return Ok(n.parse::<u64>().map_err(|_| ())? * 1024 * 1024 * 1024);
     }
     v.parse().map_err(|_| ())
+}
+
+/// The canonical `resolution` label value for an interval (`021` T152).
+///
+/// Whole minutes/hours/days render as Prometheus durations; anything else stays
+/// in milliseconds, so the value is deterministic and never empty.
+fn interval_label(ms: i64) -> String {
+    const SECOND: i64 = 1_000;
+    const MINUTE: i64 = 60 * SECOND;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    for (unit, text) in [(DAY, "d"), (HOUR, "h"), (MINUTE, "m")] {
+        if ms % unit == 0 {
+            return format!("{}{}", ms / unit, text);
+        }
+    }
+    if ms % SECOND == 0 {
+        return format!("{}s", ms / SECOND);
+    }
+    format!("{ms}ms")
+}
+
+/// Parse a quoted duration (`"5m"`, `"300s"`, `"1h"`, `"500ms"`) for rollup
+/// intervals (`021` T152).
+///
+/// The lexer reads a bare `5m` as a size, so a rollup interval that needs
+/// minutes is written as a string. A bare `500ms`, `30s` or `1h` already
+/// lexes as a duration and never reaches this helper.
+fn parse_duration_ms(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (digits, unit) = if let Some(digits) = text.strip_suffix("ms") {
+        (digits, 1i64)
+    } else if let Some(digits) = text.strip_suffix('s') {
+        (digits, 1_000)
+    } else if let Some(digits) = text.strip_suffix('m') {
+        (digits, 60_000)
+    } else if let Some(digits) = text.strip_suffix('h') {
+        (digits, 3_600_000)
+    } else if let Some(digits) = text.strip_suffix('d') {
+        (digits, 86_400_000)
+    } else {
+        (text, 1)
+    };
+    let value = digits.parse::<i64>().ok()?;
+    Some(value.saturating_mul(unit))
 }

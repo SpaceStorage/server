@@ -87,8 +87,6 @@ impl Default for HandlerRegistry {
 }
 
 pub mod admin_http;
-pub mod session_auth;
-pub mod ui_reads;
 pub mod admin_tcp;
 pub mod console_backend;
 pub mod controlplane_namespaces;
@@ -97,11 +95,14 @@ pub mod fabric;
 pub mod live_map;
 pub mod postgresql;
 pub mod redis;
+pub mod session_auth;
 pub mod stub_cluster;
+pub mod ui_reads;
 
 pub mod cassandra;
 pub mod clickhouse;
 pub mod elasticsearch;
+pub mod prometheus;
 pub mod s3;
 pub mod syslog;
 pub mod webdav;
@@ -125,8 +126,7 @@ mod vector_wiring_tests {
 
         let pg = postgresql::PostgresqlPortHandler::new(Arc::clone(&cat))
             .with_vector(Arc::clone(&engine));
-        let rd =
-            redis::RedisPortHandler::new(Arc::clone(&cat)).with_vector(Arc::clone(&engine));
+        let rd = redis::RedisPortHandler::new(Arc::clone(&cat)).with_vector(Arc::clone(&engine));
         let es = elasticsearch::ElasticsearchPortHandler::new(Arc::clone(&cat))
             .with_vector(Arc::clone(&engine));
 
@@ -139,6 +139,73 @@ mod vector_wiring_tests {
             assert!(
                 Arc::ptr_eq(wired, &engine),
                 "{name} must share the node's single vector engine"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod timeseries_wiring_tests {
+    use std::sync::{Arc, RwLock};
+
+    use spacestorage_query::SharedTimeseriesOps;
+    use spacestorage_timeseries::{EngineConfig, FixedClock, TimeSeriesEngine};
+    use spacestorage_types::{ContainerCatalog, ContainerSchema, Field, ValueDomain};
+
+    use super::{cassandra, clickhouse, s3, webdav};
+
+    fn schema() -> ContainerSchema {
+        ContainerSchema {
+            fields: vec![
+                Field {
+                    name: "ts".into(),
+                    domain: ValueDomain::Timestamp,
+                    nullable: false,
+                },
+                Field {
+                    name: "value".into(),
+                    domain: ValueDomain::Float64,
+                    nullable: false,
+                },
+            ],
+        }
+    }
+
+    /// `021` T180 (FR-116): the node constructs **one** time-series engine and
+    /// injects the very same handle into every dialect session, so a series
+    /// written through CQL is read through Prometheus, ClickHouse, S3 and WebDAV.
+    #[tokio::test]
+    async fn node_injects_one_shared_timeseries_engine_into_every_dialect() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let engine = TimeSeriesEngine::open_memory(
+            EngineConfig::new("demo", "metrics", schema()),
+            Arc::new(FixedClock::new(0)),
+        )
+        .await
+        .expect("open memory time-series engine");
+        let engine: SharedTimeseriesOps = Arc::new(engine);
+
+        let cql = cassandra::CassandraPortHandler::new(Arc::clone(&cat))
+            .with_timeseries(Arc::clone(&engine));
+        let ch = clickhouse::ClickHousePortHandler::new(Arc::clone(&cat))
+            .with_timeseries(Arc::clone(&engine));
+        let ch_http = clickhouse::ClickHouseHttpPortHandler::new(Arc::clone(&cat))
+            .with_timeseries(Arc::clone(&engine));
+        let s3p = s3::S3PortHandler::new(Arc::clone(&cat)).with_timeseries(Arc::clone(&engine));
+        let dav =
+            webdav::WebDavPortHandler::new(Arc::clone(&cat)).with_timeseries(Arc::clone(&engine));
+
+        for (name, wired) in [
+            ("cassandra", cql.wired_timeseries()),
+            ("clickhouse", ch.wired_timeseries()),
+            ("clickhouse-http", ch_http.wired_timeseries()),
+            ("s3", s3p.wired_timeseries()),
+            ("webdav", dav.wired_timeseries()),
+        ] {
+            let wired = wired.unwrap_or_else(|| panic!("{name} has no wired timeseries engine"));
+            assert!(
+                Arc::ptr_eq(wired, &engine),
+                "{name} must share the node's single timeseries engine"
             );
         }
     }

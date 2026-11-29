@@ -1,0 +1,24 @@
+[package]
+name = "spacestorage-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared encoding/compression codec registries and SSB1 block format (003 contracts/codecs.md; 021)"
+publish = false
+
+[dependencies]
+# Pure-Rust codecs only (constitution I; 021 R24). `crates/codec` is the single
+# owner of the `snappy`/`zstd`/`lz4`/`none` codecs, so no other crate depends on
+# `snap`/`structured-zstd`/`lz4_flex` directly.
+snap = { workspace = true }
+structured-zstd = { workspace = true }
+lz4_flex = { workspace = true }
+crc32fast = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Independent zstd decoder used only to cross-check `structured-zstd` frames in
+# both directions (021 T013). Dev-only by design: never a runtime dep and never
+# feature-gated (the 020 `instant-distance`/`vicinity` precedent).
+ruzstd = "0.9"

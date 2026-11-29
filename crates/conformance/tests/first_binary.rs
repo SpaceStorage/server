@@ -5,10 +5,33 @@ use spacestorage_conformance::{
 };
 use spacestorage_node::lifecycle::{NodeState, request_drain};
 use spacestorage_release_profile::{HandlerBuildSet, ReleaseProfile};
+use spacestorage_types::{L3Model, TypeCatalog};
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+
+#[test]
+fn first_binary_catalog_excludes_complete_product_extensions() {
+    // 021 T009 (FR-075/FR-110; R22): the FirstBinary surface must not expose the
+    // complete-product engine types. `spacestorage-timeseries`,
+    // `spacestorage-codec` and `spacestorage-handler-prometheus` are **plain
+    // dev-dependencies** of the conformance crate only; the FirstBinary catalog
+    // and the creatable L3 set stay exactly as they were.
+    let fb = TypeCatalog::first_binary();
+    for name in [
+        "timeseries",
+        "timeseries_segment",
+        "mergetree",
+        "vector_collection",
+    ] {
+        assert!(
+            fb.get(name).is_none(),
+            "FirstBinary catalog must not expose {name}"
+        );
+    }
+    assert!(!L3Model::first_binary_creatable().contains(&L3Model::TimeSeries));
+}
 
 #[test]
 fn g1_omitted_transport_rejected() {

@@ -3,8 +3,8 @@
 use std::sync::{Arc, RwLock};
 
 use spacestorage_compat::{
-    classify_outcome, record_must_not, ClassifyOutcome, CompatError, DialectProfile, LimitServices,
-    PrincipalHold, ProtocolId,
+    ClassifyOutcome, CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId,
+    classify_outcome, record_must_not,
 };
 use spacestorage_query::{
     AggFn, CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult,
@@ -16,7 +16,12 @@ use spacestorage_types::ContainerCatalog;
 pub enum ClickHouseReply {
     Ok,
     Rows(Vec<(String, String)>),
-    Error { code: String, message: String },
+    /// A canonical `$type` payload (`021` T171/T176).
+    Payload(String),
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 pub struct SessionState {
@@ -34,6 +39,10 @@ pub struct SessionState {
     pub principal: Option<String>,
     /// Set once when hello/auth passes registry check; data SQL does not re-query the registry.
     pub registry_accepted: bool,
+    /// The node's single time-series engine handle (`021` T180).
+    pub timeseries: Option<spacestorage_query::SharedTimeseriesOps>,
+    /// Whether this session holds the `014` `container_admin` right.
+    pub admin_granted: bool,
 }
 
 impl SessionState {
@@ -51,7 +60,21 @@ impl SessionState {
             connection_charged_namespace: None,
             principal: None,
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
         }
+    }
+
+    /// Inject the node's one time-series engine handle (`021` T180).
+    pub fn with_timeseries(mut self, timeseries: spacestorage_query::SharedTimeseriesOps) -> Self {
+        self.timeseries = Some(timeseries);
+        self
+    }
+
+    /// Grant (or withhold) `container_admin` for admin time-series ops.
+    pub fn with_admin_granted(mut self, granted: bool) -> Self {
+        self.admin_granted = granted;
+        self
     }
 
     pub fn demo_http(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
@@ -68,6 +91,8 @@ impl SessionState {
             connection_charged_namespace: None,
             principal: None,
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
         }
     }
 
@@ -109,10 +134,7 @@ impl SessionState {
     }
 
     /// Native hello / HTTP `database=`: accept and charge when the presented name is registered (T096).
-    pub fn try_registry_accept_presented_database(
-        &mut self,
-        name: &str,
-    ) -> TenancyResult<()> {
+    pub fn try_registry_accept_presented_database(&mut self, name: &str) -> TenancyResult<()> {
         if self.registry_accepted {
             return Ok(());
         }
@@ -159,8 +181,7 @@ impl SessionState {
 
     fn engine(&self) -> PlannerEngine {
         let distributed = matches!(self.profile, DialectProfile::CompleteProduct);
-        let mut engine =
-            PlannerEngine::with_distributed(Arc::clone(&self.catalog), distributed);
+        let mut engine = PlannerEngine::with_distributed(Arc::clone(&self.catalog), distributed);
         if let Some(t) = &self.tenancy {
             engine = engine.with_tenancy(Arc::clone(t));
         }
@@ -354,6 +375,8 @@ mod tests {
             connection_charged_namespace: None,
             principal: Some("demo".into()),
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
         };
         match dispatch(&mut s, "SELECT", &["t"]) {
             ClickHouseReply::Error { message, .. } => {
@@ -377,6 +400,8 @@ mod tests {
             connection_charged_namespace: None,
             principal: Some("demo".into()),
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
         }
     }
 
@@ -416,9 +441,7 @@ mod tests {
         register_with_connection_quota(&tenancy, "demo", 1);
         register_with_connection_quota(&tenancy, "acme", 1);
         let demo_id = tenancy.registry.lock().get_by_name("demo").unwrap().id;
-        tenancy
-            .usage
-            .set(demo_id, QuotaUnit::Connections, &None, 1);
+        tenancy.usage.set(demo_id, QuotaUnit::Connections, &None, 1);
 
         let mut s = tenancy_session(Arc::clone(&tenancy));
         s.try_registry_accept_presented_database("acme").unwrap();
@@ -450,9 +473,7 @@ mod tests {
         register_with_connection_quota(&tenancy, "acme", 1);
         register_with_connection_quota(&tenancy, "beta", 1);
         let beta_id = tenancy.registry.lock().get_by_name("beta").unwrap().id;
-        tenancy
-            .usage
-            .set(beta_id, QuotaUnit::Connections, &None, 1);
+        tenancy.usage.set(beta_id, QuotaUnit::Connections, &None, 1);
 
         let mut s = tenancy_session(Arc::clone(&tenancy));
         s.try_registry_accept_presented_database("acme").unwrap();

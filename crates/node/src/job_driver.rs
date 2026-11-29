@@ -1,6 +1,15 @@
 //! Drive accepted `data_*` jobs against node catalog / storage (010 T058–T075).
+//!
+//! It also owns the scheduled time-series tick (`021` T151): the node's
+//! `jobs { rollup … }` declarations are resolved against the Prometheus engine
+//! registry and each engine runs one rollup tick plus the retention pass on the
+//! async job tick. Both engine calls offload their work to the bounded blocking
+//! pool and process only closed windows, so the tick itself never aggregates or
+//! fsyncs on a Tokio worker.
 
 use crate::Node;
+use spacestorage_config::model::RollupJobDecl;
+use spacestorage_handler_prometheus::EngineRegistry;
 use spacestorage_migrate::{
     AuthzContext, BackupScope, BackupSpec, ContainerRef, JobId, JobKind, JobRecord, JobStatus,
     MigrateError, MigratePolicy, MigrationSpec, PlacementCheck, RestoreSpec, Strategy,
@@ -9,11 +18,16 @@ use spacestorage_migrate::{
 use spacestorage_placement::topology::NodeTopo;
 use spacestorage_placement::{Quorum, write_quorum_satisfied};
 use spacestorage_storage::{ContentStore, StorageMode};
+use spacestorage_timeseries::{RetentionArgs, RollupTickOutcome};
 use spacestorage_types::{L3Model, StorageModeChoice, WriteAck};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
+
+/// How often the scheduled time-series tick runs (`021` T151).
+pub const TIMESERIES_JOB_TICK: Duration = Duration::from_secs(30);
 
 /// Install drive + persist + dual-write hooks on a freshly built node.
 pub fn install(node: &Arc<Node>) {
@@ -75,6 +89,127 @@ pub fn install(node: &Arc<Node>) {
             hydrate_from_controlplane(&n).await;
         });
     }
+}
+
+/// The report of one container's scheduled time-series pass (`021` T151).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimeseriesJobReport {
+    pub name: String,
+    pub container: String,
+    pub rollup: Option<RollupTickOutcome>,
+    pub retention: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Start the node's scheduled time-series tick (`021` T151).
+///
+/// The tick is skipped entirely when `jobs.enabled` is off, so a first-binary
+/// configuration never starts a background writer it did not ask for.
+pub fn spawn_timeseries_job_tick(node: Arc<Node>, engines: EngineRegistry) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::debug!("timeseries job tick deferred: no tokio runtime");
+        return;
+    };
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(TIMESERIES_JOB_TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let node_now = Arc::clone(&node);
+            let report = run_timeseries_job_tick(node_now.as_ref(), &engines).await;
+            for entry in report {
+                match (&entry.error, &entry.rollup) {
+                    (Some(error), _) => tracing::warn!(
+                        job = %entry.name,
+                        container = %entry.container,
+                        error = %error,
+                        "timeseries job tick failed"
+                    ),
+                    (None, Some(outcome)) => tracing::debug!(
+                        job = %entry.name,
+                        container = %entry.container,
+                        rules = outcome.rules_run,
+                        windows = outcome.windows,
+                        materialized = outcome.materialized,
+                        "timeseries job tick"
+                    ),
+                    (None, None) => {}
+                }
+            }
+        }
+    });
+}
+
+/// Run one scheduled pass over every declared container (`021` T151).
+///
+/// Each engine runs its own rollup rules — only closed windows — and then the
+/// retention pass. A container that is not registered is reported, not silently
+/// skipped, so an operator can see a `jobs rollup` declaration with no engine.
+pub async fn run_timeseries_job_tick(
+    node: &Node,
+    engines: &EngineRegistry,
+) -> Vec<TimeseriesJobReport> {
+    let declarations = {
+        let cfg = node.config.load();
+        if !cfg.jobs.enabled {
+            return Vec::new();
+        }
+        cfg.jobs.rollups.clone()
+    };
+    run_engine_job_tick(engines, &declarations).await
+}
+
+/// The engine-only half of the tick, so it is testable without a `Node`.
+pub async fn run_engine_job_tick(
+    engines: &EngineRegistry,
+    declarations: &[RollupJobDecl],
+) -> Vec<TimeseriesJobReport> {
+    let mut reports = Vec::with_capacity(declarations.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for declaration in declarations {
+        // One pass per container, even when several rollup rules live in it.
+        if !seen.insert(declaration.container.clone()) {
+            continue;
+        }
+        let mut report = TimeseriesJobReport {
+            name: declaration.name.clone(),
+            container: declaration.container.clone(),
+            rollup: None,
+            retention: None,
+            error: None,
+        };
+        let Some(engine) = engines.get(&declaration.container) else {
+            report.error = Some(format!(
+                "timeseries_container: '{}' is declared by jobs rollup '{}' but is not registered",
+                declaration.container, declaration.name
+            ));
+            reports.push(report);
+            continue;
+        };
+        match engine.run_rollup_tick().await {
+            Ok(outcome) => report.rollup = Some(outcome),
+            Err(error) => {
+                report.error = Some(error.to_string());
+                reports.push(report);
+                continue;
+            }
+        }
+        // The retention pass runs on the same tick, off the worker pool.
+        match engine
+            .retention_apply(RetentionArgs { expire_ttl: true })
+            .await
+        {
+            Ok(outcome) => {
+                report.retention = Some(format!(
+                    "dropped_parts={} rewritten_parts={} ttl_expired={}",
+                    outcome.dropped_parts, outcome.ttl_rewritten_parts, outcome.ttl_expired_samples
+                ))
+            }
+            Err(error) => report.error = Some(error.to_string()),
+        }
+        reports.push(report);
+    }
+    reports
 }
 
 /// Apply mapped dual-write on the target at that container's declared write quorum
@@ -844,6 +979,124 @@ fn apply_transform_to_catalog(
     }
     let _ = cat.replace_rows(target_id, rowmap);
     Ok(())
+}
+
+#[cfg(test)]
+mod timeseries_tick {
+    use super::*;
+    use spacestorage_timeseries::{
+        AppendSeries, FixedClock, Selector, TimeSeriesEngine, TimeSeriesOptions,
+    };
+    use spacestorage_types::{ContainerSchema, Field, ValueDomain};
+
+    fn schema() -> ContainerSchema {
+        ContainerSchema {
+            fields: [
+                ("ts", ValueDomain::Timestamp),
+                ("host", ValueDomain::Utf8),
+                ("value", ValueDomain::Float64),
+            ]
+            .into_iter()
+            .map(|(name, domain)| Field {
+                name: name.into(),
+                domain,
+                nullable: false,
+            })
+            .collect(),
+        }
+    }
+
+    async fn memory_engine(now: i64) -> Arc<TimeSeriesEngine> {
+        let options = TimeSeriesOptions::new()
+            .with_rollup_rules(vec!["5m:sum".into()])
+            .with_partition_interval_ms(3_600_000);
+        let config = spacestorage_timeseries::EngineConfig::new("metrics", "metrics", schema())
+            .with_mode(StorageModeChoice::Memory)
+            .with_options(options);
+        let engine = TimeSeriesEngine::open_memory(config, Arc::new(FixedClock::new(now)))
+            .await
+            .expect("memory engine");
+        Arc::new(engine)
+    }
+
+    /// T151: the scheduled tick resolves the declared containers, runs only
+    /// closed windows, writes the rollup through the engine, and the second tick
+    /// has nothing left to do because the watermark advanced.
+    #[tokio::test]
+    async fn t151_the_tick_runs_only_closed_windows_and_is_idempotent() {
+        let now = 599_999i64; // just before 10:00, so only `[0, 5m)` is closed
+        let engine = memory_engine(now).await;
+        engine
+            .append(spacestorage_timeseries::AppendArgs::new([
+                AppendSeries::floats(
+                    [
+                        ("__name__".to_string(), "m".to_string()),
+                        ("job".to_string(), "app".to_string()),
+                    ],
+                    [(0i64, 1.0), (60_000, 2.0), (120_000, 3.0)],
+                )
+                .unwrap(),
+            ]))
+            .await
+            .unwrap();
+
+        let registry = EngineRegistry::new();
+        registry.insert("metrics", Arc::clone(&engine));
+        let declarations = vec![RollupJobDecl {
+            name: "five".into(),
+            container: "metrics".into(),
+            selector: r#"{job="app"}"#.into(),
+            interval_ms: 300_000,
+            functions: vec!["sum".into()],
+            resolution: "5m".into(),
+        }];
+
+        let reports = run_engine_job_tick(&registry, &declarations).await;
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert!(report.error.is_none(), "{report:?}");
+        let rollup = report.rollup.as_ref().expect("a rollup outcome");
+        assert_eq!(rollup.rules_run, 1);
+        assert_eq!(rollup.windows, 1, "only the closed window");
+        assert_eq!(rollup.materialized, 1);
+        assert_eq!(engine.rollup_watermarks().watermarks.len(), 1);
+
+        let selector = Selector::parse(["resolution=5m"], 0, now).unwrap();
+        let range = engine.range(&selector).unwrap();
+        assert_eq!(range.series.len(), 1);
+        assert_eq!(range.series[0].samples.len(), 1);
+        assert_eq!(
+            range.series[0].samples[0].value,
+            spacestorage_timeseries::SampleValue::F64(6.0)
+        );
+
+        // The watermark means the closed window is never recomputed.
+        let again = run_engine_job_tick(&registry, &declarations).await;
+        let again = again[0].rollup.as_ref().expect("a rollup outcome");
+        assert_eq!(again.rules_run, 0);
+        assert_eq!(again.windows, 0);
+        assert_eq!(again.materialized, 0);
+        assert!(engine.seam().all_off_worker());
+    }
+
+    /// T151: a declaration with no registered engine is reported, not ignored.
+    #[tokio::test]
+    async fn t151_an_unregistered_container_is_reported() {
+        let registry = EngineRegistry::new();
+        let declarations = vec![RollupJobDecl {
+            name: "five".into(),
+            container: "missing".into(),
+            selector: r#"{job="app"}"#.into(),
+            interval_ms: 300_000,
+            functions: vec!["sum".into()],
+            resolution: "5m".into(),
+        }];
+        let reports = run_engine_job_tick(&registry, &declarations).await;
+        assert_eq!(reports.len(), 1);
+        let error = reports[0].error.as_deref().expect("an error");
+        assert!(error.contains("missing"), "{error}");
+        assert!(error.contains("five"), "{error}");
+    }
 }
 
 #[cfg(test)]

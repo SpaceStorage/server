@@ -21,7 +21,8 @@ pub use billing::{BillingRates, ChargeEstimate, UsageSnapshot, estimate_charge, 
 pub use catalog::{
     API_FAMILIES, BILLING_FAMILIES, COMM_FAMILIES, COMPAT_FAMILIES, DATATYPE_FAMILIES,
     DURABILITY_FAMILIES, DURATION_BUCKETS, FamilyMeta, JOB_FAMILIES, JOB_NAMES, QUERY_FAMILIES,
-    REPLICATION_FAMILIES, SIZE_BUCKETS, SYSTEM_FAMILIES, all_families, help_for,
+    REPLICATION_FAMILIES, SIZE_BUCKETS, SYSTEM_FAMILIES, TIMESERIES_FAMILIES, all_families,
+    help_for,
 };
 pub use encode::{encode_prometheus, prometheus_content_type};
 pub use filter::filter_namespace;

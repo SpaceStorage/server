@@ -15,6 +15,11 @@ pub enum ValueDomain {
     Timestamp,
     Jsonb,
     Null,
+    /// Additive native-histogram value domain (`021` FR-021/US7). A histogram
+    /// value is accepted only here, and a scalar value is never accepted on this
+    /// domain; the structured encoding is owned by the `histogram` data kind
+    /// (`021` T186).
+    Histogram,
     /// Additive vector domain (020 FR-003). Dimension is validated on every write
     /// and search; an in-place dimension/metric change is refused and points at the
     /// `010` data-transformation job (FR-004).
@@ -225,7 +230,12 @@ pub fn is_additive_schema_change(
 mod tests {
     use super::*;
 
-    fn vector_field(name: &str, dims: u32, metric: VectorMetric, datatype: VectorDatatype) -> Field {
+    fn vector_field(
+        name: &str,
+        dims: u32,
+        metric: VectorMetric,
+        datatype: VectorDatatype,
+    ) -> Field {
         Field {
             name: name.into(),
             domain: ValueDomain::Vector {
@@ -241,17 +251,19 @@ mod tests {
     /// T009 (FR-003/FR-004; SC-003): dims `1..=65536` accepted, out-of-range refused.
     #[test]
     fn vector_dims_range_accepted_and_out_of_range_refused() {
-        assert!(validate_vector_field("v", 1, VectorMetric::Cosine, VectorDatatype::Float32).is_ok());
         assert!(
-            validate_vector_field("v", 65536, VectorMetric::Euclid, VectorDatatype::Float16).is_ok()
+            validate_vector_field("v", 1, VectorMetric::Cosine, VectorDatatype::Float32).is_ok()
+        );
+        assert!(
+            validate_vector_field("v", 65536, VectorMetric::Euclid, VectorDatatype::Float16)
+                .is_ok()
         );
         let low = validate_vector_field("v", 0, VectorMetric::Cosine, VectorDatatype::Float32)
             .unwrap_err();
         assert!(low.to_string().contains("v"), "{low}");
         assert!(low.to_string().contains("65536"), "{low}");
-        let high =
-            validate_vector_field("v", 65537, VectorMetric::Cosine, VectorDatatype::Float32)
-                .unwrap_err();
+        let high = validate_vector_field("v", 65537, VectorMetric::Cosine, VectorDatatype::Float32)
+            .unwrap_err();
         assert!(high.to_string().contains("65537"), "{high}");
     }
 
@@ -273,7 +285,10 @@ mod tests {
         assert_eq!(VectorMetric::parse("hamming"), None);
         assert_eq!(VectorMetric::Cosine.score_order(), ScoreOrder::LargerBetter);
         assert_eq!(VectorMetric::Dot.score_order(), ScoreOrder::LargerBetter);
-        assert_eq!(VectorMetric::Euclid.score_order(), ScoreOrder::SmallerBetter);
+        assert_eq!(
+            VectorMetric::Euclid.score_order(),
+            ScoreOrder::SmallerBetter
+        );
         assert_eq!(
             VectorMetric::Manhattan.score_order(),
             ScoreOrder::SmallerBetter
@@ -283,8 +298,14 @@ mod tests {
     /// T009 (FR-021): datatype ids accepted.
     #[test]
     fn datatype_parse_accepts_registered_ids() {
-        assert_eq!(VectorDatatype::parse("float32"), Some(VectorDatatype::Float32));
-        assert_eq!(VectorDatatype::parse("float16"), Some(VectorDatatype::Float16));
+        assert_eq!(
+            VectorDatatype::parse("float32"),
+            Some(VectorDatatype::Float32)
+        );
+        assert_eq!(
+            VectorDatatype::parse("float16"),
+            Some(VectorDatatype::Float16)
+        );
         assert_eq!(VectorDatatype::parse("uint8"), Some(VectorDatatype::Uint8));
         assert_eq!(VectorDatatype::parse("float64"), None);
     }
@@ -295,7 +316,12 @@ mod tests {
     fn in_place_vector_dim_or_metric_change_refused_with_010_pointer() {
         let before = ContainerSchema {
             fields: vec![
-                vector_field("embedding", 768, VectorMetric::Cosine, VectorDatatype::Float32),
+                vector_field(
+                    "embedding",
+                    768,
+                    VectorMetric::Cosine,
+                    VectorDatatype::Float32,
+                ),
                 Field {
                     name: "id".into(),
                     domain: ValueDomain::Uuid,
@@ -305,7 +331,12 @@ mod tests {
         };
         let dim_changed = ContainerSchema {
             fields: vec![
-                vector_field("embedding", 512, VectorMetric::Cosine, VectorDatatype::Float32),
+                vector_field(
+                    "embedding",
+                    512,
+                    VectorMetric::Cosine,
+                    VectorDatatype::Float32,
+                ),
                 Field {
                     name: "id".into(),
                     domain: ValueDomain::Uuid,
@@ -321,7 +352,12 @@ mod tests {
 
         let metric_changed = ContainerSchema {
             fields: vec![
-                vector_field("embedding", 768, VectorMetric::Euclid, VectorDatatype::Float32),
+                vector_field(
+                    "embedding",
+                    768,
+                    VectorMetric::Euclid,
+                    VectorDatatype::Float32,
+                ),
                 Field {
                     name: "id".into(),
                     domain: ValueDomain::Uuid,
@@ -345,17 +381,19 @@ mod tests {
         assert!(ValueDomain::Int32.widens_to(ValueDomain::Int64));
         assert!(ValueDomain::Float32.widens_to(ValueDomain::Float64));
         assert!(!ValueDomain::Int64.widens_to(ValueDomain::Int32));
-        assert!(!ValueDomain::Vector {
-            dims: 4,
-            metric: VectorMetric::Cosine,
-            datatype: VectorDatatype::Float32,
-            cosine_preprocessing: false,
-        }
-        .widens_to(ValueDomain::Vector {
-            dims: 8,
-            metric: VectorMetric::Cosine,
-            datatype: VectorDatatype::Float32,
-            cosine_preprocessing: false,
-        }));
+        assert!(
+            !ValueDomain::Vector {
+                dims: 4,
+                metric: VectorMetric::Cosine,
+                datatype: VectorDatatype::Float32,
+                cosine_preprocessing: false,
+            }
+            .widens_to(ValueDomain::Vector {
+                dims: 8,
+                metric: VectorMetric::Cosine,
+                datatype: VectorDatatype::Float32,
+                cosine_preprocessing: false,
+            })
+        );
     }
 }

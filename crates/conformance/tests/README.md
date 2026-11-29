@@ -104,3 +104,74 @@ SPACESTORAGE_REGEN_ARTIFACTS=1 cargo test -p spacestorage-conformance \
 ```
 
 **Release-tagging rule:** at a release tag the committed capability table MUST match implementation and test status for **100%** of listed capabilities — every Supported row links a live dedicated test module, every Out-of-scope row links a probe, and **0** Out-of-scope probes silently succeed. A mismatch is a defect (SC-010). The mandatory vector cases are live (real in-process `VectorEngine`), never mock-only, and the suite has **zero mandatory `#[ignore]`**.
+## Time-series engine (`021`)
+
+The time-series suite (`ts_*` modules) is gated on `complete-product`. It is the
+merge gate for the whole feature (FR-110):
+
+```bash
+cargo test -p spacestorage-conformance --features complete-product
+```
+
+Two pinned sections of `specs/021-timeseries-engine/tasks.md` are normative for
+this suite and MUST NOT be restated loosely:
+
+1. **The 77-construct PromQL/MetricsQL fence** — 40 functions + 18 aggregations
+   + 19 operators. A construct inside the fence MUST lower and MUST match the
+   reference evaluation; a construct outside it MUST be refused as
+   `UnimplementedConstruct { dialect: "prometheus", construct }` (or
+   `DialectUnsupported { dialect, element }` on the CQL/ClickHouse mapping
+   surfaces). The named-refusal list is closed and is asserted name-by-name
+   (`ts_out_of_scope`, `ts_matrix_audit`). Adding a construct without a
+   `Supported` row and conformance coverage is a descriptor overstatement
+   (FR-113).
+2. **The four pinned numeric ceilings** measured on the deterministic
+   `ts-perf-v1` fixture (512 series × 8,640 samples = 4,423,680 samples): ingest
+   **≥ 50,000 samples/s** (fixture in ≤ 90 s with durable acks), query p95
+   **≤ 250 ms** for an index-backed 1 h `range` and **≤ 400 ms** for a 5 m
+   `aggregate_window` over 24 h in an **optimized** build (**≤ 500 ms** under
+   `[profile.dev]`, printed by the gate), compaction **≥ 20 MB/s** of input
+   bytes with **no Tokio worker stall > 50 ms**, and memory-mode **≤ 320 MiB
+   engine-attributed RSS** with **≤ 1.15×** the persistent-mode RSS.
+   The memory number is attributed: the fixture is streamed in 16 chunks, and a
+   fixture-only child that generates and drops the same chunks is subtracted, so
+   neither the fixture nor the transient `Vec<AppendSeries>` is charged to the
+   engine. Derivation: 48 B row × 4,423,680 = 202.5 MiB, plus 16 parts × 4.5 MiB
+   of measured label metadata = 72 MiB, plus allocator head-room ⇒ 320 MiB.
+   Each ceiling is enforced by the quality gate in
+   `ts_observability`/`ts_matrix_audit` and fails with the **measured** value and
+   build profile when missed.
+
+The shared harness (`support/ts_live.rs`) boots an in-process complete-product
+node, creates a container from the explicit field list of
+`contracts/type-registration.md` §1, ingests a fixture and exposes the
+ground-truth model. The `l3-timeseries.def` fixture is documentation of the
+container shape, **not** a parsed loader.
+
+### Capability table artifacts (`021` T210/T219/T221)
+
+The three-status capability table and the DoD 1–18 traceability table are
+committed artifacts:
+
+- `specs/021-timeseries-engine/artifacts/timeseries-capability-table.md` (human)
+- `specs/021-timeseries-engine/artifacts/timeseries-capability-table.json` (machine)
+
+The generator lives in `crates/timeseries/src/capability.rs`
+(`CapabilityTable::canonical`, `render_markdown`, `render_json`,
+`write_artifacts`). `ts_matrix_audit::capability_table_artifacts_match_the_generator`
+fails if a committed artifact drifts from a fresh render (SC-012). Regenerate
+them with:
+
+```bash
+SPACESTORAGE_REGEN_ARTIFACTS=1 cargo test -p spacestorage-conformance \
+  --features complete-product --test ts_matrix_audit \
+  capability_table_artifacts_match_the_generator
+```
+
+**Release-tagging rule:** at a release tag the committed capability table MUST
+match implementation and test status for **100%** of listed constructs — every
+Supported/Mapped row links a live `module::case`, every Out-of-scope row links
+its probe, the 77-construct fence has no gap or duplicate, and **0** out-of-scope
+probes silently succeed. A mismatch is a defect (SC-012). The DoD table records
+any unmet item explicitly instead of marking it done. The same rule and
+regeneration command apply to the `020` vector table above.

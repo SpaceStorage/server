@@ -1,7 +1,9 @@
 //! Live in-process S3 TCP harness + SHA256 verify (019 T010, FR-042).
 
 use sha2::{Digest, Sha256};
-use spacestorage_handler_s3::{S3Handler, sign_request, SigV4Request, DEMO_ACCESS_KEY, DEMO_SECRET_KEY};
+use spacestorage_handler_s3::{
+    DEMO_ACCESS_KEY, DEMO_SECRET_KEY, S3Handler, SigV4Request, sign_request,
+};
 use spacestorage_types::ContainerCatalog;
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,6 +52,7 @@ pub async fn spawn_s3_handler(
                         multipart_max_parts: handler.multipart_max_parts,
                         credentials: Arc::clone(&handler.credentials),
                         multipart_registry: Arc::clone(&handler.multipart_registry),
+                        timeseries: handler.timeseries.clone(),
                     };
                     let c = cancel.child_token();
                     tokio::spawn(async move { h.serve(sock, c).await });

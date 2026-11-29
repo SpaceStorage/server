@@ -18,6 +18,8 @@ pub enum ProtocolFamily {
     WebDav,
     ClickHouseNative,
     ClickHouseHttp,
+    /// The Prometheus entrypoint: HTTP/1.1 remote write/read + query API.
+    Prometheus,
 }
 
 impl ProtocolFamily {
@@ -31,6 +33,7 @@ impl ProtocolFamily {
             Self::WebDav => "webdav",
             Self::ClickHouseNative => "clickhouse",
             Self::ClickHouseHttp => "clickhouse-http",
+            Self::Prometheus => "prometheus",
         }
     }
 
@@ -38,7 +41,7 @@ impl ProtocolFamily {
     pub fn is_http(self) -> bool {
         matches!(
             self,
-            Self::Elasticsearch | Self::S3 | Self::WebDav | Self::ClickHouseHttp
+            Self::Elasticsearch | Self::S3 | Self::WebDav | Self::ClickHouseHttp | Self::Prometheus
         )
     }
 }
@@ -77,7 +80,8 @@ pub fn detect_signature(expected: ProtocolFamily, buf: &[u8]) -> SignatureMatch 
         ProtocolFamily::Elasticsearch
         | ProtocolFamily::S3
         | ProtocolFamily::WebDav
-        | ProtocolFamily::ClickHouseHttp => detect_http(buf),
+        | ProtocolFamily::ClickHouseHttp
+        | ProtocolFamily::Prometheus => detect_http(buf),
     }
 }
 
@@ -140,9 +144,7 @@ fn detect_redis(buf: &[u8]) -> SignatureMatch {
         }
         return SignatureMatch::NeedMore;
     }
-    SignatureMatch::Mismatch {
-        reason: "not_resp",
-    }
+    SignatureMatch::Mismatch { reason: "not_resp" }
 }
 
 fn detect_cassandra(buf: &[u8]) -> SignatureMatch {
@@ -221,9 +223,7 @@ fn detect_http(buf: &[u8]) -> SignatureMatch {
         }
         // Enough bytes without CRLF → not HTTP.
         if !buf.iter().any(|b| b.is_ascii_uppercase() || *b == b' ') {
-            return SignatureMatch::Mismatch {
-                reason: "not_http",
-            };
+            return SignatureMatch::Mismatch { reason: "not_http" };
         }
         return SignatureMatch::NeedMore;
     };
@@ -235,9 +235,7 @@ fn detect_http(buf: &[u8]) -> SignatureMatch {
         };
     };
     let Some(_path) = parts.next() else {
-        return SignatureMatch::Mismatch {
-            reason: "no_path",
-        };
+        return SignatureMatch::Mismatch { reason: "no_path" };
     };
     let Some(version) = parts.next() else {
         return SignatureMatch::Mismatch {
@@ -376,14 +374,26 @@ mod tests {
     fn cross_protocol_matrix_under_deadline_shape() {
         // Wrong-protocol bytes must decide mismatch without needing a full timeout.
         let cases = [
-            (ProtocolFamily::Cassandra, &b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"[..]),
+            (
+                ProtocolFamily::Cassandra,
+                &b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            ),
             (ProtocolFamily::S3, &b"*1\r\n$4\r\nPING\r\n"[..]),
-            (ProtocolFamily::WebDav, &b"\x04\x00\x00\x01\x05\x00\x00\x00\x00"[..]),
-            (ProtocolFamily::ClickHouseNative, &b"GET / HTTP/1.1\r\n\r\n"[..]),
+            (
+                ProtocolFamily::WebDav,
+                &b"\x04\x00\x00\x01\x05\x00\x00\x00\x00"[..],
+            ),
+            (
+                ProtocolFamily::ClickHouseNative,
+                &b"GET / HTTP/1.1\r\n\r\n"[..],
+            ),
         ];
         for (fam, bytes) in cases {
             assert!(
-                matches!(detect_signature(fam, bytes), SignatureMatch::Mismatch { .. }),
+                matches!(
+                    detect_signature(fam, bytes),
+                    SignatureMatch::Mismatch { .. }
+                ),
                 "{fam:?}"
             );
         }

@@ -62,6 +62,8 @@ pub enum Ordering {
     None,
     /// Ordered by score in the metric's native order (`by_score`).
     ByScore,
+    /// Ordered by timestamp ascending (`021` additive `by_time`).
+    ByTime,
 }
 
 /// Relative cost class for planner index selection (020 FR-006).
@@ -203,5 +205,17 @@ mod tests {
         assert!(vector_operation_spec("filtered_knn").unwrap().filtering);
         assert!(vector_operation_spec("knn").unwrap().filtering);
         assert!(vector_operation_spec("nope").is_none());
+    }
+
+    #[test]
+    fn ordering_by_time_is_additive_beside_by_score() {
+        // The baseline variants keep their meaning; `ByTime` is a new variant.
+        assert_ne!(Ordering::ByTime, Ordering::ByScore);
+        assert_ne!(Ordering::ByTime, Ordering::None);
+        assert_eq!(Ordering::ByScore, Ordering::ByScore);
+        // A baseline descriptor is unaffected by the additive variant.
+        for spec in VECTOR_OPERATION_SPECS {
+            assert_eq!(spec.ordering, Ordering::ByScore);
+        }
     }
 }

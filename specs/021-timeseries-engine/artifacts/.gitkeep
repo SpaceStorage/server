@@ -1,0 +1,24 @@
+# Time-series capability artifacts
+
+Generated at implement time by the capability-table generator
+(`crates/timeseries/src/capability.rs`, alongside the conformance matrix audit
+`ts_matrix_audit`):
+
+- `timeseries-capability-table.md` — human-readable table
+- `timeseries-capability-table.json` — machine-readable table
+
+Generator entry point for `timeseries-capability-table.{md,json}`:
+`spacestorage_timeseries::capability::CapabilityTable::write_artifacts(dir)`,
+driven by `cargo test -p spacestorage-conformance --features complete-product
+--test ts_matrix_audit` (021 T210/T212; FR-007/FR-113).
+
+Regenerate with:
+
+```bash
+SPACESTORAGE_REGEN_ARTIFACTS=1 cargo test -p spacestorage-conformance \
+  --features complete-product --test ts_matrix_audit
+```
+
+Until T210 lands, this directory intentionally holds only this note: a
+capability artifact that is not generated from the implementation would be an
+overstated capability table (FR-113), so none is committed by hand.

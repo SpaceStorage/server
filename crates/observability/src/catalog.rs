@@ -575,6 +575,100 @@ pub const DURABILITY_FAMILIES: &[FamilyMeta] = &[
     ),
 ];
 
+/// Time-series engine (`021` FR-100/FR-101) — additive alongside the frozen
+/// families.
+///
+/// The thirteen `db_ts_*` names are the declared set: ingest and query each
+/// expose **both** a rate (`*_samples_total` / `*_queries_total`) and a duration
+/// histogram, so a rate over a duration never has to be inferred. The
+/// `db_ts_compaction_total` spelling mirrors the frozen singular
+/// `db_lsm_compaction_total` rather than inventing a plural.
+///
+/// `spacestorage_timeseries_*` are the `003` FR-044 per-container accounting
+/// series: every one carries `type`, `level`, `namespace`, `container` and, for
+/// access/duration, the `operation`. The routing gauge carries the effective
+/// namespace-scoped rule set (`021` FR-117).
+pub const TIMESERIES_FAMILIES: &[FamilyMeta] = &[
+    fam!("db_ts_series", Gauge, "Time-series container series count."),
+    fam!("db_ts_parts", Gauge, "Time-series container part count."),
+    fam!(
+        "db_ts_memtable_size_bytes",
+        Gauge,
+        "Time-series MemTable size in bytes."
+    ),
+    fam!(
+        "db_ts_wal_size_bytes",
+        Gauge,
+        "Time-series WAL bytes durably appended."
+    ),
+    fam!(
+        "db_ts_compaction_total",
+        Counter,
+        "Time-series compactions."
+    ),
+    fam!(
+        "db_ts_compaction_duration_seconds",
+        Histogram,
+        "Time-series compaction duration."
+    ),
+    fam!(
+        "db_ts_label_index_size_bytes",
+        Gauge,
+        "Time-series label-index size in bytes."
+    ),
+    fam!(
+        "db_ts_retention_dropped_partitions_total",
+        Counter,
+        "Time-series partitions dropped by retention."
+    ),
+    fam!(
+        "db_ts_retention_dropped_bytes_total",
+        Counter,
+        "Time-series bytes dropped by retention."
+    ),
+    fam!("db_ts_queries_total", Counter, "Time-series queries."),
+    fam!(
+        "db_ts_query_duration_seconds",
+        Histogram,
+        "Time-series query duration."
+    ),
+    fam!(
+        "db_ts_ingest_samples_total",
+        Counter,
+        "Time-series ingested samples."
+    ),
+    fam!(
+        "db_ts_ingest_duration_seconds",
+        Histogram,
+        "Time-series ingest duration."
+    ),
+    fam!(
+        "spacestorage_timeseries_access_total",
+        Counter,
+        "Time-series container operations, per type/level/namespace/container/operation."
+    ),
+    fam!(
+        "spacestorage_timeseries_hits_total",
+        Counter,
+        "Time-series container operations that returned data."
+    ),
+    fam!(
+        "spacestorage_timeseries_misses_total",
+        Counter,
+        "Time-series container operations that returned nothing."
+    ),
+    fam!(
+        "spacestorage_timeseries_operation_duration_seconds",
+        Histogram,
+        "Time-series container operation duration."
+    ),
+    fam!(
+        "spacestorage_timeseries_routing_rules",
+        Gauge,
+        "Effective Prometheus routing rules (1 per declared rule and default)."
+    ),
+];
+
 /// Billing / quota (`007`, FR-015) — always carry namespace+datatype when known.
 pub const BILLING_FAMILIES: &[FamilyMeta] = &[
     fam!(
@@ -612,6 +706,7 @@ pub fn all_families() -> Vec<&'static FamilyMeta> {
         .chain(JOB_FAMILIES.iter())
         .chain(DATATYPE_FAMILIES.iter())
         .chain(DURABILITY_FAMILIES.iter())
+        .chain(TIMESERIES_FAMILIES.iter())
         .chain(BILLING_FAMILIES.iter())
         .collect()
 }
@@ -622,4 +717,208 @@ pub fn family_by_name(name: &str) -> Option<&'static FamilyMeta> {
 
 pub fn help_for(name: &str) -> &'static str {
     family_by_name(name).map(|f| f.help).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    //! `021` T201: the time-series additions are additive and the frozen
+    //! `db_lsm_*` / `db_hnsw_*` / `db_wal_*` families keep their exact names and
+    //! sample kinds (FR-100/Observability Contract; constitution X).
+
+    use super::*;
+
+    fn names(families: &[FamilyMeta]) -> Vec<&'static str> {
+        families.iter().map(|f| f.name).collect()
+    }
+
+    /// The frozen datatype names, in catalog order, with their exact kinds.
+    /// Any rename, re-type or drop changes this vector and fails the test.
+    #[test]
+    fn the_frozen_datatype_family_is_byte_for_byte_unchanged() {
+        let frozen: Vec<(&str, SampleKind)> = DATATYPE_FAMILIES
+            .iter()
+            .map(|family| (family.name, family.kind))
+            .collect();
+        assert_eq!(
+            frozen,
+            vec![
+                ("db_lsm_memtable_size_bytes", SampleKind::Gauge),
+                ("db_lsm_sstable_count", SampleKind::Gauge),
+                ("db_lsm_compaction_total", SampleKind::Counter),
+                ("db_lsm_compaction_duration_seconds", SampleKind::Histogram),
+                ("db_lsm_compaction_pending", SampleKind::Gauge),
+                ("db_lsm_tombstones", SampleKind::Gauge),
+                ("db_hnsw_nodes", SampleKind::Gauge),
+                ("db_hnsw_edges", SampleKind::Gauge),
+                ("db_hnsw_search_duration_seconds", SampleKind::Histogram),
+                ("db_hnsw_search_ef", SampleKind::Gauge),
+            ]
+        );
+        // The singular spelling the new family mirrors is preserved; no plural
+        // LSM alias appears.
+        assert!(!names(DATATYPE_FAMILIES).contains(&"db_lsm_compactions_total"));
+    }
+
+    /// The durability family is frozen too: `db_ts_*` work must not have moved a
+    /// `db_wal_*` name.
+    #[test]
+    fn the_frozen_durability_family_is_unchanged() {
+        let frozen: Vec<(&str, SampleKind)> = DURABILITY_FAMILIES
+            .iter()
+            .map(|family| (family.name, family.kind))
+            .collect();
+        assert_eq!(
+            frozen,
+            vec![
+                ("db_wal_bytes_total", SampleKind::Counter),
+                ("db_wal_fsync_total", SampleKind::Counter),
+                ("db_wal_fsync_duration_seconds", SampleKind::Histogram),
+                ("db_checkpoint_total", SampleKind::Counter),
+                ("db_checkpoint_duration_seconds", SampleKind::Histogram),
+                ("db_dirty_blocks", SampleKind::Gauge),
+                ("db_dirty_bytes", SampleKind::Gauge),
+                ("db_unflushed_bytes", SampleKind::Gauge),
+                ("db_wal_lag_bytes", SampleKind::Gauge),
+                ("db_wal_replay_duration_seconds", SampleKind::Histogram),
+                ("db_wal_recovery_duration_seconds", SampleKind::Histogram),
+                ("db_recovery_total", SampleKind::Counter),
+                ("db_recovery_duration_seconds", SampleKind::Histogram),
+                ("db_recovery_records_total", SampleKind::Counter),
+            ]
+        );
+    }
+
+    /// The declared time-series set is exactly the thirteen `db_ts_*` names plus
+    /// the five `spacestorage_timeseries_*` accounting series — no more, so an
+    /// extra name cannot slip in unreviewed.
+    #[test]
+    fn the_timeseries_family_is_the_declared_thirteen_plus_accounting() {
+        let ts = names(TIMESERIES_FAMILIES);
+        let db_ts: Vec<&str> = ts
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("db_ts_"))
+            .collect();
+        assert_eq!(
+            db_ts,
+            vec![
+                "db_ts_series",
+                "db_ts_parts",
+                "db_ts_memtable_size_bytes",
+                "db_ts_wal_size_bytes",
+                "db_ts_compaction_total",
+                "db_ts_compaction_duration_seconds",
+                "db_ts_label_index_size_bytes",
+                "db_ts_retention_dropped_partitions_total",
+                "db_ts_retention_dropped_bytes_total",
+                "db_ts_queries_total",
+                "db_ts_query_duration_seconds",
+                "db_ts_ingest_samples_total",
+                "db_ts_ingest_duration_seconds",
+            ]
+        );
+        let accounting: Vec<&str> = ts
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("spacestorage_timeseries_"))
+            .collect();
+        assert_eq!(
+            accounting,
+            vec![
+                "spacestorage_timeseries_access_total",
+                "spacestorage_timeseries_hits_total",
+                "spacestorage_timeseries_misses_total",
+                "spacestorage_timeseries_operation_duration_seconds",
+                "spacestorage_timeseries_routing_rules",
+            ]
+        );
+    }
+
+    /// Both a rate and a duration exist on each side of the engine (`021` FR-100):
+    /// ingest is not duration-only and query is not rate-only.
+    #[test]
+    fn ingest_and_query_each_expose_a_rate_and_a_duration() {
+        for (rate, duration) in [
+            (
+                "db_ts_ingest_samples_total",
+                "db_ts_ingest_duration_seconds",
+            ),
+            ("db_ts_queries_total", "db_ts_query_duration_seconds"),
+        ] {
+            let rate = family_by_name(rate).expect("rate family is declared");
+            let duration = family_by_name(duration).expect("duration family is declared");
+            assert_eq!(rate.kind, SampleKind::Counter);
+            assert_eq!(duration.kind, SampleKind::Histogram);
+            assert!(!rate.help.is_empty() && !duration.help.is_empty());
+        }
+    }
+
+    /// Additivity: every new name is absent from the frozen families, and the
+    /// union has no duplicate. A name collision would mean an existing series
+    /// was re-typed in place rather than added alongside.
+    #[test]
+    fn the_new_families_are_additive_and_unique() {
+        let frozen: Vec<&str> = SYSTEM_FAMILIES
+            .iter()
+            .chain(QUERY_FAMILIES)
+            .chain(COMM_FAMILIES)
+            .chain(REPLICATION_FAMILIES)
+            .chain(COMPAT_FAMILIES)
+            .chain(API_FAMILIES)
+            .chain(JOB_FAMILIES)
+            .chain(DATATYPE_FAMILIES)
+            .chain(DURABILITY_FAMILIES)
+            .chain(BILLING_FAMILIES)
+            .map(|family| family.name)
+            .collect();
+        for family in TIMESERIES_FAMILIES {
+            assert!(
+                !frozen.contains(&family.name),
+                "{} is not additive: it already belongs to a frozen family",
+                family.name
+            );
+        }
+        let mut all: Vec<&str> = all_families().iter().map(|family| family.name).collect();
+        let total = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), total, "a catalog family name is declared twice");
+    }
+
+    /// The label names every per-container time-series series must carry
+    /// (`003` FR-044). The kind is part of the contract: access/hits/misses are
+    /// counters and the duration is a histogram, so a re-typed family fails here.
+    #[test]
+    fn the_accounting_families_carry_the_003_fr044_shape() {
+        assert_eq!(
+            family_by_name("spacestorage_timeseries_access_total")
+                .unwrap()
+                .kind,
+            SampleKind::Counter
+        );
+        assert_eq!(
+            family_by_name("spacestorage_timeseries_hits_total")
+                .unwrap()
+                .kind,
+            SampleKind::Counter
+        );
+        assert_eq!(
+            family_by_name("spacestorage_timeseries_misses_total")
+                .unwrap()
+                .kind,
+            SampleKind::Counter
+        );
+        assert_eq!(
+            family_by_name("spacestorage_timeseries_operation_duration_seconds")
+                .unwrap()
+                .kind,
+            SampleKind::Histogram
+        );
+        assert_eq!(
+            family_by_name("spacestorage_timeseries_routing_rules")
+                .unwrap()
+                .kind,
+            SampleKind::Gauge
+        );
+    }
 }

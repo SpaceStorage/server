@@ -13,6 +13,8 @@ pub enum ProtocolId {
     ClickHouseHttp,
     S3,
     WebDav,
+    /// The Prometheus remote write/read + HTTP query API entrypoint (`021`).
+    Prometheus,
 }
 
 impl ProtocolId {
@@ -26,6 +28,7 @@ impl ProtocolId {
             Self::ClickHouseHttp => "clickhouse-http",
             Self::S3 => "s3",
             Self::WebDav => "webdav",
+            Self::Prometheus => "prometheus",
         }
     }
 
@@ -39,6 +42,7 @@ impl ProtocolId {
             "clickhouse-http" => Some(Self::ClickHouseHttp),
             "s3" => Some(Self::S3),
             "webdav" => Some(Self::WebDav),
+            "prometheus" => Some(Self::Prometheus),
             _ => None,
         }
     }
@@ -96,6 +100,21 @@ pub const WEBDAV_RFC4918: WireVersion = WireVersion {
     label: "RFC4918",
 };
 
+/// The Prometheus remote write/read wire label (`021` FR-070/R10). `0.1.0` is
+/// the token stock Prometheus sends; an absent version header is accepted too
+/// and is not a distinct wire label.
+pub const PROMETHEUS_0_1_0: WireVersion = WireVersion {
+    protocol: ProtocolId::Prometheus,
+    label: "0.1.0",
+};
+
+/// Remote-write v2 (`2.0.0`) is a different message and is **refused**
+/// (`021` FR-070; the negotiation matrix itself lands in Phase 6).
+pub const PROMETHEUS_2_0_0: WireVersion = WireVersion {
+    protocol: ProtocolId::Prometheus,
+    label: "2.0.0",
+};
+
 /// RESP3 is absent from all current dialect profiles.
 pub const RESP3_IN_PROFILE: bool = false;
 
@@ -110,6 +129,9 @@ pub fn wire_versions(protocol: ProtocolId) -> &'static [WireVersion] {
         ProtocolId::ClickHouseHttp => &[CLICKHOUSE_HTTP],
         ProtocolId::S3 => &[S3_SIGV4],
         ProtocolId::WebDav => &[WEBDAV_RFC4918],
+        // Only the accepted set: `2.0.0` exists as a named refusal constant but
+        // is never advertised as in-profile (`021` T101/T115).
+        ProtocolId::Prometheus => &[PROMETHEUS_0_1_0],
     }
 }
 
@@ -121,6 +143,17 @@ mod tests {
     fn redis_is_resp2_not_resp3() {
         assert_eq!(wire_versions(ProtocolId::Redis), &[REDIS_RESP2]);
         assert!(!RESP3_IN_PROFILE);
+    }
+
+    #[test]
+    fn prometheus_advertises_only_the_accepted_0_1_0() {
+        assert_eq!(wire_versions(ProtocolId::Prometheus), &[PROMETHEUS_0_1_0]);
+        assert_eq!(ProtocolId::Prometheus.as_str(), "prometheus");
+        assert_eq!(
+            ProtocolId::parse("prometheus"),
+            Some(ProtocolId::Prometheus)
+        );
+        assert_ne!(PROMETHEUS_0_1_0.label, PROMETHEUS_2_0_0.label);
     }
 
     #[test]

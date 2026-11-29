@@ -1,0 +1,28 @@
+[package]
+name = "spacestorage-handler-prometheus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Prometheus protocol entrypoint (remote write/read, query API, admin TSDB) for the time-series engine (021)"
+publish = false
+
+[dependencies]
+spacestorage-types = { path = "../types" }
+spacestorage-query = { path = "../query" }
+spacestorage-compat = { path = "../compat" }
+spacestorage-protocol-core = { path = "../protocol-core" }
+spacestorage-observability = { path = "../observability" }
+spacestorage-codec = { path = "../codec" }
+spacestorage-timeseries = { path = "../timeseries" }
+spacestorage-authz = { path = "../authz" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

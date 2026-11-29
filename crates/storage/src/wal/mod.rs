@@ -6,15 +6,15 @@ mod replay;
 
 pub use group_commit::GroupCommitConfig;
 pub use record::{
-    encode_record, encode_segment_header, maybe_decrypt_payload, maybe_encrypt_payload,
-    parse_records, wal_payload_aad, WalRecord, WalRecordType, FORMAT_MAJOR, WAL_MAGIC,
+    FORMAT_MAJOR, WAL_MAGIC, WalRecord, WalRecordType, encode_record, encode_segment_header,
+    maybe_decrypt_payload, maybe_encrypt_payload, parse_records, wal_payload_aad,
 };
 pub use replay::replay_segment;
 
+use crate::AckKind;
 use crate::error::StorageError;
 use crate::metrics::WalMetrics;
 use crate::quarantine;
-use crate::AckKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -231,6 +231,16 @@ impl DriveWal {
 
     pub fn durable_lsn(&self) -> u64 {
         self.durable_lsn.load(Ordering::SeqCst)
+    }
+
+    /// Cumulative bytes durably appended to this WAL.
+    ///
+    /// The time-series engine publishes it as `db_ts_wal_size_bytes` (`021`
+    /// FR-100). The WAL prefix is retained for idempotent replay (`021` §8), so
+    /// the cumulative figure is the on-disk size for a container that has not
+    /// rotated a segment away.
+    pub fn wal_bytes_total(&self) -> u64 {
+        self.metrics.wal_bytes_total.load(Ordering::Relaxed)
     }
 
     /// Append a record and wait until durable (or memory ack for sync none).
@@ -473,10 +483,9 @@ impl DriveWal {
         self.metrics
             .wal_torn_total
             .fetch_add(torn, Ordering::Relaxed);
-        self.metrics.wal_replay_duration_ns.fetch_add(
-            start.elapsed().as_nanos() as u64,
-            Ordering::Relaxed,
-        );
+        self.metrics
+            .wal_replay_duration_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.metrics
             .recovery_records_total
             .fetch_add(recs.len() as u64, Ordering::Relaxed);
@@ -524,7 +533,13 @@ mod tests {
         .await
         .unwrap();
         let ack = wal
-            .append_durable(Uuid::new_v4(), 1, WalRecordType::Put, b"hello".to_vec(), None)
+            .append_durable(
+                Uuid::new_v4(),
+                1,
+                WalRecordType::Put,
+                b"hello".to_vec(),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(ack.kind, AckKind::Durable);

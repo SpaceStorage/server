@@ -286,11 +286,9 @@ impl Node {
             .unwrap();
             // `017` US4 T051/T054: real node facts for `INFO` and the configured
             // `max_block` cap for blocking commands.
-            let redis_info: Arc<dyn spacestorage_handler_redis::NodeInfoProvider> =
-                Arc::new(redis::NodeRedisInfo::new(
-                    node.metrics.started,
-                    node.stats.workers(),
-                ));
+            let redis_info: Arc<dyn spacestorage_handler_redis::NodeInfoProvider> = Arc::new(
+                redis::NodeRedisInfo::new(node.metrics.started, node.stats.workers()),
+            );
             let redis_max_block = node.config.load().protocols.redis.max_block;
             reg.register(Arc::new(
                 redis::RedisPortHandler::with_controlplane(
@@ -341,12 +339,14 @@ impl Node {
             ))
             .unwrap();
             let s3_proto = node.config.load().protocols.s3.clone();
-            reg.register(Arc::new(crate::handler::s3::S3PortHandler::with_tenancy_and_protocol(
-                Arc::clone(&node.catalog),
-                limit_services.clone(),
-                Arc::clone(&node.tenancy),
-                s3_proto,
-            )))
+            reg.register(Arc::new(
+                crate::handler::s3::S3PortHandler::with_tenancy_and_protocol(
+                    Arc::clone(&node.catalog),
+                    limit_services.clone(),
+                    Arc::clone(&node.tenancy),
+                    s3_proto,
+                ),
+            ))
             .unwrap();
             reg.register(Arc::new(
                 crate::handler::webdav::WebDavPortHandler::with_tenancy(
@@ -360,6 +360,13 @@ impl Node {
                 node: Arc::clone(&node),
             }))
             .unwrap();
+            let prometheus =
+                crate::handler::prometheus::PrometheusPortHandler::from_config(&node.config.load());
+            // `021` T151: the scheduled rollup/retention tick shares this
+            // entrypoint's engine registry, so the job runs over exactly the
+            // containers the Prometheus surface serves.
+            crate::job_driver::spawn_timeseries_job_tick(Arc::clone(&node), prometheus.registry());
+            reg.register(Arc::new(prometheus)).unwrap();
             let _ = limit_services;
         }
         let backend = Arc::new(crate::handler::console_backend::CatalogConsoleBackend::new(
@@ -537,6 +544,7 @@ pub const HANDLER_NAMES: &[&str] = &[
     "s3",
     "webdav",
     "syslog",
+    "prometheus",
 ];
 
 pub fn built_handler_names() -> Vec<&'static str> {

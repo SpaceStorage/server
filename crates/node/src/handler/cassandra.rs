@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use spacestorage_compat::LimitServices;
 use spacestorage_handler_cassandra::CassandraHandler;
+use spacestorage_query::SharedTimeseriesOps;
 use spacestorage_tenancy::NamespaceControl;
 use spacestorage_types::ContainerCatalog;
 use tokio_util::sync::CancellationToken;
@@ -54,6 +55,16 @@ impl CassandraPortHandler {
                 .with_tenancy(tenancy)
                 .with_namespace_control(control),
         )
+    }
+
+    /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
+    pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
+        self.inner = self.inner.with_timeseries(timeseries);
+        self
+    }
+
+    pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
+        self.inner.timeseries.as_ref()
     }
 }
 

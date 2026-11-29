@@ -3,10 +3,12 @@
 use std::sync::{Arc, RwLock};
 
 use spacestorage_compat::{
-    classify_outcome, record_must_not, ClassifyOutcome, CompatError, DialectProfile, LimitServices,
-    PrincipalHold, ProtocolId,
+    ClassifyOutcome, CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId,
+    classify_outcome, record_must_not,
 };
-use spacestorage_query::{CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult};
+use spacestorage_query::{
+    CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult, SharedTimeseriesOps,
+};
 use spacestorage_tenancy::NamespaceControl;
 use spacestorage_types::ContainerCatalog;
 
@@ -15,7 +17,13 @@ pub enum CassandraReply {
     Ok,
     Rows(Vec<(String, String)>),
     Prepared(String),
-    Error { code: String, message: String },
+    /// A canonical `$type` payload (`021` T171/T175): rendered as one `payload`
+    /// row so the wire keeps its single-result shape.
+    Payload(String),
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 pub struct SessionState {
@@ -34,6 +42,14 @@ pub struct SessionState {
     pub principal: Option<String>,
     /// Set once when bind/`USE` passes registry check; data CQL does not re-query the registry.
     pub registry_accepted: bool,
+    /// The **one** engine handle every dialect shares (`021` T180; FR-116).
+    pub timeseries: Option<SharedTimeseriesOps>,
+    /// Whether this session holds the `014` `container_admin` right. Admin
+    /// time-series ops (tombstones, cleanup, snapshot) are gated on it before
+    /// anything is mutated (`FR-121`).
+    pub admin_granted: bool,
+    /// The level declared by the last `CONSISTENCY` statement.
+    pub consistency: Option<crate::timeseries::ConsistencyDeclaration>,
 }
 
 impl SessionState {
@@ -51,7 +67,22 @@ impl SessionState {
             connection_quota: None,
             principal: None,
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
+            consistency: None,
         }
+    }
+
+    /// Attach the node's single time-series engine handle (`021` T180).
+    pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
+        self.timeseries = Some(timeseries);
+        self
+    }
+
+    /// Grant (or withhold) the `container_admin` right for admin time-series ops.
+    pub fn with_admin_granted(mut self, granted: bool) -> Self {
+        self.admin_granted = granted;
+        self
     }
 
     fn refuse_data_without_registry_accept(&self) -> Option<CassandraReply> {
@@ -156,10 +187,7 @@ fn rows_from(result: QueryResult) -> CassandraReply {
     CassandraReply::Rows(rows)
 }
 
-async fn create_keyspace_via_control(
-    session: &mut SessionState,
-    args: &[&str],
-) -> CassandraReply {
+async fn create_keyspace_via_control(session: &mut SessionState, args: &[&str]) -> CassandraReply {
     let ks = args
         .get(1)
         .map(|s| s.trim_matches('"').to_string())
@@ -198,7 +226,11 @@ async fn create_keyspace_via_control(
 }
 
 /// Dispatch a normalized CQL verb (`SELECT`, `INSERT`, …) before IR → PlannerEngine.
-pub async fn dispatch_async(session: &mut SessionState, verb: &str, args: &[&str]) -> CassandraReply {
+pub async fn dispatch_async(
+    session: &mut SessionState,
+    verb: &str,
+    args: &[&str],
+) -> CassandraReply {
     let upper = verb.to_ascii_uppercase().replace('-', "_");
     if upper == "CREATE"
         && args
@@ -211,11 +243,146 @@ pub async fn dispatch_async(session: &mut SessionState, verb: &str, args: &[&str
     dispatch(session, verb, args)
 }
 
+/// Execute one CQL string end to end (`021` T175).
+///
+/// A time-series statement (`CREATE TABLE` with a `ts` clustering column, the
+/// `TS`-shaped DML, `CONSISTENCY`, `SELECT TYPOP(…)`, or an inexpressible
+/// construct) is parsed and lowered here; every other statement keeps the
+/// historical classify → `dispatch` path unchanged. The `TS` verb deliberately
+/// does **not** travel through `classify_outcome`: the dialect advice matrix in
+/// `compat` is unchanged by the time-series subset.
+pub async fn dispatch_cql(session: &mut SessionState, cql: &str) -> CassandraReply {
+    match crate::cql::classify_cql(cql) {
+        None => CassandraReply::Error {
+            code: "invalid".into(),
+            message: format!("unsupported CQL: {cql}"),
+        },
+        Some((verb, _)) if verb.eq_ignore_ascii_case("TS") => {
+            dispatch_timeseries(session, cql).await
+        }
+        Some((verb, args)) => {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            dispatch_async(session, &verb, &arg_refs).await
+        }
+    }
+}
+
+/// Parse and execute one time-series CQL statement (`FR-071`/`FR-074`).
+async fn dispatch_timeseries(session: &mut SessionState, cql: &str) -> CassandraReply {
+    let statement = match crate::cql::parse_timeseries(cql) {
+        Ok(Some(statement)) => statement,
+        Ok(None) => {
+            return CassandraReply::Error {
+                code: "invalid".into(),
+                message: format!("not a time-series CQL statement: {cql}"),
+            };
+        }
+        Err(refusal) => return crate::timeseries::refusal_reply(refusal),
+    };
+
+    if !matches!(statement, crate::cql::TimeseriesStatement::Consistency(_)) {
+        if let Some(reply) = session.refuse_data_without_registry_accept() {
+            return reply;
+        }
+    }
+
+    if let crate::cql::TimeseriesStatement::Consistency(level) = statement {
+        return match crate::timeseries::consistency_declaration(level) {
+            Ok(declaration) => {
+                session.consistency = Some(declaration);
+                CassandraReply::Ok
+            }
+            Err(reply) => reply,
+        };
+    }
+
+    if let crate::cql::TimeseriesStatement::CreateTable {
+        table,
+        columns,
+        ttl_seconds,
+    } = &statement
+    {
+        return create_timeseries_container(session, table, columns, *ttl_seconds);
+    }
+
+    let Some(timeseries) = session.timeseries.clone() else {
+        return CassandraReply::Error {
+            code: "server_error".into(),
+            message: "timeseries engine not wired: 021 T180 shared handle missing".into(),
+        };
+    };
+    crate::timeseries::execute_statement(
+        &timeseries,
+        &session.namespace.clone(),
+        &statement,
+        session.admin_granted,
+    )
+    .await
+}
+
+/// `CREATE TABLE` for a time-series table creates (or addresses) the one
+/// `timeseries` container the other three surfaces share (`FR-116`).
+fn create_timeseries_container(
+    session: &SessionState,
+    table: &str,
+    columns: &[(String, String)],
+    ttl_seconds: Option<i64>,
+) -> CassandraReply {
+    let _ = ttl_seconds; // the per-row TTL is written by `USING TTL`; a table default is a container option
+    let schema = spacestorage_types::ContainerSchema {
+        fields: columns
+            .iter()
+            .map(|(name, ty)| spacestorage_types::Field {
+                name: name.clone(),
+                domain: cql_domain(ty),
+                nullable: true,
+            })
+            .collect(),
+    };
+    let mut catalog = session.catalog.write().expect("catalog");
+    match catalog.create(
+        &session.namespace,
+        table,
+        spacestorage_types::L3Model::TimeSeries,
+        false,
+        Some(schema),
+        spacestorage_types::StorageModeChoice::Persistent,
+    ) {
+        Ok(_) | Err(spacestorage_types::TypeError::AlreadyExists) => CassandraReply::Ok,
+        Err(error) => CassandraReply::Error {
+            code: "server_error".into(),
+            message: error.to_string(),
+        },
+    }
+}
+
+/// The schema domain a declared CQL type maps onto.
+fn cql_domain(ty: &str) -> spacestorage_types::ValueDomain {
+    use spacestorage_types::ValueDomain;
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "timestamp" => ValueDomain::Timestamp,
+        "double" | "float" | "decimal" => ValueDomain::Float64,
+        "bigint" | "counter" => ValueDomain::Int64,
+        "int" | "smallint" | "tinyint" => ValueDomain::Int32,
+        "boolean" => ValueDomain::Bool,
+        "blob" => ValueDomain::Bytes,
+        _ => ValueDomain::Utf8,
+    }
+}
+
 fn cassandra_data_verb_requires_registry(upper: &str) -> bool {
     matches!(
         upper,
-        "CREATE" | "DROP" | "ALTER" | "PREPARE" | "EXECUTE" | "QUERY" | "INSERT" | "SELECT"
-            | "UPDATE" | "DELETE"
+        "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "PREPARE"
+            | "EXECUTE"
+            | "QUERY"
+            | "INSERT"
+            | "SELECT"
+            | "UPDATE"
+            | "DELETE"
     )
 }
 
@@ -249,9 +416,9 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
                     ) {
                         return tenancy_error_reply(&err);
                     }
-                    if let Err(err) = spacestorage_tenancy::session::ensure_namespace_registered(
-                        t, &ks,
-                    ) {
+                    if let Err(err) =
+                        spacestorage_tenancy::session::ensure_namespace_registered(t, &ks)
+                    {
                         return tenancy_error_reply(&err);
                     }
                     session.registry_accepted = true;
@@ -298,7 +465,11 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
         "ALTER" => CassandraReply::Ok,
         "PREPARE" => {
             let cql = args.first().copied().unwrap_or("SELECT 1");
-            if let Err(e) = session.limit_services.limits().check_query_text(cql.len() as u64) {
+            if let Err(e) = session
+                .limit_services
+                .limits()
+                .check_query_text(cql.len() as u64)
+            {
                 return CassandraReply::Error {
                     code: "limit_exceeded".into(),
                     message: e.to_string(),
@@ -493,7 +664,10 @@ mod tests {
             dispatch(&mut s, "DELETE", &["t", "1"]),
             CassandraReply::Ok
         ));
-        assert!(matches!(dispatch(&mut s, "ALTER", &["t"]), CassandraReply::Ok));
+        assert!(matches!(
+            dispatch(&mut s, "ALTER", &["t"]),
+            CassandraReply::Ok
+        ));
     }
 
     #[test]
@@ -575,6 +749,9 @@ mod tests {
             connection_quota: None,
             principal: Some("demo".into()),
             registry_accepted: true,
+            timeseries: None,
+            admin_granted: false,
+            consistency: None,
         };
         match dispatch(&mut s, "USE", &["other"]) {
             CassandraReply::Error { message, .. } => {
@@ -583,7 +760,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         s.principal = Some("admin".into());
-        assert!(matches!(dispatch(&mut s, "USE", &["other"]), CassandraReply::Ok));
+        assert!(matches!(
+            dispatch(&mut s, "USE", &["other"]),
+            CassandraReply::Ok
+        ));
         assert_eq!(s.namespace, "other");
 
         s.principal = Some("demo".into());
@@ -592,11 +772,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        match rt.block_on(dispatch_async(
-            &mut s,
-            "CREATE",
-            &["KEYSPACE", "brandnew"],
-        )) {
+        match rt.block_on(dispatch_async(&mut s, "CREATE", &["KEYSPACE", "brandnew"])) {
             CassandraReply::Error { message, .. } => {
                 assert!(message.contains("NotClusterAdmin"), "{message}");
             }
@@ -604,11 +780,7 @@ mod tests {
         }
         s.principal = Some("admin".into());
         assert!(matches!(
-            rt.block_on(dispatch_async(
-                &mut s,
-                "CREATE",
-                &["KEYSPACE", "brandnew"]
-            )),
+            rt.block_on(dispatch_async(&mut s, "CREATE", &["KEYSPACE", "brandnew"])),
             CassandraReply::Ok
         ));
         assert!(tenancy.registry.lock().get_by_name("brandnew").is_some());
@@ -641,6 +813,9 @@ mod tests {
             connection_quota: None,
             principal: Some("admin".into()),
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
+            consistency: None,
         };
         match dispatch(&mut s, "SELECT", &["t"]) {
             CassandraReply::Error { message, .. } => {
@@ -678,6 +853,9 @@ mod tests {
             connection_quota: None,
             principal: Some("demo".into()),
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
+            consistency: None,
         };
         s.try_registry_accept_presented_keyspace("missing");
         assert!(!s.registry_accepted);
@@ -713,8 +891,14 @@ mod tests {
             connection_quota: None,
             principal: Some("admin".into()),
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
+            consistency: None,
         };
-        assert!(matches!(dispatch(&mut s, "USE", &["demo"]), CassandraReply::Ok));
+        assert!(matches!(
+            dispatch(&mut s, "USE", &["demo"]),
+            CassandraReply::Ok
+        ));
         assert!(s.registry_accepted);
         assert!(matches!(
             dispatch(&mut s, "CREATE", &["TABLE", "t"]),
@@ -734,11 +918,7 @@ mod tests {
             dispatch(&mut s, "INSERT", &["t", "1", "a"]),
             CassandraReply::Ok
         ));
-        let prep = dispatch(
-            &mut s,
-            "PREPARE",
-            &["SELECT v FROM t WHERE id='1'"],
-        );
+        let prep = dispatch(&mut s, "PREPARE", &["SELECT v FROM t WHERE id='1'"]);
         let id = match prep {
             CassandraReply::Prepared(id) => id,
             other => panic!("prepare: {other:?}"),
@@ -746,6 +926,236 @@ mod tests {
         match dispatch(&mut s, "EXECUTE", &[&id]) {
             CassandraReply::Rows(r) => assert_eq!(r[0].1, "a"),
             other => panic!("execute: {other:?}"),
+        }
+    }
+
+    // ---- 021 Phase 10: the CQL time-series subset on the session ----
+
+    /// A capability that records which op reached it, so a test can prove a
+    /// refusal happened *before* the engine was touched.
+    struct FakeOps {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeOps {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn record(&self, op: &str) {
+            self.calls.lock().unwrap().push(op.to_string());
+        }
+    }
+
+    impl spacestorage_query::TimeseriesCapability for FakeOps {
+        fn supports(&self, _type_name: &str, _op: &str) -> bool {
+            true
+        }
+
+        fn dispatch(
+            &self,
+            _namespace: &str,
+            container: &str,
+            _type_name: &str,
+            op: &str,
+            _args: &str,
+        ) -> Result<QueryResult, spacestorage_query::ExecError> {
+            self.record(op);
+            Ok(QueryResult {
+                tag: format!("read:{op}:{container}"),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl spacestorage_query::TimeseriesOps for FakeOps {
+        async fn delete_series(
+            &self,
+            _namespace: &str,
+            container: &str,
+            _args: &str,
+        ) -> Result<QueryResult, spacestorage_query::ExecError> {
+            self.record("delete_series");
+            Ok(QueryResult {
+                tag: format!("delete_series:{container}"),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn timeseries_session(ops: Option<Arc<FakeOps>>, admin: bool) -> SessionState {
+        let mut catalog = ContainerCatalog::complete_product();
+        catalog
+            .create(
+                "demo",
+                "metrics",
+                spacestorage_types::L3Model::TimeSeries,
+                false,
+                Some(spacestorage_types::ContainerSchema {
+                    fields: vec![
+                        spacestorage_types::Field {
+                            name: "ts".into(),
+                            domain: spacestorage_types::ValueDomain::Timestamp,
+                            nullable: false,
+                        },
+                        spacestorage_types::Field {
+                            name: "value".into(),
+                            domain: spacestorage_types::ValueDomain::Float64,
+                            nullable: false,
+                        },
+                    ],
+                }),
+                spacestorage_types::StorageModeChoice::Persistent,
+            )
+            .expect("timeseries container");
+        let mut session = SessionState::demo(Arc::new(RwLock::new(catalog)));
+        session.timeseries = ops.map(|ops| ops as SharedTimeseriesOps);
+        session.admin_granted = admin;
+        session
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn t166_consistency_declaration_maps_and_serial_is_refused() {
+        let mut s = timeseries_session(None, false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            rt.block_on(dispatch_cql(&mut s, "CONSISTENCY LOCAL_QUORUM")),
+            CassandraReply::Ok
+        ));
+        let declared = s.consistency.expect("declared level");
+        assert_eq!(declared.level, "QUORUM");
+        assert_eq!(declared.required_acks, 1); // one live replica
+
+        match rt.block_on(dispatch_cql(&mut s, "CONSISTENCY SERIAL")) {
+            CassandraReply::Error { code, message } => {
+                assert_eq!(code, "dialect_unsupported");
+                assert!(message.contains("dialect=cassandra"), "{message}");
+                assert!(message.contains("SERIAL"), "{message}");
+            }
+            other => panic!("SERIAL must be refused, got {other:?}"),
+        }
+        // A refused declaration does not overwrite the accepted one.
+        assert_eq!(s.consistency.map(|c| c.level), Some("QUORUM"));
+    }
+
+    #[test]
+    fn t168_delete_needs_the_admin_right_before_touching_the_engine() {
+        let ops = Arc::new(FakeOps::new());
+        let mut s = timeseries_session(Some(Arc::clone(&ops)), false);
+        let delete = r#"DELETE FROM metrics WHERE series = '{"__name__":"cpu"}' AND ts <= 5"#;
+        match block_on(dispatch_cql(&mut s, delete)) {
+            CassandraReply::Error { code, message } => {
+                assert_eq!(code, "admin_right_missing");
+                assert!(message.contains("operation=delete_series"), "{message}");
+                assert!(message.contains("right=container_admin"), "{message}");
+            }
+            other => panic!("no admin right must refuse, got {other:?}"),
+        }
+        assert!(ops.calls().is_empty(), "engine touched without the right");
+
+        s.admin_granted = true;
+        assert!(matches!(
+            block_on(dispatch_cql(&mut s, delete)),
+            CassandraReply::Payload(_)
+        ));
+        assert_eq!(ops.calls(), vec!["delete_series".to_string()]);
+    }
+
+    #[test]
+    fn t171_typop_statement_reaches_the_engine_and_unknown_ops_are_refused() {
+        let ops = Arc::new(FakeOps::new());
+        let mut s = timeseries_session(Some(Arc::clone(&ops)), true);
+        let read = r#"SELECT TYPOP('metrics', 'range', '{"matchers":[]}')"#;
+        assert!(matches!(
+            block_on(dispatch_cql(&mut s, read)),
+            CassandraReply::Payload(_)
+        ));
+        assert_eq!(ops.calls(), vec!["range".to_string()]);
+
+        let unknown = r#"SELECT TYPOP('metrics', 'teleport', '{}')"#;
+        match block_on(dispatch_cql(&mut s, unknown)) {
+            CassandraReply::Error { code, message } => {
+                assert_eq!(code, "dialect_unsupported");
+                assert!(message.contains("dialect=cassandra"), "{message}");
+                assert!(message.contains("teleport"), "{message}");
+            }
+            other => panic!("unknown op must refuse, got {other:?}"),
+        }
+        assert_eq!(ops.calls(), vec!["range".to_string()], "engine touched");
+    }
+
+    #[test]
+    fn t167_inexpressible_constructs_are_named_dialect_refusals() {
+        let ops = Arc::new(FakeOps::new());
+        let mut s = timeseries_session(Some(Arc::clone(&ops)), true);
+        for (cql, element) in [
+            (
+                "CREATE MATERIALIZED VIEW mv AS SELECT * FROM metrics",
+                "materialized view",
+            ),
+            ("CREATE INDEX ON metrics (host)", "secondary index"),
+            ("CREATE TRIGGER trg ON metrics", "trigger"),
+            (
+                "BEGIN BATCH INSERT INTO a (series, ts, value) VALUES ('{}', 1, 1.0); \
+              INSERT INTO b (series, ts, value) VALUES ('{}', 1, 1.0); APPLY BATCH",
+                "cross-container BATCH",
+            ),
+        ] {
+            match block_on(dispatch_cql(&mut s, cql)) {
+                CassandraReply::Error { code, message } => {
+                    assert_eq!(code, "dialect_unsupported", "{cql}");
+                    assert!(message.contains("dialect=cassandra"), "{cql}: {message}");
+                    assert!(
+                        message.contains(element),
+                        "{cql}: expected {element} in {message}"
+                    );
+                }
+                other => panic!("{cql} must refuse, got {other:?}"),
+            }
+        }
+        assert!(ops.calls().is_empty());
+    }
+
+    #[test]
+    fn single_container_batch_keeps_the_must_path() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo(cat);
+        let batch = "BEGIN BATCH INSERT INTO t (id, v) VALUES ('1', 'a'); APPLY BATCH";
+        assert!(matches!(
+            block_on(dispatch_cql(&mut s, batch)),
+            CassandraReply::Ok
+        ));
+    }
+
+    #[test]
+    fn timeseries_statement_without_a_wired_engine_names_the_missing_handle() {
+        let mut s = timeseries_session(None, true);
+        let insert =
+            r#"INSERT INTO metrics (series, ts, value) VALUES ('{"__name__":"cpu"}', 1, 2.0)"#;
+        match block_on(dispatch_cql(&mut s, insert)) {
+            CassandraReply::Error { code, message } => {
+                assert_eq!(code, "server_error");
+                assert!(message.contains("not wired"), "{message}");
+            }
+            other => panic!("{other:?}"),
         }
     }
 }

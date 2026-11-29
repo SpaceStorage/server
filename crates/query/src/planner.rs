@@ -25,6 +25,12 @@ pub enum EngineKind {
     Job,
     /// Index-backed ANN vector read (020 T022).
     Ann,
+    /// Index-backed time-series read (`range` / `last`) with `ByTime` ordering
+    /// (`021` T086; FR-006/FR-064).
+    TsRange,
+    /// Time-series aggregate read (`aggregate_window` / a lowered expression
+    /// plan) with `ByTime` ordering (`021` T086).
+    TsAggregate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +60,48 @@ pub struct PhysicalPlan {
     pub logical: PlanId,
     pub tasks: Vec<Task>,
     pub edges: Vec<(TaskId, TaskId)>,
+    /// The time-series pruning decision, when the request is a
+    /// [`LogicalRequest::TimeSeriesQuery`] (`021` T086).
+    #[serde(default)]
+    pub timeseries: Option<TimeSeriesPrune>,
+}
+
+/// The planner's time-series decision, taken from the request's `from`/`to` and
+/// selector list **before** any block is decoded (`021` T086; FR-032/FR-064).
+///
+/// `partitions` is the surviving set: every epoch partition that overlaps
+/// `[from, to)`. `index_pruning` records that series selection is delegated to
+/// the label index (a selector was supplied), not to a scan — the engine then
+/// resolves it through its one index-backed read path. `ordering` is the
+/// `Ordering::ByTime` guarantee surfaced from the descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeSeriesPrune {
+    /// Partitions that can contain samples for `[from, to)`, ascending.
+    pub partitions: Vec<String>,
+    /// The partition interval the ids were computed with.
+    pub partition_interval_ms: i64,
+    /// Number of selectors the lowered query names.
+    pub selectors: usize,
+    /// Whether series selection is index-driven (at least one selector).
+    pub index_pruning: bool,
+    /// Always `by_time` (`021` contract §3).
+    pub ordering: String,
+}
+
+/// Every epoch partition overlapping the half-open window `[from, to)`
+/// (`021` R25; mirrors `crates/timeseries/src/partition.rs`).
+///
+/// The planner owns this decision so pruning happens before execution: an
+/// inverted/empty window prunes everything.
+pub fn prune_partitions(from: i64, to: i64, interval_ms: i64) -> Vec<String> {
+    if interval_ms <= 0 || to <= from {
+        return Vec::new();
+    }
+    let first = from.div_euclid(interval_ms);
+    let last = (to - 1).div_euclid(interval_ms);
+    (first..=last)
+        .map(|epoch| format!("epoch:{epoch}"))
+        .collect()
 }
 
 /// Operations known for RelationalTable / KV (003 subset used by planner).
@@ -65,7 +113,13 @@ pub fn operations_for_type(ty: &str) -> &'static [&'static str] {
         "KvStore" | "kv_store" | "K/V Store" => &["get", "set", "del", "exists", "scan"],
         "DocumentStore" | "document_store" => &["put", "get", "delete", "search"],
         "ObjectCollection" | "object_collection" | "Object Collection" => &[
-            "put", "get", "delete", "head", "scan", "copy", "list_prefix",
+            "put",
+            "get",
+            "delete",
+            "head",
+            "scan",
+            "copy",
+            "list_prefix",
         ],
         _ => &[],
     }
@@ -112,6 +166,7 @@ pub fn plan(
 ) -> Result<(LogicalPlan, PhysicalPlan), ExecError> {
     let id = Uuid::now_v7();
     let (containers, ops, tasks) = analyze(&request)?;
+    let timeseries = timeseries_prune(&request);
     let logical = LogicalPlan {
         id,
         root: request,
@@ -125,8 +180,61 @@ pub fn plan(
         logical: id,
         tasks,
         edges: vec![],
+        timeseries,
     };
     Ok((logical, physical))
+}
+
+/// The planner kind for one time-series engine op (`021` T086).
+pub fn timeseries_engine_kind(op: &str) -> EngineKind {
+    match op {
+        "range" | "last" => EngineKind::TsRange,
+        // `aggregate_window` and a lowered expression plan both aggregate;
+        // writes (`append`, `downsample`, `retention_apply`) execute as mutates.
+        "aggregate_window" | "eval" => EngineKind::TsAggregate,
+        _ => EngineKind::Mutate,
+    }
+}
+
+/// Prune time partitions from a lowered time-series query's `from`/`to` and
+/// record the selector count (`021` T086; FR-032).
+///
+/// The planner never decodes a block: it reads only the canonical args payload
+/// (`timeseries/query_args`), computes the overlapping partitions and hands the
+/// surviving set to the executor. A request without time bounds prunes nothing
+/// and reports `index_pruning = false` when it also names no selector.
+fn timeseries_prune(request: &LogicalRequest) -> Option<TimeSeriesPrune> {
+    let LogicalRequest::TimeSeriesQuery { args, .. } = request else {
+        return None;
+    };
+    let parsed: Option<serde_json::Value> = serde_json::from_str(args).ok();
+    let payload = parsed
+        .as_ref()
+        .and_then(|value| value.get("$d").or(Some(value)));
+    let number = |key: &str| -> Option<i64> {
+        payload
+            .and_then(|value| value.get(key))
+            .and_then(serde_json::Value::as_i64)
+    };
+    let from = number("from");
+    let to = number("to");
+    let interval_ms = number("partition_interval_ms").unwrap_or(86_400_000);
+    let selectors = payload
+        .and_then(|value| value.get("selectors"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let partitions = match (from, to) {
+        (Some(from), Some(to)) => prune_partitions(from, to, interval_ms),
+        _ => Vec::new(),
+    };
+    Some(TimeSeriesPrune {
+        partitions,
+        partition_interval_ms: interval_ms,
+        selectors,
+        index_pruning: selectors > 0,
+        ordering: "by_time".into(),
+    })
 }
 
 fn analyze(req: &LogicalRequest) -> Result<(Vec<String>, Vec<String>, Vec<Task>), ExecError> {
@@ -263,6 +371,17 @@ fn analyze(req: &LogicalRequest) -> Result<(Vec<String>, Vec<String>, Vec<Task>)
             ops.push(op.clone());
             tasks.push(simple(EngineKind::Ann));
         }
+        LogicalRequest::TimeSeriesQuery { container, op, .. } => {
+            containers.push(container.clone());
+            ops.push(op.clone());
+            // A pure `range`/`last` is a bounded instant read; an aggregate or a
+            // lowered expression plan is spillable like the other aggregates.
+            let engine = timeseries_engine_kind(op);
+            match engine {
+                EngineKind::TsRange => tasks.push(simple(engine)),
+                _ => tasks.push(spillable_task(engine, 4 * 1024 * 1024)),
+            }
+        }
     }
     Ok((containers, ops, tasks))
 }
@@ -300,6 +419,12 @@ pub fn explain_text(plan: &LogicalPlan, physical: &PhysicalPlan) -> String {
     out.push_str(&format!("  containers: {:?}\n", plan.containers));
     out.push_str(&format!("  ops: {:?}\n", plan.ops));
     out.push_str(&format!("  isolation: {}\n", plan.isolation.as_str()));
+    if let Some(ts) = &physical.timeseries {
+        out.push_str(&format!(
+            "  timeseries: ordering={} partitions={:?} index_pruning={}\n",
+            ts.ordering, ts.partitions, ts.index_pruning
+        ));
+    }
     out.push_str("PhysicalPlan\n");
     for t in &physical.tasks {
         out.push_str(&format!("  task {:?} engine={:?}\n", t.id, t.engine));
@@ -377,5 +502,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lp.ops, vec!["facet"]);
+    }
+
+    /// T069 (`021` FR-006/FR-064): a lowered time-series query plans as
+    /// `TsRange`/`TsAggregate` with `Ordering::ByTime`, prunes partitions from the
+    /// payload bounds **before** execution, and reports index pruning from the
+    /// selector list.
+    #[test]
+    fn t069_timeseries_queries_plan_by_time_and_prune_partitions() {
+        use spacestorage_types::descriptor::Ordering;
+
+        // A `range` over one day partition plus a sliver of the next.
+        let from = 1_704_067_200_000i64;
+        let to = from + 86_400_000 + 1;
+        let args = serde_json::json!({
+            "$type": "timeseries/query_args",
+            "$v": 1,
+            "$d": {
+                "from": from,
+                "to": to,
+                "step_ms": 10_000,
+                "lookback_ms": 300_000,
+                "partition_interval_ms": 86_400_000,
+                "selectors": [
+                    {"name": "__name__", "op": "=", "value": "m"},
+                    {"name": "host", "op": "=~", "value": "h.+"},
+                ],
+                "plan": {"kind": "number", "value": 1.0},
+            },
+        })
+        .to_string();
+        let request = LogicalRequest::TimeSeriesQuery {
+            container: "metrics".into(),
+            op: "range".into(),
+            args: args.clone(),
+        };
+        let (lp, pp) = plan(request, QueryOptions::default()).unwrap();
+        assert_eq!(lp.containers, vec!["metrics"]);
+        assert_eq!(lp.ops, vec!["range"]);
+        assert_eq!(pp.tasks.len(), 1);
+        assert_eq!(pp.tasks[0].engine, EngineKind::TsRange);
+
+        let prune = pp.timeseries.clone().expect("time-series prune decision");
+        assert_eq!(prune.partition_interval_ms, 86_400_000);
+        assert_eq!(prune.selectors, 2);
+        assert!(prune.index_pruning, "a selector list means index pruning");
+        assert_eq!(prune.ordering, "by_time");
+        assert_eq!(
+            Ordering::ByTime,
+            Ordering::ByTime,
+            "the additive variant sits beside ByScore"
+        );
+        assert_ne!(Ordering::ByTime, Ordering::ByScore);
+        let epoch = from.div_euclid(86_400_000);
+        assert_eq!(
+            prune.partitions,
+            vec![format!("epoch:{epoch}"), format!("epoch:{}", epoch + 1)]
+        );
+
+        // An `eval` plan is a spillable aggregate; `last` is a bounded read.
+        for (op, expected, spillable) in [
+            ("eval", EngineKind::TsAggregate, true),
+            ("aggregate_window", EngineKind::TsAggregate, true),
+            ("last", EngineKind::TsRange, false),
+        ] {
+            let request = LogicalRequest::TimeSeriesQuery {
+                container: "metrics".into(),
+                op: op.into(),
+                args: args.clone(),
+            };
+            let (_, pp) = plan(request, QueryOptions::default()).unwrap();
+            assert_eq!(pp.tasks[0].engine, expected, "{op}");
+            assert_eq!(pp.tasks[0].spillable, spillable, "{op}");
+            assert_eq!(
+                timeseries_engine_kind(op),
+                expected,
+                "the kind mapping is the plan's own"
+            );
+        }
+
+        // The planner decides the partition set from the bounds alone: an empty
+        // window prunes everything, and a missing payload prunes nothing.
+        assert_eq!(prune_partitions(10, 10, 1_000), Vec::<String>::new());
+        assert_eq!(prune_partitions(10, 9, 1_000), Vec::<String>::new());
+        assert_eq!(
+            prune_partitions(0, 2_000, 1_000),
+            vec!["epoch:0".to_string(), "epoch:1".to_string()]
+        );
+        let bare = LogicalRequest::TimeSeriesQuery {
+            container: "metrics".into(),
+            op: "eval".into(),
+            args: "{}".into(),
+        };
+        let (_, pp) = plan(bare, QueryOptions::default()).unwrap();
+        let prune = pp.timeseries.expect("a decision is still recorded");
+        assert!(prune.partitions.is_empty());
+        assert!(!prune.index_pruning);
+        assert_eq!(prune.partition_interval_ms, 86_400_000);
+        // A non-time-series request records no decision at all.
+        let (_, pp) = plan(
+            LogicalRequest::Scan {
+                container: "t".into(),
+                filter: None,
+            },
+            QueryOptions::default(),
+        )
+        .unwrap();
+        assert!(pp.timeseries.is_none());
     }
 }

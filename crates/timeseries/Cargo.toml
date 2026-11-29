@@ -1,0 +1,44 @@
+[package]
+name = "spacestorage-timeseries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Time-series engine (LSM/MergeTree) behind the 003 abstract datatype interface (021)"
+publish = false
+
+[dependencies]
+# Sibling crates reused at the seam (plan §Project Structure; no parallel hierarchy).
+spacestorage-types = { path = "../types" }
+spacestorage-query = { path = "../query" }
+spacestorage-storage = { path = "../storage" }
+spacestorage-observability = { path = "../observability" }
+spacestorage-placement = { path = "../placement" }
+spacestorage-replication = { path = "../replication" }
+spacestorage-internode = { path = "../internode" }
+spacestorage-crypto = { path = "../crypto" }
+spacestorage-clocks = { path = "../clocks" }
+spacestorage-compat = { path = "../compat" }
+spacestorage-protocol-core = { path = "../protocol-core" }
+# Shared codecs (003 contracts/codecs.md owner; this crate never depends on
+# `snap`/`structured-zstd`/`lz4_flex` directly).
+spacestorage-codec = { path = "../codec" }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+bytes = { workspace = true }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }
+roaring = { workspace = true }
+# Anchored `=~` / `!~` label matching (Prometheus matcher semantics; 021 R7/R24).
+regex = { workspace = true }
+# Zeroizing key material for the per-container AEAD part pipeline (021 T135).
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }

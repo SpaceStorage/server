@@ -690,6 +690,69 @@ pub fn validate(
         }
     }
 
+    // 021 FR-117: protocols.prometheus.routing invariants.
+    {
+        let routing = &cfg.protocols.prometheus.routing;
+        if routing.default_repeated {
+            errors.push(ConfigError::new(
+                file,
+                0,
+                0,
+                "protocols.prometheus.routing.default_container",
+                ErrorCode::PrometheusRoutingMultipleDefaults,
+                "protocols.prometheus.routing.default_container may be declared at most once",
+            ));
+        }
+        let mut canonical: Vec<(String, &str, &str)> = Vec::new();
+        for rule in &routing.rules {
+            let setting = format!("protocols.prometheus.routing.rule \"{}\"", rule.name);
+            if rule.container.trim().is_empty() || rule.selector.trim().is_empty() {
+                errors.push(ConfigError::new(
+                    file,
+                    0,
+                    0,
+                    setting,
+                    ErrorCode::PrometheusRoutingIncomplete,
+                    format!(
+                        "routing rule \"{}\" must declare both `container` and `selector`",
+                        rule.name
+                    ),
+                ));
+                continue;
+            }
+            let Some(selector) = crate::model::canonical_prometheus_selector(&rule.selector) else {
+                errors.push(ConfigError::new(
+                    file,
+                    0,
+                    0,
+                    setting,
+                    ErrorCode::PrometheusRoutingInvalidSelector,
+                    format!(
+                        "routing rule \"{}\" has an invalid selector '{}'",
+                        rule.name, rule.selector
+                    ),
+                ));
+                continue;
+            };
+            for (seen, seen_rule, seen_container) in &canonical {
+                if *seen == selector && *seen_container != rule.container {
+                    errors.push(ConfigError::new(
+                        file,
+                        0,
+                        0,
+                        setting.clone(),
+                        ErrorCode::PrometheusRoutingDuplicateSelector,
+                        format!(
+                            "routing rules \"{seen_rule}\" and \"{}\" declare the same selector {selector} for different containers ('{seen_container}' and '{}'); the order would be ambiguous",
+                            rule.name, rule.container
+                        ),
+                    ));
+                }
+            }
+            canonical.push((selector, rule.name.as_str(), rule.container.as_str()));
+        }
+    }
+
     // 008: observability config
     if let Some(ref ep) = cfg.metrics.otel_endpoint {
         let e = ep.trim();
@@ -756,6 +819,7 @@ pub fn validate(
             "jobs.enabled on requires slice 10 (migration / backup)",
         ));
     }
+    validate_rollup_jobs(cfg, file, &mut errors);
     if opts.reject_slice11_ui_ingest {
         let has_syslog = cfg.entrypoints.iter().any(|e| e.handler == "syslog");
         let has_kafka = !cfg.kafka_ingests.is_empty();
@@ -850,6 +914,106 @@ pub fn validate(
     }
 
     errors
+}
+
+/// The pinned rollup function set (`021` T152; FR-118).
+///
+/// A declaration may name a bare aggregate or `quantile(<phi>)` with
+/// `0 <= phi <= 1`; `topk`/`bottomk`/`median` are not rollup aggregates.
+fn rollup_function_supported(name: &str) -> bool {
+    match name {
+        "avg" | "sum" | "min" | "max" | "count" | "last" | "stddev" | "stdvar" => true,
+        _ => match name
+            .strip_prefix("quantile(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            Some(phi) => phi
+                .trim()
+                .parse::<f64>()
+                .map(|phi| (0.0..=1.0).contains(&phi))
+                .unwrap_or(false),
+            None => false,
+        },
+    }
+}
+
+/// Validate `jobs { rollup … }` declarations (`021` T152).
+fn validate_rollup_jobs(cfg: &NodeConfig, file: &str, errors: &mut Vec<ConfigError>) {
+    let mut names = BTreeSet::new();
+    let mut resolutions: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for job in &cfg.jobs.rollups {
+        let label = format!("jobs.rollup.{}", job.name);
+        let mut fail = |code: ErrorCode, message: String| {
+            errors.push(ConfigError::new(file, 0, 0, &label, code, message));
+        };
+        if job.name.is_empty() {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                "jobs rollup: a declaration needs a name".into(),
+            );
+        }
+        if !names.insert(job.name.as_str()) {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                format!("jobs rollup '{}': the name is declared twice", job.name),
+            );
+        }
+        if job.container.is_empty() {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                format!("jobs rollup '{}': container is required", job.name),
+            );
+        }
+        if job.selector.trim().is_empty() {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                format!("jobs rollup '{}': selector is required", job.name),
+            );
+        }
+        if job.interval_ms <= 0 {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                format!(
+                    "jobs rollup '{}': interval must be a positive duration",
+                    job.name
+                ),
+            );
+        }
+        if job.functions.is_empty() {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                format!("jobs rollup '{}': functions is required", job.name),
+            );
+        }
+        for function in &job.functions {
+            if !rollup_function_supported(function) {
+                fail(
+                    ErrorCode::RollupJobInvalid,
+                    format!(
+                        "jobs rollup '{}': function '{function}' is not in the pinned rollup set",
+                        job.name
+                    ),
+                );
+            }
+        }
+        if job.resolution.trim().is_empty() {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                format!("jobs rollup '{}': resolution must not be empty", job.name),
+            );
+        } else if let Some(other) = resolutions.insert(
+            (job.container.as_str(), job.resolution.as_str()),
+            job.name.as_str(),
+        ) {
+            fail(
+                ErrorCode::RollupJobInvalid,
+                format!(
+                    "jobs rollup '{}': resolution '{}' is already declared for container '{}' by '{}'",
+                    job.name, job.resolution, job.container, other
+                ),
+            );
+        }
+    }
 }
 
 #[cfg(test)]

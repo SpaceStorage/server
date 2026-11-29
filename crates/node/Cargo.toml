@@ -31,6 +31,8 @@ spacestorage-handler-elasticsearch = { path = "../handler-elasticsearch", featur
 spacestorage-handler-clickhouse = { path = "../handler-clickhouse", features = ["query-distributed"] }
 spacestorage-handler-s3 = { path = "../handler-s3" }
 spacestorage-handler-webdav = { path = "../handler-webdav" }
+spacestorage-handler-prometheus = { path = "../handler-prometheus" }
+spacestorage-timeseries = { path = "../timeseries" }
 spacestorage-observability = { path = "../observability" }
 spacestorage-migrate = { path = "../migrate", features = ["migrate"] }
 spacestorage-backup = { path = "../backup" }

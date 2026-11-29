@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use spacestorage_compat::LimitServices;
 use spacestorage_config::model::WebDavProtocolDecl;
 use spacestorage_handler_webdav::{WebDavHandler, WebDavProtocol};
+use spacestorage_query::SharedTimeseriesOps;
 use spacestorage_types::ContainerCatalog;
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +55,16 @@ impl WebDavPortHandler {
                     proto.locks_container,
                 )),
         )
+    }
+
+    /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
+    pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
+        self.inner = self.inner.with_timeseries(timeseries);
+        self
+    }
+
+    pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
+        self.inner.timeseries.as_ref()
     }
 }
 

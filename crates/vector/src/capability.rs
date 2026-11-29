@@ -8,7 +8,7 @@
 //! artifact-producing command on top of this model.
 
 use crate::error::VectorError;
-use spacestorage_types::TypeDescriptor;
+use spacestorage_types::{TIMESERIES_OPERATIONS, TIMESERIES_SEGMENT_OPERATIONS, TypeDescriptor};
 use std::path::Path;
 
 /// The two statuses a capability row may carry (contract §1). No Preview tier.
@@ -82,12 +82,18 @@ const fn oos(capability: &'static str, conformance_ref: &'static str) -> Capabil
 pub const VECTOR_CAPABILITY_TABLE: &[CapabilityRow] = &[
     // Vector kinds.
     sup("Dense vector", "vector_nearest"),
-    sup("Named vectors (several per collection/point)", "vector_nearest"),
+    sup(
+        "Named vectors (several per collection/point)",
+        "vector_nearest",
+    ),
     sup("Batch forms", "vector_nearest"),
     sup("Sparse vector (inverted index)", "vector_nearest"),
     sup("Multi-dense / multivector (MaxSim)", "vector_nearest"),
     // Distance metrics and datatypes.
-    sup("Distance metrics cosine/euclid/dot/manhattan (+l2/inner_product/l1)", "vector_nearest"),
+    sup(
+        "Distance metrics cosine/euclid/dot/manhattan (+l2/inner_product/l1)",
+        "vector_nearest",
+    ),
     sup("Cosine preprocessing / normalization", "vector_nearest"),
     sup("Datatypes float32, float16, uint8", "vector_nearest"),
     sup("Quantized packed datatypes", "vector_observability"),
@@ -102,63 +108,149 @@ pub const VECTOR_CAPABILITY_TABLE: &[CapabilityRow] = &[
     sup("Scalar int8 quantization", "vector_observability"),
     sup("Product quantization", "vector_observability"),
     sup("Binary quantization", "vector_observability"),
-    sup("Packed / TurboQuant-style quantization", "vector_observability"),
-    sup("Search-time rescore / oversampling / ignore", "vector_observability"),
+    sup(
+        "Packed / TurboQuant-style quantization",
+        "vector_observability",
+    ),
+    sup(
+        "Search-time rescore / oversampling / ignore",
+        "vector_observability",
+    ),
     // Payload indexes.
-    sup("Payload indexes keyword/integer/float/bool/uuid/null/datetime", "vector_filter"),
+    sup(
+        "Payload indexes keyword/integer/float/bool/uuid/null/datetime",
+        "vector_filter",
+    ),
     sup("geo payload index", "vector_filter"),
     sup("full-text / BM25 payload index", "vector_query_api"),
     sup("facet payload index", "vector_filter"),
     // Filter model.
     sup("must / should / must_not / min_should", "vector_filter"),
-    sup("match (value/text/text-any/phrase/prefix/substring/any/except)", "vector_filter"),
-    sup("range, values_count, is_empty/is_null, has_id, has_vector, nested, slice", "vector_filter"),
+    sup(
+        "match (value/text/text-any/phrase/prefix/substring/any/except)",
+        "vector_filter",
+    ),
+    sup(
+        "range, values_count, is_empty/is_null, has_id, has_vector, nested, slice",
+        "vector_filter",
+    ),
     sup("geo_bounding_box / radius / polygon", "vector_filter"),
     // Query operations.
-    sup("nearest search, scroll, count, retrieve, facet", "vector_nearest"),
-    sup("recommend (average-vector / best-score / sum-scores)", "vector_query_api"),
+    sup(
+        "nearest search, scroll, count, retrieve, facet",
+        "vector_nearest",
+    ),
+    sup(
+        "recommend (average-vector / best-score / sum-scores)",
+        "vector_query_api",
+    ),
     sup("discover, context", "vector_query_api"),
     sup("hybrid fusion (RRF, DBSF)", "vector_query_api"),
     sup("sample, order_by, formula", "vector_query_api"),
-    sup("MMR, relevance feedback, text/BM25 query", "vector_query_api"),
+    sup(
+        "MMR, relevance feedback, text/BM25 query",
+        "vector_query_api",
+    ),
     sup("search-matrix (pairs/offsets)", "vector_query_api"),
     sup("grouped search/query, batch", "vector_query_api"),
     // Collection management, lifecycle, distribution, persistence.
-    sup("Per-collection config (vector/hnsw/optimizer/WAL/quantization/strict/sparse)", "vector_collection_mgmt"),
+    sup(
+        "Per-collection config (vector/hnsw/optimizer/WAL/quantization/strict/sparse)",
+        "vector_collection_mgmt",
+    ),
     sup("Aliases", "vector_collection_mgmt"),
-    sup("Optimizers (indexing/memmap/deleted thresholds, segment count/size, vacuum)", "vector_collection_mgmt"),
-    sup("Point lifecycle (upsert/delete/update vectors/payload/batch)", "vector_lifecycle"),
-    sup("Point versions + optimistic concurrency", "vector_lifecycle"),
+    sup(
+        "Optimizers (indexing/memmap/deleted thresholds, segment count/size, vacuum)",
+        "vector_collection_mgmt",
+    ),
+    sup(
+        "Point lifecycle (upsert/delete/update vectors/payload/batch)",
+        "vector_lifecycle",
+    ),
+    sup(
+        "Point versions + optimistic concurrency",
+        "vector_lifecycle",
+    ),
     sup("Write ordering weak/medium/strong", "vector_lifecycle"),
-    sup("Collection snapshot / full-storage snapshot", "vector_collection_mgmt"),
-    sup("Sharding (shard number, method auto/custom, shard keys)", "vector_distributed"),
-    sup("Replication factor + write consistency", "vector_distributed"),
-    sup("Read consistency (majority/quorum/all)", "vector_distributed"),
+    sup(
+        "Collection snapshot / full-storage snapshot",
+        "vector_collection_mgmt",
+    ),
+    sup(
+        "Sharding (shard number, method auto/custom, shard keys)",
+        "vector_distributed",
+    ),
+    sup(
+        "Replication factor + write consistency",
+        "vector_distributed",
+    ),
+    sup(
+        "Read consistency (majority/quorum/all)",
+        "vector_distributed",
+    ),
     sup("Shard transfer, resharding", "vector_distributed"),
-    sup("Durable WAL for point/vector mutations + crash recovery", "vector_durability"),
+    sup(
+        "Durable WAL for point/vector mutations + crash recovery",
+        "vector_durability",
+    ),
     sup("mmap option", "vector_durability"),
-    sup("HNSW/graph metrics, recall/quality gates", "vector_observability"),
+    sup(
+        "HNSW/graph metrics, recall/quality gates",
+        "vector_observability",
+    ),
     // Mandatory protocol surfaces.
-    sup("Elasticsearch kNN (_knn_search / _search {\"knn\"})", "vector_protocols"),
+    sup(
+        "Elasticsearch kNN (_knn_search / _search {\"knn\"})",
+        "vector_protocols",
+    ),
     sup("Redis SS.* command family", "vector_protocols"),
-    sup("Native pgvector-style PostgreSQL surface", "vector_protocols"),
-    sup("Generic vector TypeOp (S3/WebDAV/Cassandra/ClickHouse)", "vector_protocols"),
+    sup(
+        "Native pgvector-style PostgreSQL surface",
+        "vector_protocols",
+    ),
+    sup(
+        "Generic vector TypeOp (S3/WebDAV/Cassandra/ClickHouse)",
+        "vector_protocols",
+    ),
     // Explicitly out-of-scope (FR-152).
     oos("GPU-accelerated ANN build/search", "vector_out_of_scope"),
-    oos("io_uring / async-I/O storage backend", "vector_out_of_scope"),
+    oos(
+        "io_uring / async-I/O storage backend",
+        "vector_out_of_scope",
+    ),
     oos("Server-side embedding inference", "vector_out_of_scope"),
-    oos("Edge / WASM / in-process FFI embedding surface", "vector_out_of_scope"),
-    oos("Telemetry / anonymized analytics endpoint", "vector_out_of_scope"),
+    oos(
+        "Edge / WASM / in-process FFI embedding surface",
+        "vector_out_of_scope",
+    ),
+    oos(
+        "Telemetry / anonymized analytics endpoint",
+        "vector_out_of_scope",
+    ),
     oos("Storage quotas API", "vector_out_of_scope"),
-    oos("gRPC vector API mirroring a foreign product's protobufs", "vector_out_of_scope"),
-    oos("Byte-for-byte foreign product request/response schema", "vector_out_of_scope"),
-    oos("A parallel vector type hierarchy / second type system", "vector_out_of_scope"),
-    oos("In-place dimension/metric change or destructive re-indexing", "vector_out_of_scope"),
+    oos(
+        "gRPC vector API mirroring a foreign product's protobufs",
+        "vector_out_of_scope",
+    ),
+    oos(
+        "Byte-for-byte foreign product request/response schema",
+        "vector_out_of_scope",
+    ),
+    oos(
+        "A parallel vector type hierarchy / second type system",
+        "vector_out_of_scope",
+    ),
+    oos(
+        "In-place dimension/metric change or destructive re-indexing",
+        "vector_out_of_scope",
+    ),
 ];
 
 /// Rows with the given status.
 pub fn rows_with_status(status: CapabilityStatus) -> impl Iterator<Item = &'static CapabilityRow> {
-    VECTOR_CAPABILITY_TABLE.iter().filter(move |r| r.status == status)
+    VECTOR_CAPABILITY_TABLE
+        .iter()
+        .filter(move |r| r.status == status)
 }
 
 /// The number of Out-of-scope-for-now rows (must equal the spec's explicit list).
@@ -188,7 +280,9 @@ pub fn render_markdown(rows: &[CapabilityRow]) -> String {
 /// additionally carries a non-null `probe` slug linking its conformance probe
 /// (FR-152; T156).
 pub fn render_json(rows: &[CapabilityRow]) -> String {
-    let mut out = String::from("{\n  \"statuses\": [\"supported\", \"out_of_scope_for_now\"],\n  \"rows\": [\n");
+    let mut out = String::from(
+        "{\n  \"statuses\": [\"supported\", \"out_of_scope_for_now\"],\n  \"rows\": [\n",
+    );
     for (i, row) in rows.iter().enumerate() {
         let comma = if i + 1 == rows.len() { "" } else { "," };
         let probe = match row.status {
@@ -310,7 +404,9 @@ pub fn probe_slug_for(capability: &str) -> Option<&'static str> {
 
 /// The probe for a capability, if it is a known Out-of-scope capability.
 pub fn probe_for(capability: &str) -> Option<&'static OutOfScopeProbe> {
-    OUT_OF_SCOPE_PROBES.iter().find(|p| p.capability == capability)
+    OUT_OF_SCOPE_PROBES
+        .iter()
+        .find(|p| p.capability == capability)
 }
 
 /// Probe a capability. The engine provides **none** of the Out-of-scope-for-now
@@ -369,10 +465,16 @@ const KNOWN_ANN_SPECS: &[AnnSpec] = &[
 
 /// The registered top-level operation set a descriptor of `name` may carry. Any
 /// operation outside it overstates the type (FR-153).
+///
+/// The `timeseries` arms read the registered sets straight out of
+/// `spacestorage_types::timeseries_inventory` rather than restating them, so the
+/// honesty table can never drift from the descriptors it audits (`021` FR-113).
 fn known_top_level_operations(name: &str) -> &'static [&'static str] {
     match name {
         "vector_collection" | "vector_search" => &["nearest", "filtered_knn", "knn"],
         "hyperloglog" => &["add", "count", "merge", "clear"],
+        "timeseries" => TIMESERIES_OPERATIONS,
+        "timeseries_segment" => TIMESERIES_SEGMENT_OPERATIONS,
         _ => &[],
     }
 }
@@ -446,7 +548,8 @@ pub fn descriptor_honesty_violations(desc: &TypeDescriptor) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// The committed human-readable artifact path, relative to the workspace root.
-pub const CAPABILITY_TABLE_MD: &str = "specs/020-vector-engine/artifacts/vector-capability-table.md";
+pub const CAPABILITY_TABLE_MD: &str =
+    "specs/020-vector-engine/artifacts/vector-capability-table.md";
 /// The committed machine-readable artifact path, relative to the workspace root.
 pub const CAPABILITY_TABLE_JSON: &str =
     "specs/020-vector-engine/artifacts/vector-capability-table.json";
@@ -520,7 +623,10 @@ mod tests {
         assert!(json.contains("\"capability\": \"Dense vector\""));
         // Must be parseable as JSON.
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
-        assert_eq!(parsed["rows"].as_array().unwrap().len(), VECTOR_CAPABILITY_TABLE.len());
+        assert_eq!(
+            parsed["rows"].as_array().unwrap().len(),
+            VECTOR_CAPABILITY_TABLE.len()
+        );
     }
 
     /// T149 (FR-152/SC-007): one probe per Out-of-scope row, a stable slug, and a
@@ -534,7 +640,10 @@ mod tests {
         let mut probed: Vec<&str> = OUT_OF_SCOPE_PROBES.iter().map(|p| p.capability).collect();
         oos.sort_unstable();
         probed.sort_unstable();
-        assert_eq!(probed, oos, "probe table must be exactly the Out-of-scope rows");
+        assert_eq!(
+            probed, oos,
+            "probe table must be exactly the Out-of-scope rows"
+        );
 
         for probe in OUT_OF_SCOPE_PROBES {
             assert!(!probe.slug.is_empty(), "{probe:?}");
@@ -549,7 +658,9 @@ mod tests {
         // Even an unknown capability is refused — no silent success anywhere.
         assert!(request_capability("some_unknown_capability").is_err());
         assert_eq!(
-            request_capability("some_unknown_capability").unwrap_err().code(),
+            request_capability("some_unknown_capability")
+                .unwrap_err()
+                .code(),
             "out_of_scope"
         );
     }
@@ -606,7 +717,10 @@ mod tests {
         assert_eq!(md, render_markdown(VECTOR_CAPABILITY_TABLE));
         assert_eq!(json, render_json(VECTOR_CAPABILITY_TABLE));
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
-        assert_eq!(parsed["rows"].as_array().unwrap().len(), VECTOR_CAPABILITY_TABLE.len());
+        assert_eq!(
+            parsed["rows"].as_array().unwrap().len(),
+            VECTOR_CAPABILITY_TABLE.len()
+        );
         // Every Out-of-scope row carries its probe slug; Supported rows carry null.
         let rows = parsed["rows"].as_array().unwrap();
         for row in rows {

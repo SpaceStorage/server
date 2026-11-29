@@ -14,6 +14,16 @@ pub fn run(
     group_by: Option<&str>,
     column: Option<&str>,
 ) -> Result<QueryResult, ExecError> {
+    // The SQL aggregate engine owns the five baseline functions only. The
+    // additive `021` variants are refused by name here instead of being mapped
+    // onto an approximate baseline result.
+    if !matches!(
+        &func,
+        AggFn::Count | AggFn::Sum | AggFn::Min | AggFn::Max | AggFn::Avg
+    ) {
+        return Err(ExecError::NotSupported(format!("{func:?}")));
+    }
+
     let cat = catalog.read().expect("catalog");
     let c = cat
         .describe(namespace, container)
@@ -73,6 +83,7 @@ pub fn run(
                     acc.sum / acc.count as f64
                 }
             }
+            _ => unreachable!("refused above: only the five baseline functions reach this match"),
         };
         let mut row = Vec::new();
         if group_by.is_some() {

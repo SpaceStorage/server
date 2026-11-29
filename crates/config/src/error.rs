@@ -119,6 +119,17 @@ pub enum ErrorCode {
     ObservabilityRequired,
     /// `protocols.redis.max_block` declared negative (`017`).
     RedisMaxBlockNegative,
+    /// `protocols.prometheus.routing.default_container` declared twice (`021`).
+    PrometheusRoutingMultipleDefaults,
+    /// Two rules with one canonical selector but different containers (`021`).
+    PrometheusRoutingDuplicateSelector,
+    /// A routing rule selector that does not parse (`021`).
+    PrometheusRoutingInvalidSelector,
+    /// A routing rule missing its container or selector (`021`).
+    PrometheusRoutingIncomplete,
+    /// A `jobs { rollup … }` declaration is incomplete or names an unsupported
+    /// function or interval (`021` T152).
+    RollupJobInvalid,
 }
 
 impl ErrorCode {
@@ -177,6 +188,11 @@ impl ErrorCode {
             Self::IngestMissingTarget => "ingest_missing_target",
             Self::ObservabilityRequired => "ObservabilityRequired",
             Self::RedisMaxBlockNegative => "redis_max_block_negative",
+            Self::PrometheusRoutingMultipleDefaults => "prometheus_routing_multiple_defaults",
+            Self::PrometheusRoutingDuplicateSelector => "prometheus_routing_duplicate_selector",
+            Self::PrometheusRoutingInvalidSelector => "prometheus_routing_invalid_selector",
+            Self::PrometheusRoutingIncomplete => "prometheus_routing_incomplete",
+            Self::RollupJobInvalid => "rollup_job_invalid",
         }
     }
 }

@@ -4,22 +4,22 @@ use std::sync::{Arc, RwLock};
 
 use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
-use spacestorage_protocol_core::{default_timeout, peek_signature, ProtocolFamily};
+use spacestorage_protocol_core::{ProtocolFamily, default_timeout, peek_signature};
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::cql::classify_cql;
-use crate::dispatch::{CassandraReply, SessionState, dispatch_async};
-use spacestorage_tenancy::NamespaceControl;
+use crate::dispatch::{CassandraReply, SessionState, dispatch_async, dispatch_cql};
 use crate::frame::{
-    encode_auth_success, encode_authenticate, encode_error, encode_prepared_result,
+    OP_AUTH_RESPONSE, OP_EXECUTE, OP_OPTIONS, OP_PREPARE, OP_QUERY, OP_STARTUP, TYPE_VARCHAR,
+    VERSION_V4, encode_auth_success, encode_authenticate, encode_error, encode_prepared_result,
     encode_protocol_error, encode_ready, encode_rows_result, encode_supported, encode_void_result,
     parse_execute_id, parse_options, parse_prepare_cql, parse_query_cql, parse_startup, read_bytes,
-    try_decode_frame, OP_AUTH_RESPONSE, OP_EXECUTE, OP_OPTIONS, OP_PREPARE, OP_QUERY, OP_STARTUP,
-    TYPE_VARCHAR, VERSION_V4,
+    try_decode_frame,
 };
+use spacestorage_tenancy::NamespaceControl;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnPhase {
@@ -36,6 +36,8 @@ pub struct CassandraHandler {
     pub limit_services: LimitServices,
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     pub namespace_control: Option<Arc<dyn NamespaceControl>>,
+    /// The node's single time-series engine handle (`021` T180).
+    pub timeseries: Option<spacestorage_query::SharedTimeseriesOps>,
 }
 
 impl CassandraHandler {
@@ -43,7 +45,10 @@ impl CassandraHandler {
         Self::with_limits(catalog, LimitServices::built_in())
     }
 
-    pub fn with_limits(catalog: Arc<RwLock<ContainerCatalog>>, limit_services: LimitServices) -> Self {
+    pub fn with_limits(
+        catalog: Arc<RwLock<ContainerCatalog>>,
+        limit_services: LimitServices,
+    ) -> Self {
         Self {
             catalog,
             profile: DialectProfile::HandlersComplete,
@@ -53,7 +58,14 @@ impl CassandraHandler {
             limit_services,
             tenancy: None,
             namespace_control: None,
+            timeseries: None,
         }
+    }
+
+    /// Inject the node's one time-series engine handle (`021` T180; FR-116).
+    pub fn with_timeseries(mut self, timeseries: spacestorage_query::SharedTimeseriesOps) -> Self {
+        self.timeseries = Some(timeseries);
+        self
     }
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
@@ -61,10 +73,7 @@ impl CassandraHandler {
         self
     }
 
-    pub fn with_namespace_control(
-        mut self,
-        control: Arc<dyn NamespaceControl>,
-    ) -> Self {
+    pub fn with_namespace_control(mut self, control: Arc<dyn NamespaceControl>) -> Self {
         self.namespace_control = Some(control);
         self
     }
@@ -74,16 +83,15 @@ impl CassandraHandler {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let mut buf = match peek_signature(&mut reader, ProtocolFamily::Cassandra, default_timeout())
-            .await
-        {
-            Ok(peeked) => BytesMut::from(peeked.as_slice()),
-            Err((_err, _refusal)) => {
-                let frame = encode_protocol_error(VERSION_V4, 0, "protocol mismatch");
-                let _ = writer.write_all(&frame).await;
-                return;
-            }
-        };
+        let mut buf =
+            match peek_signature(&mut reader, ProtocolFamily::Cassandra, default_timeout()).await {
+                Ok(peeked) => BytesMut::from(peeked.as_slice()),
+                Err((_err, _refusal)) => {
+                    let frame = encode_protocol_error(VERSION_V4, 0, "protocol mismatch");
+                    let _ = writer.write_all(&frame).await;
+                    return;
+                }
+            };
 
         let mut session = SessionState {
             catalog: Arc::clone(&self.catalog),
@@ -98,6 +106,9 @@ impl CassandraHandler {
             connection_quota: None,
             principal: None,
             registry_accepted: false,
+            timeseries: self.timeseries.clone(),
+            admin_granted: expected_is_admin(&self.expected_user),
+            consistency: None,
         };
         let mut phase = ConnPhase::PreAuth;
         let mut wire_version = VERSION_V4;
@@ -231,12 +242,7 @@ async fn handle_frame(
                 ) {
                     Ok(hold) => session.connection_quota = hold,
                     Err(err) => {
-                        return Ok(vec![encode_error(
-                            v,
-                            stream,
-                            0x0100,
-                            &err.to_string(),
-                        )]);
+                        return Ok(vec![encode_error(v, stream, 0x0100, &err.to_string())]);
                     }
                 }
             }
@@ -269,15 +275,9 @@ async fn handle_frame(
             {
                 return Ok(vec![encode_error(v, stream, 0x2200, &e.to_string())]);
             }
-            let reply = if let Some((verb, args)) = classify_cql(&cql) {
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                dispatch_async(session, &verb, &arg_refs).await
-            } else {
-                CassandraReply::Error {
-                    code: "invalid".into(),
-                    message: format!("unsupported CQL: {cql}"),
-                }
-            };
+            // One entry point: a time-series statement is parsed and lowered,
+            // every other statement keeps the classify → dispatch path.
+            let reply = dispatch_cql(session, &cql).await;
             Ok(vec![reply_to_frame(v, stream, &reply)])
         }
         OP_PREPARE if *phase == ConnPhase::Ready => {
@@ -290,12 +290,31 @@ async fn handle_frame(
             let id = parse_execute_id(&frame.body).map_err(|e| e.to_string())?;
             // Prepared id on the wire is the UTF-8 key stored at PREPARE time.
             let id_str = String::from_utf8_lossy(&id).into_owned();
-            let reply = dispatch_async(session, "EXECUTE", &[&id_str]).await;
+            // A prepared time-series statement needs the async statement path;
+            // every other prepared statement keeps the historical dispatch.
+            let prepared = session.prepared.get(&id_str).cloned();
+            let reply = match prepared {
+                Some(cql)
+                    if classify_cql(&cql)
+                        .map(|(verb, _)| verb.eq_ignore_ascii_case("TS"))
+                        .unwrap_or(false) =>
+                {
+                    dispatch_cql(session, &cql).await
+                }
+                _ => dispatch_async(session, "EXECUTE", &[&id_str]).await,
+            };
             Ok(vec![reply_to_frame(v, stream, &reply)])
         }
         OP_QUERY | OP_PREPARE | OP_EXECUTE => Err("connection not ready".into()),
         _ => Err(format!("unsupported opcode 0x{:02x}", frame.opcode)),
     }
+}
+
+/// The `014` admin right this process can attest for a session. There is no
+/// per-username ACL in the in-process dialect session, so the cluster-admin
+/// credential is the only one granted `container_admin` (`FR-121`).
+fn expected_is_admin(user: &str) -> bool {
+    user == "admin"
 }
 
 fn check_sasl_plain(token: &[u8], user: &str, pass: &str) -> bool {
@@ -329,6 +348,10 @@ fn reply_to_frame(version: u8, stream: i16, reply: &CassandraReply) -> Vec<u8> {
                 &data,
             )
         }
+        CassandraReply::Payload(payload) => {
+            let data: Vec<Vec<(&str, &str)>> = vec![vec![("payload", payload.as_str())]];
+            encode_rows_result(version, stream, &[("payload", TYPE_VARCHAR)], &data)
+        }
         CassandraReply::Error { message, .. } => {
             encode_error(version, stream, crate::frame::ERR_PROTOCOL, message)
         }
@@ -339,8 +362,8 @@ fn reply_to_frame(version: u8, stream: i16, reply: &CassandraReply) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::frame::{
-        encode_frame, write_bytes, write_long_string, write_string_map, OP_QUERY, OP_RESULT,
-        OP_STARTUP, VERSION_V4,
+        OP_QUERY, OP_RESULT, OP_STARTUP, VERSION_V4, encode_frame, write_bytes, write_long_string,
+        write_string_map,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -461,12 +484,7 @@ mod tests {
         let _void = read_one_frame(&mut cr, &mut acc).await;
         let rows = read_one_frame(&mut cr, &mut acc).await;
         assert_eq!(rows.opcode, OP_RESULT);
-        let kind = i32::from_be_bytes([
-            rows.body[0],
-            rows.body[1],
-            rows.body[2],
-            rows.body[3],
-        ]);
+        let kind = i32::from_be_bytes([rows.body[0], rows.body[1], rows.body[2], rows.body[3]]);
         assert_eq!(kind, crate::frame::RESULT_ROWS);
 
         cw.write_all(&encode_frame(

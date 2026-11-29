@@ -14,17 +14,22 @@ pub mod error;
 pub mod ident;
 pub mod l0;
 pub mod schema;
+pub mod timeseries_inventory;
 pub mod validate;
 pub mod vector_inventory;
 
 pub use ack::{AckKind, WriteAck};
+pub use canonical::{
+    CANONICAL_ENVELOPE_KEYS, CanonicalKind, VECTOR_CANONICAL_KINDS, vector_accepts_version,
+    vector_canonical_kind,
+};
 pub use catalog::{
     Catalog, ContainerCatalog, DurableCreateHook, DurablePutHook, TypeCatalog, WriteInterceptorHook,
 };
 pub use cdc::{CdcCatalog, CdcEvent, CdcOp, CdcStream, CdcStreamSummary};
 pub use composition::{
-    Composition, CompositionCatalog, CompositionKind, CompositionMember, PlanetaryPlacement,
-    L4_COMPOSITIONS,
+    Composition, CompositionCatalog, CompositionKind, CompositionMember, L4_COMPOSITIONS,
+    PlanetaryPlacement,
 };
 pub use definition::{
     ContainerDefinition, EncryptionAlgorithm, EncryptionDeclaration, EncryptionScope,
@@ -32,30 +37,31 @@ pub use definition::{
 };
 pub use descriptor::{
     AnnDescriptor, CostClass, Kind, Level, OpKind, OperationSpec, Ordering, ProductVersion,
-    TypeDescriptor, VECTOR_OPERATIONS, VECTOR_OPERATION_SPECS, vector_operation_spec,
+    TypeDescriptor, VECTOR_OPERATION_SPECS, VECTOR_OPERATIONS, vector_operation_spec,
 };
 pub use error::TypeError;
-pub use ident::{new_container_id, ContainerId, ContainerName, NamespaceName};
+pub use ident::{ContainerId, ContainerName, NamespaceName, new_container_id};
 pub use l0::{
-    HyperLogLog, L0Catalog, L0Container, L0ContainerSummary, L0CreateRequest, L0_CREATABLE,
-    L0_NOT_CREATABLE,
+    HyperLogLog, L0_CREATABLE, L0_NOT_CREATABLE, L0Catalog, L0Container, L0ContainerSummary,
+    L0CreateRequest, hll_hash64,
 };
 pub use schema::{
-    ContainerSchema, Field, ScoreOrder, ValueDomain, VectorDatatype, VectorMetric,
-    VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, validate_vector_field,
+    ContainerSchema, Field, ScoreOrder, VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, ValueDomain,
+    VectorDatatype, VectorMetric, validate_vector_field,
 };
-pub use canonical::{
-    vector_accepts_version, vector_canonical_kind, CanonicalKind, CANONICAL_ENVELOPE_KEYS,
-    VECTOR_CANONICAL_KINDS,
-};
-pub use vector_inventory::{
-    VectorRegistry, VECTOR_COLLECTION_TYPE, VECTOR_DATATYPES, VECTOR_METRICS,
-    VECTOR_OPTIMIZER_KNOBS, VECTOR_PAYLOAD_INDEX_KINDS, VECTOR_QUANTIZATION_MODES,
-    VECTOR_QUERY_OPERATIONS, VECTOR_SEARCH_TYPE,
+pub use timeseries_inventory::{
+    MERGETREE_TYPE, TIMESERIES_OPERATIONS, TIMESERIES_SEGMENT_OPERATIONS, TIMESERIES_SEGMENT_TYPE,
+    TIMESERIES_TYPE, mergetree_descriptor, timeseries_descriptor, timeseries_descriptors,
+    timeseries_segment_descriptor,
 };
 pub use validate::{
     refuse_inplace_codec_rewrite, refuse_inplace_key_rewrite, refuse_inplace_reencode_existing,
     validate_definition, validate_schema_alter,
+};
+pub use vector_inventory::{
+    VECTOR_COLLECTION_TYPE, VECTOR_DATATYPES, VECTOR_METRICS, VECTOR_OPTIMIZER_KNOBS,
+    VECTOR_PAYLOAD_INDEX_KINDS, VECTOR_QUANTIZATION_MODES, VECTOR_QUERY_OPERATIONS,
+    VECTOR_SEARCH_TYPE, VectorRegistry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,6 +74,9 @@ pub enum L3Model {
     /// Complete-product vector collection (`020`). L2 abstraction whose content
     /// model is the `vector_search` L3 storage model. Not first-binary.
     VectorCollection,
+    /// Complete-product time-series model (`021`). One engine behind both the
+    /// `timeseries` and `timeseries_segment` declared names. Not first-binary.
+    TimeSeries,
 }
 
 impl L3Model {
@@ -78,6 +87,7 @@ impl L3Model {
             Self::DocumentStore => "document_store",
             Self::ObjectCollection => "object_collection",
             Self::VectorCollection => "vector_collection",
+            Self::TimeSeries => "timeseries",
         }
     }
 
@@ -88,16 +98,20 @@ impl L3Model {
             Self::DocumentStore => "Document Store",
             Self::ObjectCollection => "Object Collection",
             Self::VectorCollection => "Vector Collection",
+            Self::TimeSeries => "Time Series",
         }
     }
 
     pub fn schema_required(self) -> bool {
-        matches!(self, Self::RelationalTable)
+        matches!(self, Self::RelationalTable | Self::TimeSeries)
     }
 
     /// FR-006: Relational Table / Document Store true; K/V Store false.
     pub fn snapshot_capable(self) -> bool {
-        matches!(self, Self::RelationalTable | Self::DocumentStore)
+        matches!(
+            self,
+            Self::RelationalTable | Self::DocumentStore | Self::TimeSeries
+        )
     }
 
     pub fn first_binary_creatable() -> &'static [L3Model] {
@@ -111,6 +125,12 @@ impl L3Model {
             "document_store" | "Document Store" => Some(Self::DocumentStore),
             "object_collection" | "Object Collection" => Some(Self::ObjectCollection),
             "vector_collection" | "Vector Collection" => Some(Self::VectorCollection),
+            // One variant for the two declared time-series names (`021`
+            // type-registration §2); the declared `type_name` stays on the
+            // container, so the distinction is not lost.
+            "timeseries" | "Time Series" | "timeseries_segment" | "Time Series Segment" => {
+                Some(Self::TimeSeries)
+            }
             _ => None,
         }
     }
@@ -192,6 +212,23 @@ mod tests {
         assert!(!d.snapshot_capable);
         let r = TypeDescriptor::l3_model("relational_table", "Relational Table", true);
         assert!(r.snapshot_capable);
+    }
+
+    #[test]
+    fn timeseries_model_parses_both_names_and_stays_out_of_first_binary() {
+        // One variant for the two declared names (`021` type-registration §2).
+        assert_eq!(L3Model::parse("timeseries"), Some(L3Model::TimeSeries));
+        assert_eq!(
+            L3Model::parse("timeseries_segment"),
+            Some(L3Model::TimeSeries)
+        );
+        assert_eq!(L3Model::parse("Time Series"), Some(L3Model::TimeSeries));
+        assert!(L3Model::TimeSeries.schema_required());
+        assert!(L3Model::TimeSeries.snapshot_capable());
+        assert!(!L3Model::TimeSeries.multi_active_allowed());
+        // The first-binary creatable set is unchanged.
+        assert_eq!(L3Model::first_binary_creatable().len(), 3);
+        assert!(!L3Model::first_binary_creatable().contains(&L3Model::TimeSeries));
     }
 
     #[test]

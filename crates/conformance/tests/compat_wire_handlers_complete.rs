@@ -862,6 +862,7 @@ async fn spawn_s3_tcp(handler: S3Handler, cancel: CancellationToken) -> std::net
                         multipart_max_parts: handler.multipart_max_parts,
                         credentials: Arc::clone(&handler.credentials),
                         multipart_registry: Arc::clone(&handler.multipart_registry),
+                        timeseries: handler.timeseries.clone(),
                     };
                     let c = cancel.child_token();
                     tokio::spawn(async move { h.serve(sock, c).await });

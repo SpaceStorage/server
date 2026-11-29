@@ -8,18 +8,17 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use spacestorage_compat::{DialectProfile, LimitServices};
-use spacestorage_protocol_core::{default_timeout, peek_signature, ProtocolFamily};
+use spacestorage_protocol_core::{ProtocolFamily, default_timeout, peek_signature};
+use spacestorage_query::SharedTimeseriesOps;
 use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{
-    authenticate, new_nonce, unauthorized_http, AuthError, WebDavCredentialStore,
-};
-use crate::dispatch::{dispatch, SessionState, WebDavBody, WebDavReply, WebDavRequest};
+use crate::auth::{AuthError, WebDavCredentialStore, authenticate, new_nonce, unauthorized_http};
+use crate::dispatch::{SessionState, WebDavBody, WebDavReply, WebDavRequest, dispatch};
 use crate::router::Route;
-use crate::stream::{PutStream, StagedPut, CHUNK_WINDOW};
+use crate::stream::{CHUNK_WINDOW, PutStream, StagedPut};
 use spacestorage_handler_s3::object_layer;
 use spacestorage_query::{QueryOptions, Sourced};
 
@@ -79,6 +78,9 @@ pub struct WebDavHandler {
     /// 022 T067: the shared typed-engine capability `REPORT` type ops dispatch
     /// through. `None` keeps the vector seam unwired → an honest `501`.
     pub vector: Option<SharedVectorCapability>,
+    /// `021` T180: the one shared time-series handle every dialect addresses.
+    /// `None` keeps the seam unwired (an honest refusal, never a silent success).
+    pub timeseries: Option<SharedTimeseriesOps>,
 }
 
 impl WebDavHandler {
@@ -86,7 +88,10 @@ impl WebDavHandler {
         Self::with_limits(catalog, LimitServices::built_in())
     }
 
-    pub fn with_limits(catalog: Arc<RwLock<ContainerCatalog>>, limit_services: LimitServices) -> Self {
+    pub fn with_limits(
+        catalog: Arc<RwLock<ContainerCatalog>>,
+        limit_services: LimitServices,
+    ) -> Self {
         Self {
             catalog,
             profile: DialectProfile::HandlersComplete,
@@ -96,7 +101,19 @@ impl WebDavHandler {
             protocol: WebDavProtocol::default(),
             credentials: WebDavCredentialStore::with_demo_default(),
             vector: None,
+            timeseries: None,
         }
+    }
+
+    /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
+    pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
+        self.timeseries = Some(timeseries);
+        self
+    }
+
+    /// The wired time-series handle, or `None` when the seam is unwired.
+    pub fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
+        self.timeseries.as_ref()
     }
 
     /// 022 T067: wire the shared typed-engine capability used by `REPORT` type
@@ -129,16 +146,15 @@ impl WebDavHandler {
     {
         let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let peeked = match peek_signature(&mut reader, ProtocolFamily::WebDav, default_timeout())
-            .await
-        {
-            Ok(buf) => buf,
-            Err((_, refusal)) => {
-                let _ = writer.write_all(&refusal.body).await;
-                let _ = writer.shutdown().await;
-                return;
-            }
-        };
+        let peeked =
+            match peek_signature(&mut reader, ProtocolFamily::WebDav, default_timeout()).await {
+                Ok(buf) => buf,
+                Err((_, refusal)) => {
+                    let _ = writer.write_all(&refusal.body).await;
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+            };
 
         let mut conn = Conn {
             pending: peeked,
@@ -403,10 +419,7 @@ impl<R: AsyncRead + Unpin> Conn<R> {
                 return Ok(String::from_utf8_lossy(&raw[..i]).into_owned());
             }
             if !self.read_more().await? {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "eof in line",
-                ));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in line"));
             }
             if self.pending.len() > MAX_HEAD {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
@@ -485,10 +498,7 @@ fn parse_head(raw: &[u8]) -> io::Result<RequestHead> {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
-            headers.push((
-                name.trim().to_ascii_lowercase(),
-                value.trim().to_string(),
-            ));
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
     }
     Ok(RequestHead {
@@ -513,9 +523,9 @@ fn content_length(head: &RequestHead) -> Option<u64> {
 }
 
 fn expects_continue(head: &RequestHead) -> bool {
-    head.headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue")
-    })
+    head.headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
 }
 
 /// Read a request body into RAM (bounded by `Content-Length` or chunked framing).
@@ -948,7 +958,7 @@ mod tests {
     use crate::auth::{DEMO_PASS, DEMO_USER, digest_response};
     use spacestorage_protocol_core::MismatchRefusal;
     use std::sync::RwLock;
-    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     /// The default `protocols.webdav.realm` (never the directive-name literal).
     const REALM: &str = "SpaceStorage";
@@ -1166,21 +1176,18 @@ mod tests {
         let nc = "00000001";
         let cnonce = "client";
         let response = digest_response(
-            DEMO_USER,
-            DEMO_PASS,
-            REALM,
-            "GET",
-            "/x",
-            &nonce,
-            nc,
-            cnonce,
-            "auth",
+            DEMO_USER, DEMO_PASS, REALM, "GET", "/x", &nonce, nc, cnonce, "auth",
         );
         let digest = format!(
             r#"Digest username="{DEMO_USER}", realm="{REALM}", nonce="{nonce}", uri="/x", response="{response}", qop=auth, nc={nc}, cnonce="{cnonce}""#
         );
         client
-            .write_all(&http_request("GET", "/x", &[("Authorization", &digest)], b""))
+            .write_all(&http_request(
+                "GET",
+                "/x",
+                &[("Authorization", &digest)],
+                b"",
+            ))
             .await
             .unwrap();
         let n = client.read(&mut buf).await.unwrap();

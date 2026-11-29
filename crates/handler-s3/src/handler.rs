@@ -9,6 +9,7 @@ use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{
     ProtocolFamily, default_timeout, parse_http_request_line, peek_signature, split_target,
 };
+use spacestorage_query::SharedTimeseriesOps;
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,9 @@ pub struct S3Handler {
     pub multipart_max_parts: u32,
     pub credentials: Arc<CredentialStore>,
     pub multipart_registry: Arc<RwLock<crate::multipart::MultipartRegistry>>,
+    /// `021` T180: the one shared time-series handle every dialect addresses.
+    /// `None` keeps the seam unwired (an honest refusal, never a silent success).
+    pub timeseries: Option<SharedTimeseriesOps>,
 }
 
 impl S3Handler {
@@ -67,7 +71,19 @@ impl S3Handler {
             multipart_registry: Arc::new(RwLock::new(
                 crate::multipart::MultipartRegistry::default(),
             )),
+            timeseries: None,
         }
+    }
+
+    /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
+    pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
+        self.timeseries = Some(timeseries);
+        self
+    }
+
+    /// The wired time-series handle, or `None` when the seam is unwired.
+    pub fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
+        self.timeseries.as_ref()
     }
 
     pub fn with_protocol_config(
@@ -2156,6 +2172,7 @@ mod tests {
                         multipart_max_parts: handler.multipart_max_parts,
                         credentials: Arc::clone(&handler.credentials),
                         multipart_registry: Arc::clone(&handler.multipart_registry),
+                        timeseries: handler.timeseries.clone(),
                     };
                         let c = cancel.child_token();
                         tokio::spawn(async move { h.serve(sock, c).await });

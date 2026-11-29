@@ -28,13 +28,19 @@ pub mod engines;
 
 pub use admission::{AdmissionController, AdmissionLimits, AdmissionToken};
 pub use cancel::CancelToken;
-pub use capability::{SharedVectorCapability, VectorCapability};
+pub use capability::{
+    SharedTimeseriesCapability, SharedTimeseriesOps, SharedVectorCapability, TimeseriesCapability,
+    TimeseriesOps, VectorCapability,
+};
 pub use catalog_exec::{QueryResult, SharedCatalog, ensure_container, object_put, object_scan};
 pub use engine::{PlannerEngine, QueryEngine, lower_sql};
 pub use error::{ExecError, PartUnavailable};
 pub use local::LocalEngine;
 pub use options::{Concurrency, IsolationLevel, QueryOptions, Sourced};
-pub use planner::{EngineKind, LogicalPlan, PhysicalPlan, Task, VectorOpMeta, vector_op_meta};
+pub use planner::{
+    EngineKind, LogicalPlan, PhysicalPlan, Task, TimeSeriesPrune, VectorOpMeta, prune_partitions,
+    timeseries_engine_kind, vector_op_meta,
+};
 pub use record::{ExecutionRecord, ExecutionStage};
 pub use request::{AggFn, CopyFormat, JoinKind, LogicalRequest};
 pub use subscribe::{JobRegistry, JobState, SharedJobRegistry, Subscription};

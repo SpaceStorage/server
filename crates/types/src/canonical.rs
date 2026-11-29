@@ -21,6 +21,18 @@ pub struct CanonicalKind {
     pub accepted_versions: &'static [u32],
 }
 
+impl CanonicalKind {
+    /// Whether `version` is still read on input (`021` FR-004).
+    pub fn accepts_on_input(self, version: u32) -> bool {
+        self.accepted_versions.contains(&version)
+    }
+
+    /// The version this build emits on output.
+    pub fn emits(self) -> u32 {
+        self.current_version
+    }
+}
+
 /// The six vector canonical kinds (all version 1). See
 /// `contracts/type-registration.md` §4.
 pub const VECTOR_CANONICAL_KINDS: &[CanonicalKind] = &[

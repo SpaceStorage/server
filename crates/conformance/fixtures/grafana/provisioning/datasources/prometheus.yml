@@ -1,0 +1,16 @@
+# Grafana datasource provisioning for the SpaceStorage Prometheus entrypoint
+# (021 T098; FR-070/SC-009). This is the file Grafana's own provisioning path
+# consumes (`provisioning/datasources/*.yaml`); the conformance test replays the
+# request sequence a panel issues with exactly these settings.
+apiVersion: 1
+
+datasources:
+  - name: SpaceStorage Prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+      httpMethod: POST

@@ -59,10 +59,21 @@ tempfile = { workspace = true }
 bytes = { workspace = true }
 
 [dev-dependencies]
+regex = { workspace = true }
 spacestorage-release-profile = { path = "../release-profile" }
 spacestorage-types = { path = "../types" }
 # 020 vector engine: the in-process engine used by the `vector_*` conformance suite.
 spacestorage-vector = { path = "../vector" }
+# 021 time-series engine: plain (never feature-gated, never `optional`) dev-deps,
+# following the `spacestorage-vector` precedent. `FirstBinary` does not link them;
+# `ts_extension_isolation`/`first_binary` assert the isolation (FR-075/FR-110; R22).
+spacestorage-timeseries = { path = "../timeseries" }
+# 021 T190: the `012` durable-accept seam is what makes a replica's ACK
+# crash-durable, so the multi-node gate drives the real source log rather than a
+# stand-in for durability.
+spacestorage-replication = { path = "../replication" }
+spacestorage-codec = { path = "../codec" }
+spacestorage-handler-prometheus = { path = "../handler-prometheus" }
 # `017` stock Redis client for the complete-product dialect conformance suite (R14).
 redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
 # `017` US3: `StreamExt` for the stock `PubSub::on_message()` stream.

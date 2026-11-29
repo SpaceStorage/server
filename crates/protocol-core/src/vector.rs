@@ -7,7 +7,7 @@
 //! provides the dialect-cannot-express refusal naming the dialect and the
 //! unsupported element (FR-132) — never a silent downgrade.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The typed vector operation a dialect `TypeOp` lowers to
 /// (`contracts/typeop-generic.md` §2).
@@ -222,6 +222,24 @@ impl DialectElementRefusal {
             self.dialect, self.element
         )
     }
+
+    /// The `021` taxonomy name of this refusal (`FR-074`): a dialect element with
+    /// no engine expression is always `DialectUnsupported { dialect, element }`.
+    pub fn taxonomy_name(&self) -> &'static str {
+        "dialect_unsupported"
+    }
+
+    /// The structured naming form `dialect_unsupported: dialect=… element=…`,
+    /// which is the rendering `spacestorage_timeseries::TimeseriesError::DialectUnsupported`
+    /// uses, so a dialect reply and an engine refusal read the same.
+    pub fn taxonomy_message(&self) -> String {
+        format!(
+            "{}: dialect={} element={}",
+            self.taxonomy_name(),
+            self.dialect,
+            self.element
+        )
+    }
 }
 
 impl std::fmt::Display for DialectElementRefusal {
@@ -239,7 +257,10 @@ mod tests {
     #[test]
     fn parses_every_typed_op_and_aliases() {
         assert_eq!(VectorTypeOp::from_op("KNN"), Some(VectorTypeOp::Knn));
-        assert_eq!(VectorTypeOp::from_op("nearest"), Some(VectorTypeOp::Nearest));
+        assert_eq!(
+            VectorTypeOp::from_op("nearest"),
+            Some(VectorTypeOp::Nearest)
+        );
         assert_eq!(
             VectorTypeOp::from_op("filtered_knn"),
             Some(VectorTypeOp::FilteredKnn)

@@ -1452,6 +1452,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "maplit"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2264,6 +2273,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2415,6 +2433,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 
 [[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2529,6 +2553,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "spacestorage-codec"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "lz4_flex",
+ "ruzstd",
+ "snap",
+ "structured-zstd",
+ "thiserror",
+]
+
+[[package]]
 name = "spacestorage-compat"
 version = "0.1.0"
 dependencies = [
@@ -2562,12 +2598,14 @@ dependencies = [
  "openraft",
  "parking_lot",
  "redis",
+ "regex",
  "serde_json",
  "sha2",
  "spacestorage-admin-proto",
  "spacestorage-admin-ui",
  "spacestorage-authz",
  "spacestorage-backup",
+ "spacestorage-codec",
  "spacestorage-compat",
  "spacestorage-config",
  "spacestorage-conformance",
@@ -2577,6 +2615,7 @@ dependencies = [
  "spacestorage-handler-clickhouse",
  "spacestorage-handler-elasticsearch",
  "spacestorage-handler-postgresql",
+ "spacestorage-handler-prometheus",
  "spacestorage-handler-redis",
  "spacestorage-handler-s3",
  "spacestorage-handler-webdav",
@@ -2590,8 +2629,10 @@ dependencies = [
  "spacestorage-protocol-core",
  "spacestorage-query",
  "spacestorage-release-profile",
+ "spacestorage-replication",
  "spacestorage-storage",
  "spacestorage-tenancy",
+ "spacestorage-timeseries",
  "spacestorage-types",
  "spacestorage-vector",
  "tempfile",
@@ -2671,6 +2712,7 @@ name = "spacestorage-handler-clickhouse"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "serde_json",
  "spacestorage-authz",
  "spacestorage-compat",
  "spacestorage-protocol-core",
@@ -2722,6 +2764,28 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "spacestorage-handler-prometheus"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "serde_json",
+ "spacestorage-authz",
+ "spacestorage-codec",
+ "spacestorage-compat",
+ "spacestorage-observability",
+ "spacestorage-protocol-core",
+ "spacestorage-query",
+ "spacestorage-timeseries",
+ "spacestorage-types",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2901,6 +2965,7 @@ dependencies = [
  "spacestorage-handler-clickhouse",
  "spacestorage-handler-elasticsearch",
  "spacestorage-handler-postgresql",
+ "spacestorage-handler-prometheus",
  "spacestorage-handler-redis",
  "spacestorage-handler-s3",
  "spacestorage-handler-webdav",
@@ -2915,6 +2980,7 @@ dependencies = [
  "spacestorage-replication",
  "spacestorage-storage",
  "spacestorage-tenancy",
+ "spacestorage-timeseries",
  "spacestorage-types",
  "spacestorage-vector",
  "subtle",
@@ -3061,6 +3127,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "spacestorage-timeseries"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "bytes",
+ "parking_lot",
+ "proptest",
+ "rand 0.8.8",
+ "regex",
+ "roaring",
+ "serde",
+ "serde_json",
+ "spacestorage-clocks",
+ "spacestorage-codec",
+ "spacestorage-compat",
+ "spacestorage-crypto",
+ "spacestorage-internode",
+ "spacestorage-observability",
+ "spacestorage-placement",
+ "spacestorage-protocol-core",
+ "spacestorage-query",
+ "spacestorage-replication",
+ "spacestorage-storage",
+ "spacestorage-types",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "spacestorage-types"
 version = "0.1.0"
 dependencies = [
@@ -3136,6 +3235,16 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "structured-zstd"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5541de742174ab5d5309a27acc720e231c4194ebb4a83e3671aaeb8736caad06"
+dependencies = [
+ "libc",
+ "twox-hash",
+]
 
 [[package]]
 name = "subtle"
@@ -3431,6 +3540,12 @@ dependencies = [
  "tracing-log",
  "tracing-serde",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

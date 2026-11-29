@@ -1,8 +1,822 @@
-//! Minimal SQL → dispatch mapping for ClickHouse smoke.
+//! ClickHouse MergeTree SQL → engine lowering (`021` T176; FR-072/FR-074;
+//! `contracts/clickhouse-mapping.md`).
+//!
+//! Only the time-series subset is parsed here; every other statement keeps the
+//! historical `execute_sql` path unchanged (`FR-075`). The subset is:
+//!
+//! ```sql
+//! CREATE TABLE metrics (series String, ts DateTime64(3), value Float64)
+//!   ENGINE = MergeTree() PARTITION BY toYYYYMMDD(ts) ORDER BY (series, ts)
+//!   TTL ts + INTERVAL 30 DAY DELETE
+//! INSERT INTO metrics (series, ts, value) VALUES ('{"__name__":"cpu"}', 1000, 2.5)
+//! SELECT series, ts, value FROM metrics WHERE ts BETWEEN 1000 AND 1999
+//! SELECT count(value) FROM metrics WHERE ts BETWEEN 0 AND 59999
+//!   GROUP BY series, toStartOfInterval(ts, INTERVAL 1 MINUTE)
+//! ```
+//!
+//! A construct with no engine expression is refused as
+//! `DialectUnsupported { dialect: "clickhouse", element }` (`FR-074`) — never a
+//! silently dropped clause.
 
-use crate::dispatch::{dispatch, ClickHouseReply, SessionState};
+use std::collections::BTreeMap;
 
-/// Map a SQL string to dispatch; returns None if empty.
+use spacestorage_protocol_core::DialectElementRefusal;
+
+/// The dialect name every refusal in this module carries.
+pub const DIALECT: &str = "clickhouse";
+
+/// A declared aggregate of the ClickHouse time-series subset
+/// (`contracts/clickhouse-mapping.md` §2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChAggregate {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Stddev,
+    Stdvar,
+    Quantile(f64),
+}
+
+impl ChAggregate {
+    /// The engine `aggregate_window` `fn` value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Sum => "sum",
+            Self::Avg => "avg",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Stddev => "stddev",
+            Self::Stdvar => "stdvar",
+            Self::Quantile(_) => "quantile",
+        }
+    }
+
+    pub fn parse(expression: &str) -> Result<Self, DialectElementRefusal> {
+        let text = expression.trim();
+        let (name, argument) = match text.split_once('(') {
+            Some((name, rest)) => (name.trim(), Some(rest.trim_end_matches(')').trim())),
+            None => (text, None),
+        };
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "count" => Ok(Self::Count),
+            "sum" => Ok(Self::Sum),
+            "avg" => Ok(Self::Avg),
+            "min" => Ok(Self::Min),
+            "max" => Ok(Self::Max),
+            "stddevpop" | "stddevsamp" => Ok(Self::Stddev),
+            "varpop" | "varsamp" | "stdvar" => Ok(Self::Stdvar),
+            "quantile" => {
+                let q = argument
+                    .unwrap_or_default()
+                    .split(',')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|q| (0.0..=1.0).contains(q))
+                    .ok_or_else(|| {
+                        refuse(format!("aggregation `{text}` (quantile needs 0 <= q <= 1)"))
+                    })?;
+                Ok(Self::Quantile(q))
+            }
+            _ => Err(refuse(format!(
+                "aggregation `{text}` (the declared ClickHouse set is count, sum, avg, min, max, \
+                 quantile, stddevPop, stddevSamp)"
+            ))),
+        }
+    }
+}
+
+/// A parsed ClickHouse time-series statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChStatement {
+    /// `CREATE TABLE … ENGINE = MergeTree() …` → one `timeseries` container with
+    /// the `mergetree` layout.
+    CreateTable {
+        table: String,
+        partition_by: Option<String>,
+        ttl_days: Option<i64>,
+    },
+    /// `INSERT INTO … VALUES (…)` → `append` through the shared choke point.
+    Insert {
+        table: String,
+        rows: Vec<(BTreeMap<String, String>, i64, f64)>,
+    },
+    /// `SELECT … WHERE ts BETWEEN …` → `range` / `aggregate_window`.
+    Select {
+        table: String,
+        labels: Option<BTreeMap<String, String>>,
+        from: i64,
+        to: i64,
+        aggregate: Option<ChAggregate>,
+        window_ms: Option<i64>,
+        group_by: Vec<String>,
+        limit: Option<u32>,
+    },
+}
+
+/// Name a refused construct (`FR-074`).
+fn refuse(element: impl Into<String>) -> DialectElementRefusal {
+    DialectElementRefusal::new(DIALECT, element)
+}
+
+/// Whether the statement mentions the `ts` column (the time-series shape).
+fn mentions_ts(upper: &str) -> bool {
+    upper.contains("TS ")
+        || upper.contains(" TS,")
+        || upper.contains("(TS")
+        || upper.contains("TS)")
+}
+
+/// `WORD` as a standalone token in an upper-cased statement.
+fn contains_word(upper: &str, word: &str) -> bool {
+    upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|token| token == word)
+}
+
+/// Refuse a construct with no engine expression (`contracts/clickhouse-mapping.md`
+/// §3). Returns `None` for the statements the `015`/`022` advice matrix owns
+/// (dictionary, materialized view, replicated engine), so their existing
+/// `compat_must_not` behaviour is untouched.
+pub fn refuse_inexpressible(sql: &str) -> Option<DialectElementRefusal> {
+    let upper = sql.to_ascii_uppercase();
+    if contains_word(&upper, "DICTGET") {
+        return Some(refuse(
+            "dictionary lookup (the engine has no dictionary source)",
+        ));
+    }
+    if upper.contains("DICTIONARY")
+        || upper.contains("MATERIALIZED VIEW")
+        || upper.contains("REPLICATED")
+    {
+        return None;
+    }
+    if upper.contains("ARRAY JOIN") {
+        return Some(refuse("ARRAY JOIN"));
+    }
+    if contains_word(&upper, "JOIN") {
+        return Some(refuse(
+            "JOIN across containers (the engine has no cross-container join)",
+        ));
+    }
+    if upper.contains("PREWHERE") {
+        return Some(refuse("PREWHERE (not expressible as a declared filter)"));
+    }
+    if contains_word(&upper, "SAMPLE") {
+        return Some(refuse(
+            "SAMPLE (the engine samples by index, not by SAMPLE clause)",
+        ));
+    }
+    if contains_word(&upper, "FINAL") {
+        return Some(refuse(
+            "FINAL (dedup is the container's declared policy, not FINAL)",
+        ));
+    }
+    if upper.contains(" OVER (") || upper.contains(" OVER(") {
+        return Some(refuse(
+            "window function (beyond the declared aggregate set)",
+        ));
+    }
+    let trimmed = upper.trim_start();
+    if trimmed.starts_with("ALTER")
+        && (contains_word(&upper, "UPDATE") || contains_word(&upper, "DELETE"))
+    {
+        return Some(refuse(
+            "ALTER … UPDATE/DELETE mutation (use the admin tombstone path)",
+        ));
+    }
+    if let Some(engine) = declared_engine(&upper) {
+        if engine != "MERGETREE" {
+            return Some(refuse(format!(
+                "engine {engine} (only plain MergeTree() is mapped)"
+            )));
+        }
+    }
+    None
+}
+
+/// The engine name after `ENGINE =`, upper-cased.
+fn declared_engine(upper: &str) -> Option<&str> {
+    let index = upper.find("ENGINE")?;
+    let rest = &upper[index + "ENGINE".len()..];
+    let eq = rest.find('=')?;
+    let after = rest[eq + 1..].trim_start();
+    let end = after
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(after.len());
+    let name = &after[..end];
+    (!name.is_empty()).then_some(name)
+}
+
+/// Parse a ClickHouse time-series statement.
+///
+/// `Ok(None)` means "not a time-series statement" — the generic path owns it.
+pub fn classify_timeseries(sql: &str) -> Result<Option<ChStatement>, DialectElementRefusal> {
+    if let Some(refusal) = refuse_inexpressible(sql) {
+        return Err(refusal);
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("CREATE TABLE") && upper.contains("MERGETREE") && mentions_ts(&upper) {
+        return parse_create_table(trimmed).map(Some);
+    }
+    if upper.starts_with("INSERT INTO") && mentions_ts(&upper) {
+        return parse_insert(trimmed).map(Some);
+    }
+    if upper.starts_with("SELECT") && mentions_ts(&upper) {
+        return parse_select(trimmed).map(Some);
+    }
+    Ok(None)
+}
+
+fn parse_create_table(sql: &str) -> Result<ChStatement, DialectElementRefusal> {
+    let table = ident_after(sql, "CREATE TABLE")
+        .map(|table| strip_database(&table))
+        .ok_or_else(|| refuse("CREATE TABLE without a name"))?;
+    let upper = sql.to_ascii_uppercase();
+
+    let order = clause_body(sql, &upper, "ORDER BY")
+        .ok_or_else(|| refuse("CREATE TABLE without ORDER BY (series, ts)"))?;
+    let normalized: String = order.chars().filter(|c| !c.is_whitespace()).collect();
+    if normalized.to_ascii_lowercase() != "(series,ts)" {
+        return Err(refuse(format!(
+            "ORDER BY {order} (the part order is (series, ts))"
+        )));
+    }
+
+    let partition_by = match clause_body(sql, &upper, "PARTITION BY") {
+        Some(expression) => {
+            let expression: String = expression.chars().filter(|c| !c.is_whitespace()).collect();
+            let lower = expression.to_ascii_lowercase();
+            let supported = [
+                "toyyyymmdd(ts)",
+                "toyyyymm(ts)",
+                "tostartofday(ts)",
+                "tostartofmonth(ts)",
+            ];
+            if !supported.contains(&lower.as_str()) {
+                return Err(refuse(format!(
+                    "PARTITION BY {expression} (supported: toYYYYMMDD(ts), toYYYYMM(ts), \
+                     toStartOfDay(ts), toStartOfMonth(ts))"
+                )));
+            }
+            Some(expression)
+        }
+        None => None,
+    };
+
+    let ttl_days = match ttl_clause(sql) {
+        Ok(days) => days,
+        Err(refusal) => return Err(refusal),
+    };
+
+    Ok(ChStatement::CreateTable {
+        table,
+        partition_by,
+        ttl_days,
+    })
+}
+
+/// `TTL ts + INTERVAL n DAY DELETE` → the declared retention in days.
+fn ttl_clause(sql: &str) -> Result<Option<i64>, DialectElementRefusal> {
+    let upper = sql.to_ascii_uppercase();
+    let Some(index) = upper.find(" TTL ") else {
+        return Ok(None);
+    };
+    let rest = &sql[index + " TTL ".len()..];
+    let upper_rest = rest.to_ascii_uppercase();
+    let Some(interval) = upper_rest.find("INTERVAL ") else {
+        return Err(refuse(format!(
+            "TTL `{}` (TTL ts + INTERVAL n DAY DELETE)",
+            rest.trim()
+        )));
+    };
+    let after = rest[interval + "INTERVAL ".len()..].trim_start();
+    let mut parts = after.split_whitespace();
+    let amount: i64 = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| refuse(format!("TTL interval `{}`", after.trim())))?;
+    let unit = parts.next().unwrap_or_default().to_ascii_uppercase();
+    if unit != "DAY" {
+        return Err(refuse(format!(
+            "TTL unit `{unit}` (only INTERVAL n DAY DELETE is mapped)"
+        )));
+    }
+    if !upper_rest[interval..].contains("DELETE") {
+        return Err(refuse("TTL without DELETE (expiry must be declared)"));
+    }
+    Ok(Some(amount))
+}
+
+fn parse_insert(sql: &str) -> Result<ChStatement, DialectElementRefusal> {
+    let table = ident_after(sql, "INSERT INTO")
+        .map(|table| strip_database(&table))
+        .ok_or_else(|| refuse("INSERT without a table"))?;
+    let columns = list_after(sql, '(', ')')?;
+    let columns: Vec<String> = split_top_level(&columns, ',')
+        .into_iter()
+        .map(|column| column.trim().to_ascii_lowercase())
+        .collect();
+    let position = |name: &str| {
+        columns
+            .iter()
+            .position(|column| column == name)
+            .ok_or_else(|| refuse(format!("INSERT without a `{name}` column")))
+    };
+    let series_at = position("series")?;
+    let ts_at = position("ts")?;
+    let value_at = position("value")?;
+
+    let upper = sql.to_ascii_uppercase();
+    let values_index = upper
+        .find("VALUES")
+        .ok_or_else(|| refuse("INSERT without VALUES"))?;
+    let body = &sql[values_index + "VALUES".len()..];
+    let mut rows = Vec::new();
+    for tuple in split_top_level(body, ',').into_iter() {
+        let tuple = tuple.trim();
+        let Some(tuple) = tuple.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+            continue;
+        };
+        let values: Vec<&str> = split_top_level(tuple, ',')
+            .into_iter()
+            .map(str::trim)
+            .collect();
+        if values.len() != columns.len() {
+            return Err(refuse(format!(
+                "INSERT row with {} values for {} columns",
+                values.len(),
+                columns.len()
+            )));
+        }
+        let labels = parse_series(values[series_at])?;
+        let ts: i64 = values[ts_at]
+            .trim_matches('\'')
+            .parse()
+            .map_err(|_| refuse(format!("ts value `{}` (epoch milliseconds)", values[ts_at])))?;
+        let value: f64 = values[value_at]
+            .parse()
+            .map_err(|_| refuse(format!("value `{}` (a float)", values[value_at])))?;
+        rows.push((labels, ts, value));
+    }
+    if rows.is_empty() {
+        return Err(refuse("INSERT without a row"));
+    }
+    Ok(ChStatement::Insert { table, rows })
+}
+
+fn parse_select(sql: &str) -> Result<ChStatement, DialectElementRefusal> {
+    let upper = sql.to_ascii_uppercase();
+    let table = upper
+        .find(" FROM ")
+        .and_then(|index| first_ident(&sql[index + " FROM ".len()..]))
+        .map(|table| strip_database(&table))
+        .ok_or_else(|| refuse("SELECT without a table"))?;
+    let select_at = upper
+        .find("SELECT")
+        .ok_or_else(|| refuse("SELECT keyword"))?;
+    let from_at = upper
+        .find(" FROM ")
+        .ok_or_else(|| refuse("SELECT without FROM"))?;
+    let projection = sql[select_at + "SELECT".len()..from_at].trim();
+    let aggregate = aggregate_in(projection)?;
+
+    let where_text = sql[from_at..]
+        .split(|c: char| c == ';')
+        .next()
+        .unwrap_or_default();
+    let where_upper = where_text.to_ascii_uppercase();
+    let where_start = where_upper
+        .find(" WHERE ")
+        .map(|index| index + " WHERE ".len());
+    let end = [" GROUP BY ", " ORDER BY ", " LIMIT ", " FORMAT "]
+        .iter()
+        .filter_map(|marker| where_upper.find(marker))
+        .min()
+        .unwrap_or(where_text.len());
+    let clause = where_start
+        .map(|start| where_text[start..end].trim())
+        .ok_or_else(|| refuse("SELECT without WHERE (a ts range is required)"))?;
+
+    let (from, to) = parse_ts_range(clause)?;
+    let labels = parse_series_predicate(clause)?;
+
+    let group_by = group_by_labels(sql, &upper);
+    let window_ms = window_of(sql, &upper)?;
+
+    if let Some(order) = clause_body(sql, &upper, "ORDER BY") {
+        let normalized: String = order.chars().filter(|c| !c.is_whitespace()).collect();
+        if !normalized.eq_ignore_ascii_case("ts") && !normalized.eq_ignore_ascii_case("tsDESC") {
+            return Err(refuse(format!(
+                "ORDER BY {order} (a time-series read is ordered by ts)"
+            )));
+        }
+    }
+    let limit = clause_body(sql, &upper, "LIMIT").and_then(|body| {
+        body.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse::<u32>().ok())
+    });
+
+    Ok(ChStatement::Select {
+        table,
+        labels,
+        from,
+        to,
+        aggregate,
+        window_ms,
+        group_by,
+        limit,
+    })
+}
+
+/// One aggregate in the projection, or `None` for a raw row read.
+fn aggregate_in(projection: &str) -> Result<Option<ChAggregate>, DialectElementRefusal> {
+    let expressions: Vec<&str> = split_top_level(projection, ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|expression| !is_plain_column(expression))
+        .collect();
+    if expressions.len() > 1 {
+        return Err(refuse(format!(
+            "SELECT with {} aggregates (one aggregate per statement)",
+            expressions.len()
+        )));
+    }
+    match expressions.first() {
+        Some(expression) => ChAggregate::parse(expression).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn is_plain_column(expression: &str) -> bool {
+    let lower = expression.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "series" | "ts" | "value" | "*")
+}
+
+/// `WHERE ts BETWEEN a AND b` (or `ts >= a AND ts <= b`).
+fn parse_ts_range(clause: &str) -> Result<(i64, i64), DialectElementRefusal> {
+    let upper = clause.to_ascii_uppercase();
+    if let Some(index) = upper.find("TS BETWEEN ") {
+        let rest = &clause[index + "TS BETWEEN ".len()..];
+        let rest_upper = &upper[index + "TS BETWEEN ".len()..];
+        let and = rest_upper
+            .find(" AND ")
+            .ok_or_else(|| refuse("ts BETWEEN without AND"))?;
+        let from: i64 = rest[..and]
+            .trim()
+            .trim_matches('\'')
+            .parse()
+            .map_err(|_| refuse("ts BETWEEN lower bound (epoch milliseconds)"))?;
+        let to_text = rest[and + " AND ".len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches('\'');
+        let to: i64 = to_text
+            .parse()
+            .map_err(|_| refuse("ts BETWEEN upper bound (epoch milliseconds)"))?;
+        return Ok((from, to.saturating_add(1)));
+    }
+    // `ts >= a AND ts < b`, `ts >= a AND ts <= b`, `ts > a AND ts < b`.
+    let mut from = None;
+    let mut to = None;
+    for part in clause.split(" AND ") {
+        let part_upper = part.to_ascii_uppercase();
+        let trimmed = part.trim();
+        if !part_upper.contains("TS ") && !part_upper.starts_with("TS") {
+            continue;
+        }
+        let literal = trimmed
+            .split(|c: char| c == '<' || c == '>' || c == '=')
+            .nth(1)
+            .map(str::trim)
+            .unwrap_or_default()
+            .trim_matches('\'');
+        let Ok(value) = literal.parse::<i64>() else {
+            continue;
+        };
+        let operator: String = trimmed
+            .chars()
+            .skip_while(|c| !matches!(c, '<' | '>'))
+            .take_while(|c| matches!(c, '<' | '>' | '='))
+            .collect();
+        match operator.as_str() {
+            ">=" => from = Some(value),
+            ">" => from = Some(value.saturating_add(1)),
+            "<" => to = Some(value),
+            "<=" => to = Some(value.saturating_add(1)),
+            _ => {}
+        }
+    }
+    match (from, to) {
+        (Some(from), Some(to)) if to >= from => Ok((from, to)),
+        (Some(from), Some(to)) => Err(refuse(format!("ts range [{from}, {to}) is empty"))),
+        _ => Err(refuse(
+            "WHERE without a ts range (ts BETWEEN a AND b or ts >= a AND ts < b)",
+        )),
+    }
+}
+
+/// `series = '<json label object>'` from the `WHERE` clause.
+fn parse_series_predicate(
+    clause: &str,
+) -> Result<Option<BTreeMap<String, String>>, DialectElementRefusal> {
+    let upper = clause.to_ascii_uppercase();
+    let Some(index) = upper.find("SERIES") else {
+        return Ok(None);
+    };
+    let rest = clause[index + "SERIES".len()..].trim_start();
+    let rest = rest
+        .strip_prefix('=')
+        .ok_or_else(|| refuse("series predicate (only `series = '<labels>'` is mapped)"))?
+        .trim_start();
+    let literal = if let Some(stripped) = rest.strip_prefix('\'') {
+        let end = stripped
+            .find('\'')
+            .ok_or_else(|| refuse("series literal without a closing quote"))?;
+        &stripped[..end]
+    } else {
+        rest.split_whitespace().next().unwrap_or_default()
+    };
+    Ok(Some(parse_series(literal)?))
+}
+
+/// Parse the JSON label object (or `k=v` pairs) a `series` literal carries.
+fn parse_series(literal: &str) -> Result<BTreeMap<String, String>, DialectElementRefusal> {
+    let text = literal.trim();
+    let text = if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        &text[1..text.len() - 1]
+    } else {
+        text
+    };
+    let labels: BTreeMap<String, String> = if text.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
+            refuse(format!(
+                "series literal `{text}` (a JSON label object): {error}"
+            ))
+        })?;
+        value
+            .as_object()
+            .ok_or_else(|| refuse(format!("series literal `{text}` (a JSON label object)")))?
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_string()))
+            .collect()
+    } else {
+        let mut labels = BTreeMap::new();
+        for pair in text.split(',') {
+            if pair.trim().is_empty() {
+                continue;
+            }
+            let (name, value) = pair
+                .split_once('=')
+                .ok_or_else(|| refuse(format!("series pair `{pair}` (name=value)")))?;
+            labels.insert(name.trim().to_string(), value.trim().to_string());
+        }
+        labels
+    };
+    if !labels.contains_key("__name__") {
+        return Err(refuse(
+            "series identity without `__name__` (the metric name is part of the series identity)",
+        ));
+    }
+    Ok(labels)
+}
+
+/// The `GROUP BY` labels, ignoring the time-bucket expression.
+fn group_by_labels(sql: &str, upper: &str) -> Vec<String> {
+    let Some(body) = clause_body(sql, upper, "GROUP BY") else {
+        return Vec::new();
+    };
+    split_top_level(&body, ',')
+        .into_iter()
+        .map(str::trim)
+        .filter(|expression| {
+            let lower = expression.to_ascii_lowercase();
+            lower != "series"
+                && !lower.contains("ts")
+                && !lower.contains("startof")
+                && !lower.contains("date_trunc")
+        })
+        .map(|expression| expression.trim_matches('`').to_string())
+        .filter(|label| !label.is_empty())
+        .collect()
+}
+
+/// The bucket width a `toStartOfInterval`/`date_trunc` grouping declares.
+fn window_of(sql: &str, upper: &str) -> Result<Option<i64>, DialectElementRefusal> {
+    if let Some(index) = upper.find("TOSTARTOFINTERVAL") {
+        let rest = &upper[index..];
+        let Some(interval) = rest.find("INTERVAL ") else {
+            return Err(refuse("toStartOfInterval without INTERVAL n UNIT"));
+        };
+        let after = &rest[interval + "INTERVAL ".len()..];
+        let mut parts = after.split_whitespace();
+        let amount: i64 = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| refuse("toStartOfInterval amount"))?;
+        let unit = parts
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(')')
+            .trim_end_matches(',');
+        let unit_ms = match unit {
+            "SECOND" => 1_000,
+            "MINUTE" => 60_000,
+            "HOUR" => 3_600_000,
+            "DAY" => 86_400_000,
+            other => {
+                return Err(refuse(format!(
+                    "toStartOfInterval unit `{other}` (SECOND/MINUTE/HOUR/DAY)"
+                )));
+            }
+        };
+        return Ok(Some(amount * unit_ms));
+    }
+    if let Some(index) = upper.find("DATE_TRUNC") {
+        let rest = &sql[index..];
+        let open = rest
+            .find('(')
+            .ok_or_else(|| refuse("date_trunc without an argument"))?;
+        let unit = rest[open + 1..]
+            .trim_start()
+            .trim_start_matches('\'')
+            .split('\'')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let unit_ms = match unit.as_str() {
+            "SECOND" => 1_000,
+            "MINUTE" => 60_000,
+            "HOUR" => 3_600_000,
+            "DAY" => 86_400_000,
+            other => {
+                return Err(refuse(format!(
+                    "date_trunc unit `{other}` (second/minute/hour/day)"
+                )));
+            }
+        };
+        return Ok(Some(unit_ms));
+    }
+    // A GROUP BY without an explicit bucket is refused rather than guessed.
+    if upper.contains("GROUP BY") {
+        return Err(refuse(
+            "GROUP BY without a ts bucket (toStartOfInterval(ts, INTERVAL n UNIT) or date_trunc)",
+        ));
+    }
+    Ok(None)
+}
+
+/// The body of `keyword …` up to the next clause keyword.
+fn clause_body(sql: &str, upper: &str, keyword: &str) -> Option<String> {
+    let index = upper.find(keyword)?;
+    let start = index + keyword.len();
+    let rest_upper = &upper[start..];
+    let end = [
+        " GROUP BY ",
+        " ORDER BY ",
+        " LIMIT ",
+        " FORMAT ",
+        " TTL ",
+        " SETTINGS ",
+    ]
+    .iter()
+    .filter_map(|marker| rest_upper.find(marker))
+    .min()
+    .unwrap_or(rest_upper.len());
+    let body = sql[start..start + end].trim();
+    (!body.is_empty()).then(|| body.to_string())
+}
+
+fn ident_after(sql: &str, prefix: &str) -> Option<String> {
+    let upper = sql.to_ascii_uppercase();
+    let start = upper.find(prefix)? + prefix.len();
+    first_ident(&sql[start..])
+}
+
+fn first_ident(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    if text.starts_with('`') || text.starts_with('"') {
+        let quote = text.chars().next()?;
+        let end = text[1..].find(quote)? + 1;
+        return Some(text[1..end].to_string());
+    }
+    let end = text
+        .find(|c: char| c.is_whitespace() || c == '(' || c == ';' || c == ',')
+        .unwrap_or(text.len());
+    Some(text[..end].to_string())
+}
+
+fn strip_database(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or(name).trim().to_string()
+}
+
+fn list_after(sql: &str, open: char, close: char) -> Result<String, DialectElementRefusal> {
+    let start = sql
+        .find(open)
+        .ok_or_else(|| refuse(format!("statement without `{open}`")))?;
+    let end = matching(sql, start, open, close)
+        .ok_or_else(|| refuse(format!("statement with an unclosed `{open}`")))?;
+    Ok(sql[start + 1..end].to_string())
+}
+
+fn matching(text: &str, open_at: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    for (offset, character) in text[open_at..].char_indices() {
+        match in_quote {
+            Some(quote) => {
+                if character == quote {
+                    in_quote = None;
+                }
+            }
+            None => match character {
+                '\'' | '"' => in_quote = Some(character),
+                c if c == open => depth += 1,
+                c if c == close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(open_at + offset);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let mut start = 0usize;
+    for (offset, character) in text.char_indices() {
+        match in_quote {
+            Some(quote) => {
+                if character == quote {
+                    in_quote = None;
+                }
+            }
+            None => match character {
+                '\'' | '"' => in_quote = Some(character),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c == separator && depth == 0 => {
+                    parts.push(&text[start..offset]);
+                    start = offset + character.len_utf8();
+                }
+                _ => {}
+            },
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// One SQL entry point for the handlers (`021` T176): the time-series subset is
+/// parsed and lowered, every other statement keeps the historical path.
+pub async fn execute_sql_async(session: &mut SessionState, sql: &str) -> ClickHouseReply {
+    match classify_timeseries(sql) {
+        Err(refusal) => crate::timeseries::refusal_reply(refusal),
+        Ok(Some(statement)) => {
+            if let Err(e) = session
+                .limit_services
+                .limits()
+                .check_query_text(sql.len() as u64)
+            {
+                return ClickHouseReply::Error {
+                    code: "limit_exceeded".into(),
+                    message: e.to_string(),
+                };
+            }
+            if let Some(reply) = session.refuse_data_without_registry_accept() {
+                return reply;
+            }
+            crate::timeseries::execute_statement(session, &statement).await
+        }
+        Ok(None) => execute_sql(session, sql),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The historical non-time-series path (`022`/`015`), unchanged.
+// ---------------------------------------------------------------------------
+
+use crate::dispatch::{ClickHouseReply, SessionState, dispatch};
+
+/// Map a non-time-series SQL string to dispatch; returns None if empty.
 pub fn execute_sql(session: &mut SessionState, sql: &str) -> ClickHouseReply {
     let sql = sql.trim().trim_end_matches(';');
     if sql.is_empty() {
@@ -97,7 +911,6 @@ pub fn execute_sql(session: &mut SessionState, sql: &str) -> ClickHouseReply {
             };
         }
         let parts: Vec<&str> = sql.split_whitespace().collect();
-        // CREATE TABLE name …
         let table = parts
             .iter()
             .position(|p| p.eq_ignore_ascii_case("TABLE"))
@@ -107,7 +920,6 @@ pub fn execute_sql(session: &mut SessionState, sql: &str) -> ClickHouseReply {
         return dispatch(session, "CREATE", &["TABLE", table]);
     }
     if upper.starts_with("INSERT") {
-        // INSERT INTO t VALUES (1,'x') or INSERT INTO t FORMAT … — smoke: INTO name id val
         let parts: Vec<&str> = sql.split_whitespace().collect();
         let table = parts
             .iter()
@@ -115,7 +927,6 @@ pub fn execute_sql(session: &mut SessionState, sql: &str) -> ClickHouseReply {
             .and_then(|i| parts.get(i + 1))
             .map(|t| t.trim_matches(|c| c == '`' || c == '('))
             .unwrap_or("t");
-        // Try to pull simple values from VALUES (k, v)
         let (key, val) = parse_values_pair(sql).unwrap_or(("1".into(), "x".into()));
         return dispatch(session, "INSERT", &[table, &key, &val]);
     }
@@ -129,7 +940,6 @@ pub fn execute_sql(session: &mut SessionState, sql: &str) -> ClickHouseReply {
             .unwrap_or("t");
         if let Some(pos) = upper.find("WHERE") {
             let rest = sql[pos + 5..].trim();
-            // id = '1' or id = 1
             let filter = rest
                 .split('=')
                 .nth(1)
@@ -161,14 +971,139 @@ fn parse_values_pair(sql: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spacestorage_types::ContainerCatalog;
-    use std::sync::{Arc, RwLock};
+
+    const CREATE: &str = "CREATE TABLE metrics (series String, ts DateTime64(3), value Float64) \
+                          ENGINE = MergeTree() PARTITION BY toYYYYMMDD(ts) \
+                          ORDER BY (series, ts) TTL ts + INTERVAL 30 DAY DELETE";
+
+    #[test]
+    fn t169_mergetree_table_maps_and_validates_partition_order_ttl() {
+        match classify_timeseries(CREATE)
+            .unwrap()
+            .expect("time-series table")
+        {
+            ChStatement::CreateTable {
+                table,
+                partition_by,
+                ttl_days,
+            } => {
+                assert_eq!(table, "metrics");
+                assert_eq!(partition_by.as_deref(), Some("toYYYYMMDD(ts)"));
+                assert_eq!(ttl_days, Some(30));
+            }
+            other => panic!("{other:?}"),
+        }
+        let wrong_order = CREATE.replace("ORDER BY (series, ts)", "ORDER BY (ts, series)");
+        let refusal = classify_timeseries(&wrong_order).unwrap_err();
+        assert_eq!(refusal.dialect, "clickhouse");
+        assert!(refusal.element.contains("ORDER BY"), "{}", refusal.element);
+
+        let wrong_partition = CREATE.replace("toYYYYMMDD(ts)", "host");
+        let refusal = classify_timeseries(&wrong_partition).unwrap_err();
+        assert!(
+            refusal.element.contains("PARTITION BY"),
+            "{}",
+            refusal.element
+        );
+    }
+
+    #[test]
+    fn t169_insert_and_between_select_parse() {
+        let insert = r#"INSERT INTO metrics (series, ts, value) VALUES ('{"__name__":"cpu"}', 1000, 2.5), ('{"__name__":"cpu"}', 2000, 3.5)"#;
+        match classify_timeseries(insert).unwrap().expect("insert") {
+            ChStatement::Insert { table, rows } => {
+                assert_eq!(table, "metrics");
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1].1, 2000);
+            }
+            other => panic!("{other:?}"),
+        }
+        let select = r#"SELECT series, ts, value FROM metrics WHERE ts BETWEEN 1000 AND 1999"#;
+        match classify_timeseries(select).unwrap().expect("select") {
+            ChStatement::Select {
+                from,
+                to,
+                aggregate,
+                ..
+            } => {
+                assert_eq!((from, to), (1000, 2000));
+                assert!(aggregate.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        let aggregate = r#"SELECT count(value) FROM metrics WHERE series = '{"__name__":"cpu"}' AND ts BETWEEN 0 AND 59999 GROUP BY series, toStartOfInterval(ts, INTERVAL 1 MINUTE)"#;
+        match classify_timeseries(aggregate).unwrap().expect("aggregate") {
+            ChStatement::Select {
+                aggregate,
+                window_ms,
+                group_by,
+                ..
+            } => {
+                assert_eq!(aggregate, Some(ChAggregate::Count));
+                assert_eq!(window_ms, Some(60_000));
+                assert!(
+                    group_by.is_empty(),
+                    "the series axe is the partition, not a label"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn t170_every_inexpressible_construct_is_refused_naming_the_element() {
+        for (sql, element) in [
+            (
+                "CREATE TABLE r (series String, ts DateTime64(3), value Float64) ENGINE = ReplacingMergeTree() ORDER BY (series, ts)",
+                "REPLACINGMERGETREE",
+            ),
+            (
+                "CREATE TABLE s (series String, ts DateTime64(3), value Float64) ENGINE = SummingMergeTree() ORDER BY (series, ts)",
+                "SUMMINGMERGETREE",
+            ),
+            (
+                "SELECT series, ts, value FROM metrics JOIN other ON metrics.series = other.series",
+                "JOIN",
+            ),
+            (
+                "SELECT row_number() OVER (PARTITION BY series) FROM metrics WHERE ts BETWEEN 0 AND 1",
+                "window function",
+            ),
+            (
+                "SELECT series, ts, value FROM metrics ARRAY JOIN host AS h WHERE ts BETWEEN 0 AND 1",
+                "ARRAY JOIN",
+            ),
+            (
+                "SELECT series FROM metrics FINAL WHERE ts BETWEEN 0 AND 1",
+                "FINAL",
+            ),
+            (
+                "SELECT series FROM metrics SAMPLE 0.1 WHERE ts BETWEEN 0 AND 1",
+                "SAMPLE",
+            ),
+            (
+                "SELECT series FROM metrics PREWHERE ts > 0 WHERE ts BETWEEN 0 AND 1",
+                "PREWHERE",
+            ),
+            ("ALTER TABLE metrics UPDATE value = 0 WHERE ts > 0", "ALTER"),
+            ("ALTER TABLE metrics DELETE WHERE ts > 0", "ALTER"),
+        ] {
+            let refusal = classify_timeseries(sql).unwrap_err();
+            assert_eq!(refusal.dialect, "clickhouse", "{sql}");
+            assert!(
+                refusal.element.contains(element),
+                "`{sql}`: expected `{element}`, got `{}`",
+                refusal.element
+            );
+        }
+    }
 
     #[test]
     fn use_accepts_registered_database() {
         use spacestorage_authz::Verb;
         use spacestorage_tenancy::Tenancy;
-        use std::sync::Arc;
+        use spacestorage_types::ContainerCatalog;
+        use std::sync::{Arc, RwLock};
 
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let tenancy = Arc::new(Tenancy::new());
@@ -190,6 +1125,8 @@ mod tests {
             connection_charged_namespace: None,
             principal: Some("demo".into()),
             registry_accepted: false,
+            timeseries: None,
+            admin_granted: false,
         };
         match execute_sql(&mut s, "SELECT 1") {
             ClickHouseReply::Error { message, .. } => {
@@ -197,7 +1134,10 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(execute_sql(&mut s, "USE acme"), ClickHouseReply::Ok));
+        assert!(matches!(
+            execute_sql(&mut s, "USE acme"),
+            ClickHouseReply::Ok
+        ));
         assert!(s.registry_accepted);
         assert!(matches!(
             execute_sql(&mut s, "CREATE TABLE t (id String)"),
@@ -207,6 +1147,9 @@ mod tests {
 
     #[test]
     fn create_database_not_treated_as_create_table() {
+        use spacestorage_types::ContainerCatalog;
+        use std::sync::{Arc, RwLock};
+
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo_native(cat);
         match execute_sql(&mut s, "CREATE DATABASE acme") {
@@ -221,7 +1164,8 @@ mod tests {
     fn select_allowed_after_registry_accept() {
         use spacestorage_authz::Verb;
         use spacestorage_tenancy::Tenancy;
-        use std::sync::Arc;
+        use spacestorage_types::ContainerCatalog;
+        use std::sync::{Arc, RwLock};
 
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let tenancy = Arc::new(Tenancy::new());
@@ -243,6 +1187,8 @@ mod tests {
             connection_charged_namespace: None,
             principal: Some("demo".into()),
             registry_accepted: true,
+            timeseries: None,
+            admin_granted: false,
         };
         assert!(matches!(
             execute_sql(&mut s, "CREATE TABLE t (id String, v String)"),
@@ -252,6 +1198,9 @@ mod tests {
 
     #[test]
     fn materialized_view_and_replicated_must_not() {
+        use spacestorage_types::ContainerCatalog;
+        use std::sync::{Arc, RwLock};
+
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo_native(cat);
         match execute_sql(
@@ -282,6 +1231,9 @@ mod tests {
 
     #[test]
     fn create_insert_select() {
+        use spacestorage_types::ContainerCatalog;
+        use std::sync::{Arc, RwLock};
+
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo_native(cat);
         assert!(matches!(
@@ -296,5 +1248,30 @@ mod tests {
             ClickHouseReply::Rows(r) => assert_eq!(r.len(), 1),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn non_timeseries_sql_is_not_claimed() {
+        assert!(
+            classify_timeseries("CREATE TABLE t (id String, v String)")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            classify_timeseries("SELECT * FROM t WHERE id = '1'")
+                .unwrap()
+                .is_none()
+        );
+        // The advice matrix still owns these two.
+        assert!(
+            classify_timeseries("CREATE MATERIALIZED VIEW mv ENGINE = MergeTree() AS SELECT 1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(classify_timeseries(
+            "CREATE TABLE r (id String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/r', '1') ORDER BY id"
+        )
+        .unwrap()
+        .is_none());
     }
 }
