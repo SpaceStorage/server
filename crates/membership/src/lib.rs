@@ -500,10 +500,21 @@ impl MembershipService {
         let Some(view) = g.view.as_mut() else {
             return Err(MembershipError::InvalidState("no_view".into()));
         };
-        view.members.clear();
-        for m in members {
+        let keep: std::collections::BTreeSet<Uuid> =
+            members.iter().map(|m| m.node_id).collect();
+        for mut m in members {
+            // Topology labels (`node { labels { az … } }`) are node-local
+            // attributes. The control-plane cluster log admits members with an
+            // empty label map, so an empty incoming map must not erase the
+            // labels this node already holds (e.g. its own `az` after bootstrap).
+            if m.labels.is_empty() {
+                if let Some(existing) = view.members.get(&m.node_id) {
+                    m.labels = existing.labels.clone();
+                }
+            }
             view.members.insert(m.node_id, m);
         }
+        view.members.retain(|node_id, _| keep.contains(node_id));
         view.recompute_voters();
         let n = view.members.len() as u64;
         self.metrics.set_members(n);
@@ -588,6 +599,67 @@ mod tests {
         assert!(!svc.may_become_ready());
         assert!(svc.is_pending_only());
         assert!(svc.is_join_mode());
+    }
+
+    #[tokio::test]
+    async fn roster_apply_keeps_known_topology_labels() {
+        let dir = tempdir().unwrap();
+        let svc = MembershipService::new(MembershipStartOpts {
+            data_dir: dir.path().to_path_buf(),
+            node_name: "n1".into(),
+            cluster_name: "lab".into(),
+            quorum_domain: "lab".into(),
+            token_file: None,
+            bootstrap: true,
+            join: false,
+            foreign_seeds: false,
+            topology_ladder: vec!["az".into()],
+            labels: std::collections::BTreeMap::from([("az".into(), "a".into())]),
+        });
+        svc.on_start().await.unwrap();
+        let self_id = svc.node_id().unwrap();
+        // A control-plane roster admits the same member with no labels.
+        svc.apply_controlplane_roster(vec![MemberRecord {
+            node_id: self_id,
+            node_name: "n1".into(),
+            status: MemberStatus::Ready,
+            incarnation: 1,
+            quorum_domain: "lab".into(),
+            voter: true,
+            labels: Default::default(),
+        }])
+        .unwrap();
+        let v = svc.view_snapshot().unwrap();
+        assert_eq!(
+            v.members
+                .get(&self_id)
+                .unwrap()
+                .labels
+                .get("az")
+                .map(String::as_str),
+            Some("a")
+        );
+        // A roster record that does carry labels still wins.
+        svc.apply_controlplane_roster(vec![MemberRecord {
+            node_id: self_id,
+            node_name: "n1".into(),
+            status: MemberStatus::Ready,
+            incarnation: 1,
+            quorum_domain: "lab".into(),
+            voter: true,
+            labels: std::collections::BTreeMap::from([("az".into(), "b".into())]),
+        }])
+        .unwrap();
+        let v = svc.view_snapshot().unwrap();
+        assert_eq!(
+            v.members
+                .get(&self_id)
+                .unwrap()
+                .labels
+                .get("az")
+                .map(String::as_str),
+            Some("b")
+        );
     }
 
     #[tokio::test]

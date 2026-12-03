@@ -221,9 +221,10 @@ mod tests {
             );
         }
 
-        // The complete-product catalog is base + 2 vector + 3 time-series.
+        // The complete-product catalog is base + 2 vector + 3 time-series + 2 search
+        // + 2 Cassandra.
         let complete = TypeCatalog::complete_product();
-        assert_eq!(complete.len(), base_count + 5);
+        assert_eq!(complete.len(), base_count + 9);
         for name in [
             "timeseries",
             "timeseries_segment",

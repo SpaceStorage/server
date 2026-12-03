@@ -1,0 +1,27 @@
+{
+  "dynamic": "strict",
+  "properties": {
+    "title": {
+      "type": "text",
+      "norms": true,
+      "analyzer": "standard",
+      "fields": {
+        "raw": {
+          "type": "keyword",
+          "ignore_above": 256
+        }
+      }
+    },
+    "body": {
+      "type": "text",
+      "index": true,
+      "store": true,
+      "null_value": ""
+    },
+    "tags": {
+      "type": "keyword",
+      "doc_values": true,
+      "ignore_above": 64
+    }
+  }
+}

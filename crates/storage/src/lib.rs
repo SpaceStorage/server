@@ -29,7 +29,7 @@ pub use legal_hold::{EraseRecord, EraseRequest, LegalError, LegalHold, LegalHold
 pub use metrics::WalMetrics;
 pub use mode::StorageMode;
 pub use spacestorage_types::AckKind;
-pub use wal::{DriveWal, DurableAck, SyncMode, WalRecord, WalRecordType};
+pub use wal::{DriveWal, DurableAck, PendingRecord, SyncMode, WalRecord, WalRecordType};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

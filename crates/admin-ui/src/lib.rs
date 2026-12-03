@@ -3,6 +3,10 @@
 pub mod audit;
 pub mod console;
 pub mod ui_time;
+pub mod cluster_ops;
+pub mod dashboards;
+pub mod data_management;
+pub mod discover;
 pub mod jobs_view;
 pub mod map;
 pub mod monitoring;
@@ -10,7 +14,13 @@ pub mod namespaces;
 pub mod nodes;
 pub mod overview;
 pub mod pages;
+pub mod search_index;
+pub mod security;
+pub mod shards;
 pub mod shell;
+pub mod ui_components;
+pub mod visualize;
+pub mod workbench;
 
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -18,6 +28,10 @@ use shell::ShellSection;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 pub use console::{
     ConsoleAuthz, ConsoleBackend, ConsoleCreateContainer, ConsoleConfigRequest, ConsoleError,
@@ -41,6 +55,156 @@ pub use map::{
 
 /// Error code when UI is requested on first-binary / slice-11 off.
 pub const UI_INGEST_SLICE11_REQUIRED: &str = "UiIngestSlice11Required";
+
+// ---------------------------------------------------------------------------
+// `opensearch_ui_*` metrics (`023` T221, `FR-OS-1624`)
+// ---------------------------------------------------------------------------
+
+/// How a `opensearch_ui_*` series is exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    Counter,
+    Gauge,
+}
+
+/// One `opensearch_ui_*` series, ready for the node's `/metrics` renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchUiSeries {
+    pub name: &'static str,
+    pub labels: Vec<(&'static str, String)>,
+    pub help: &'static str,
+    pub kind: MetricKind,
+    pub value: f64,
+}
+
+/// Process-local counters for the search console. Page views are recorded when
+/// the shell document is rendered for a section; request latency and errors are
+/// recorded by the `/v1/ui/os` bridge for every allow-listed call. The node
+/// appends [`search_ui_series`] to its own scrape, so these are real process
+/// metrics, not a second endpoint the browser polls.
+#[derive(Debug, Default)]
+pub struct SearchUiMetrics {
+    page_views: parking_lot::Mutex<BTreeMap<&'static str, u64>>,
+    bridge_requests: AtomicU64,
+    bridge_errors: AtomicU64,
+    bridge_latency_us_total: AtomicU64,
+    bridge_latency_us_max: AtomicU64,
+}
+
+impl SearchUiMetrics {
+    /// One rendered search-console page view.
+    pub fn record_page_view(&self, section: &'static str) {
+        *self
+            .page_views
+            .lock()
+            .entry(section)
+            .or_insert(0) += 1;
+    }
+
+    /// One `/v1/ui/os` bridge call: its wall time and whether the handler
+    /// answered with a success status.
+    pub fn record_bridge(&self, elapsed: Duration, ok: bool) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.bridge_requests.fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            self.bridge_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bridge_latency_us_total
+            .fetch_add(micros, Ordering::Relaxed);
+        self.bridge_latency_us_max
+            .fetch_max(micros, Ordering::Relaxed);
+    }
+
+    /// The series the node appends to `/metrics`.
+    pub fn series(&self) -> Vec<SearchUiSeries> {
+        let mut out = Vec::new();
+        for (section, count) in self.page_views.lock().iter() {
+            out.push(SearchUiSeries {
+                name: "opensearch_ui_page_views_total",
+                labels: vec![("section", (*section).to_string())],
+                help: "Search-console pages rendered, by section.",
+                kind: MetricKind::Counter,
+                value: *count as f64,
+            });
+        }
+        out.push(SearchUiSeries {
+            name: "opensearch_ui_bridge_requests_total",
+            labels: Vec::new(),
+            help: "Search-console bridge requests served.",
+            kind: MetricKind::Counter,
+            value: self.bridge_requests.load(Ordering::Relaxed) as f64,
+        });
+        out.push(SearchUiSeries {
+            name: "opensearch_ui_bridge_errors_total",
+            labels: Vec::new(),
+            help: "Search-console bridge requests the handler answered with an error status.",
+            kind: MetricKind::Counter,
+            value: self.bridge_errors.load(Ordering::Relaxed) as f64,
+        });
+        out.push(SearchUiSeries {
+            name: "opensearch_ui_bridge_latency_microseconds_total",
+            labels: Vec::new(),
+            help: "Cumulative bridge latency in microseconds.",
+            kind: MetricKind::Counter,
+            value: self.bridge_latency_us_total.load(Ordering::Relaxed) as f64,
+        });
+        out.push(SearchUiSeries {
+            name: "opensearch_ui_bridge_latency_microseconds_max",
+            labels: Vec::new(),
+            help: "Largest observed bridge latency in microseconds.",
+            kind: MetricKind::Gauge,
+            value: self.bridge_latency_us_max.load(Ordering::Relaxed) as f64,
+        });
+        out
+    }
+
+    /// Prometheus text exposition, used by the unit test and by a deployment
+    /// that scrapes this crate without the node.
+    pub fn prometheus(&self) -> String {
+        let mut out = String::new();
+        let mut seen: Vec<&'static str> = Vec::new();
+        for series in self.series() {
+            if !seen.contains(&series.name) {
+                out.push_str(&format!("# HELP {} {}\n", series.name, series.help));
+                out.push_str(&format!(
+                    "# TYPE {} {}\n",
+                    series.name,
+                    match series.kind {
+                        MetricKind::Counter => "counter",
+                        MetricKind::Gauge => "gauge",
+                    }
+                ));
+                seen.push(series.name);
+            }
+            let labels = if series.labels.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{{{}}}",
+                    series
+                        .labels
+                        .iter()
+                        .map(|(name, value)| format!("{name}=\"{}\"", value.replace('"', "")))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            };
+            out.push_str(&format!("{}{} {}\n", series.name, labels, series.value));
+        }
+        out
+    }
+}
+
+/// The process-wide search-console metrics.
+pub fn search_ui_metrics() -> &'static SearchUiMetrics {
+    static METRICS: OnceLock<SearchUiMetrics> = OnceLock::new();
+    METRICS.get_or_init(SearchUiMetrics::default)
+}
+
+/// The series the node appends to its scrape (`FR-OS-1624`).
+pub fn search_ui_series() -> Vec<SearchUiSeries> {
+    search_ui_metrics().series()
+}
 
 /// Application name for `005`/`008` labels.
 pub const APPLICATION_UI: &str = "spacestorage-ui";
@@ -421,6 +585,21 @@ async fn ui_asset(axum::extract::Path(name): axum::extract::Path<String>) -> Res
             include_str!("assets/ui.css"),
         )
             .into_response(),
+        "keyed.js" => (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            include_str!("assets/keyed.js"),
+        )
+            .into_response(),
+        "search-ui.js" => (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            include_str!("assets/search-ui.js"),
+        )
+            .into_response(),
+        "search-ui.css" => (
+            [(header::CONTENT_TYPE, "text/css")],
+            include_str!("assets/search-ui.css"),
+        )
+            .into_response(),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     apply_shell_security_headers(&mut resp);
@@ -441,6 +620,18 @@ pub fn ui_shell_router(state: AdminUiState) -> Router {
         .route("/ui/jobs", get(ui_section))
         .route("/ui/jobs/{*tail}", get(ui_section))
         .route("/ui/audit", get(ui_section))
+        .route("/ui/indices", get(ui_section))
+        .route("/ui/indices/{*tail}", get(ui_section))
+        .route("/ui/shards", get(ui_section))
+        .route("/ui/data-streams", get(ui_section))
+        .route("/ui/ingest", get(ui_section))
+        .route("/ui/search", get(ui_section))
+        .route("/ui/discover", get(ui_section))
+        .route("/ui/visualize", get(ui_section))
+        .route("/ui/dashboards", get(ui_section))
+        .route("/ui/snapshots", get(ui_section))
+        .route("/ui/security", get(ui_section))
+        .route("/ui/settings", get(ui_section))
         .route("/ui/map", get(ui_map_shell))
         .route("/ui/browse", get(ui_browse_shell))
         .route("/ui/cluster", get(ui_cluster_redirect))

@@ -298,7 +298,15 @@ pub fn resolve(
                                 "handler" => {
                                     handler_count += 1;
                                     if let Some(a) = d.args.first() {
-                                        ep.handler = a.as_str();
+                                        // `opensearch` is an input alias for the
+                                        // one `elasticsearch` handler (023
+                                        // FR-OS-009/FR-OS-012): no second listener.
+                                        let name = a.as_str();
+                                        ep.handler = if name == "opensearch" {
+                                            "elasticsearch".to_owned()
+                                        } else {
+                                            name
+                                        };
                                     }
                                 }
                                 "plaintext" => {
@@ -730,6 +738,24 @@ pub fn resolve(
                                     }
                                 }
                                 cfg.protocols.prometheus = prometheus;
+                            } else if pb.name == "opensearch" || pb.name == "elasticsearch" {
+                                // Both spellings resolve to the same protocol
+                                // family and the one `elasticsearch` handler
+                                // (023 FR-OS-009/FR-OS-012).
+                                cfg.protocols.opensearch =
+                                    crate::model::OpenSearchProtocolDecl::default();
+                            } else {
+                                // An unrecognised protocol block names itself
+                                // instead of being silently dropped
+                                // (023 FR-OS-010/FR-OS-1720).
+                                errors.push(ConfigError::new(
+                                    file,
+                                    pb.line,
+                                    pb.col,
+                                    format!("protocols.{}", pb.name),
+                                    ErrorCode::UnknownProtocolBlock,
+                                    format!("unknown protocol block '{}'", pb.name),
+                                ));
                             }
                         }
                     }

@@ -12,6 +12,9 @@ use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_query::{
     AggFn, CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult,
 };
+use spacestorage_search::cluster::tasks::TaskHandle;
+use spacestorage_search::index::IndexEngine;
+use spacestorage_search::security::Principal;
 use spacestorage_types::ContainerCatalog;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +36,22 @@ pub struct SessionState {
     /// request is refused naming the dialect and the element rather than
     /// silently downgraded (FR-132).
     pub vector: Option<SharedVectorCapability>,
+    /// The 023 search engine the Increment-1 route tree resolves against. The
+    /// historical synchronous [`dispatch`] path does not read it, so the 020
+    /// vector conformance surface is unchanged; `route_http` returns `503`
+    /// `search_engine_unavailable` when it is absent.
+    pub search: Option<Arc<IndexEngine>>,
+    /// Why `search` is absent (`023` T065), echoed by the `503` refusal.
+    pub search_absent_reason: Option<String>,
+    /// The Increment-10 security model (`T187`). `None` keeps the historical
+    /// `demo:demo` compatibility credential; `Some` refuses it and resolves
+    /// Basic/bearer/API-key credentials through the shared `014` stores.
+    pub security: Option<Arc<spacestorage_search::security::SecurityModel>>,
+    /// The authenticated caller for this request (`None` on the compat path).
+    pub security_principal: Option<Principal>,
+    /// The in-flight task this request registered (`T186`); dropped after the
+    /// route returns, which removes it from `_tasks`.
+    pub current_task: Option<TaskHandle>,
 }
 
 impl SessionState {
@@ -47,12 +66,33 @@ impl SessionState {
             connection_quota: None,
             principal: None,
             vector: None,
+            search: None,
+            search_absent_reason: None,
+            security: None,
+            security_principal: None,
+            current_task: None,
         }
+    }
+
+    /// Wire a shared search engine into the session (`023` T064).
+    pub fn with_search(mut self, search: Arc<IndexEngine>) -> Self {
+        self.search = Some(search);
+        self.search_absent_reason = None;
+        self
     }
 
     /// Wire a shared vector capability into the session (020 T108).
     pub fn with_vector(mut self, vector: SharedVectorCapability) -> Self {
         self.vector = Some(vector);
+        self
+    }
+
+    /// Wire the Increment-10 security model into the session (`T187`).
+    pub fn with_security(
+        mut self,
+        security: Arc<spacestorage_search::security::SecurityModel>,
+    ) -> Self {
+        self.security = Some(security);
         self
     }
 

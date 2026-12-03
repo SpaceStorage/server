@@ -1,0 +1,66 @@
+{
+  "$comment": "Reference profile for FR-OS-1701..1706, FR-OS-1714, FR-OS-1719. Cited by the capability matrix and the `os_perf` harness in `crates/conformance/tests/os_perf.rs`. Change requires a spec amendment; a number without a matching artifact is not evidence.",
+  "profile": "os_perf_v1",
+  "schema_version": 1,
+  "hardware": {
+    "cpu": "8 vCPU x86_64 (AVX2)",
+    "memory_gib": 32,
+    "node_memory_budget": "24GiB",
+    "disk": "500 GiB NVMe, >= 500k IOPS at 4 KiB",
+    "os": "Linux 6.x",
+    "rustc": "1.88",
+    "build": "release"
+  },
+  "corpus": {
+    "generator": "os-corpus-gen v1",
+    "seed": 20261130,
+    "indices": 2,
+    "shards_per_index": 5,
+    "replicas": 1,
+    "documents": 5000000,
+    "days_of_history": 90,
+    "fields": [
+      { "name": "@timestamp", "type": "date",     "distribution": "uniform over 90 days" },
+      { "name": "message",    "type": "text",     "distribution": "8-40 tokens, Zipf over 20k words" },
+      { "name": "level",      "type": "keyword",  "cardinality": 8 },
+      { "name": "service",    "type": "keyword",  "cardinality": 200 },
+      { "name": "status",     "type": "long",     "cardinality": 12 },
+      { "name": "latency_ms", "type": "double",   "distribution": "log-normal" },
+      { "name": "host.ip",    "type": "ip" },
+      { "name": "trace_id",   "type": "keyword",  "distribution": "UUID" },
+      { "name": "payload",    "type": "object",   "leaves": 3 }
+    ],
+    "vector_subset": { "documents": 500000, "field": "embedding", "dimension": 384, "type": "knn_vector" }
+  },
+  "queries": [
+    { "id": "q_term_keyword",     "shape": "term on level",                                   "p50_ms": 4,  "p99_ms": 25 },
+    { "id": "q_match_text",       "shape": "match, 2 tokens",                                 "p50_ms": 6,  "p99_ms": 35 },
+    { "id": "q_bool_three",       "shape": "must term + should match + filter range",          "p50_ms": 9,  "p99_ms": 60 },
+    { "id": "q_filtered_agg",     "shape": "filtered date_histogram + terms sub-agg",          "p50_ms": 40, "p99_ms": 250 }
+  ],
+  "ingest": {
+    "bulk_documents": 1000,
+    "target_docs_per_sec_per_vcpu": 8000
+  },
+  "recovery": {
+    "shards": 50,
+    "target_restart_to_searchable_secs": 30
+  },
+  "timeseries_fixture": {
+    "samples": 2000000,
+    "series": 10000,
+    "interval_secs": 5,
+    "days": 30
+  },
+  "auxiliary_seeds": {
+    "analysis_golden": 7,
+    "fuzz_inputs": 11
+  },
+  "tolerances": {
+    "score_relative": 1e-06,
+    "aggregation_float_absolute": 1e-09,
+    "cardinality_relative_max": 0.05,
+    "percentiles_rank_error_p01_p99": 0.01,
+    "percentiles_rank_error_median": 0.001
+  }
+}

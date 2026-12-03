@@ -1,0 +1,32 @@
+{
+  "properties": {
+    "views": {
+      "type": "long",
+      "doc_values": true,
+      "null_value": 0
+    },
+    "rank": {
+      "type": "integer"
+    },
+    "score": {
+      "type": "double",
+      "doc_values": true
+    },
+    "load": {
+      "type": "float",
+      "index": false
+    },
+    "active": {
+      "type": "boolean",
+      "null_value": false
+    },
+    "created": {
+      "type": "date",
+      "format": "strict_date_optional_time||epoch_millis"
+    },
+    "client_ip": {
+      "type": "ip",
+      "ignore_above": 45
+    }
+  }
+}

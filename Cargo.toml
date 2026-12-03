@@ -40,6 +40,10 @@ members = [
     "crates/codec",
     "crates/timeseries",
     "crates/handler-prometheus",
+    # 023 OpenSearch-compatible search engine (library; the handler stays
+    # `handler-elasticsearch`). Complete-product only — never in
+    # `default-members`.
+    "crates/search",
 ]
 default-members = [
     "crates/release-profile",
@@ -116,6 +120,10 @@ snap = "1"
 lz4_flex = "0.14"
 structured-zstd = "0.4"
 regex = "1"
+# Search engine (023) gzip surface (FR-OS-104). `rust_backend` selects
+# `miniz_oxide` — pure Rust, no `*-sys`, no C build step (constitution I; 023
+# AD-12). This is the only new runtime dependency the feature adds.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [package]
 name = "spacestorage-workspace"

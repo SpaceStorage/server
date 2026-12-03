@@ -179,6 +179,10 @@ pub struct ProtocolsDecl {
     /// `protocols { prometheus { routing { … } } }` (`021` FR-117).
     #[serde(default)]
     pub prometheus: PrometheusProtocolDecl,
+    /// `protocols { opensearch { … } }`; `elasticsearch` is the same block
+    /// (`023` FR-OS-009).
+    #[serde(default, alias = "elasticsearch")]
+    pub opensearch: OpenSearchProtocolDecl,
 }
 
 impl Default for ProtocolsDecl {
@@ -188,8 +192,31 @@ impl Default for ProtocolsDecl {
             redis: RedisProtocolConfig::default(),
             webdav: WebDavProtocolDecl::default(),
             prometheus: PrometheusProtocolDecl::default(),
+            opensearch: OpenSearchProtocolDecl::default(),
         }
     }
+}
+
+/// `protocols.opensearch` / `protocols.elasticsearch`: one protocol family
+/// served by the one `elasticsearch` handler (`023` FR-OS-009/FR-OS-012).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenSearchProtocolDecl {
+    /// The handler name this protocol family starts. It is always
+    /// `elasticsearch`: `opensearch` is an input alias, never a second handler.
+    #[serde(default = "default_opensearch_handler")]
+    pub handler: String,
+}
+
+impl Default for OpenSearchProtocolDecl {
+    fn default() -> Self {
+        Self {
+            handler: default_opensearch_handler(),
+        }
+    }
+}
+
+fn default_opensearch_handler() -> String {
+    "elasticsearch".to_owned()
 }
 
 /// `protocols.prometheus` directives (`021` contracts/prometheus-http §4).

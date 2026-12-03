@@ -1,0 +1,139 @@
+/* Search-console layout on top of `ui.css` (023 T207–T213).
+   Only arrangement and interaction states live here; tokens and components are
+   in `ui.css` / `ui_components.rs`. */
+
+.ss-stack { display: flex; flex-direction: column; gap: var(--ss-space-3); }
+
+/* `shell.css` hides every disabled button; a control the server refuses must
+   stay on screen so its reason is readable (`FR-OS-1616`). */
+main button:disabled {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ss-space-1);
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.ss-pill--muted { background: var(--ss-surface-2); color: var(--ss-ink-muted); border-color: var(--ss-line); }
+
+/* Overlays use `display` in `ui.css`, which would defeat the `hidden` attribute. */
+.ss-dialog-backdrop[hidden],
+.ss-drawer[hidden],
+.ss-unavailable[hidden],
+.ss-error[hidden] { display: none; }
+
+#os-indices-body,
+#os-shards-body,
+#os-nodes-body,
+#os-node-shards-body,
+#os-index-segments-body,
+#os-overview-topology-body { max-width: 100%; overflow-x: auto; }
+
+.ss-table thead th { position: sticky; top: 0; z-index: 1; }
+.ss-kv-row { display: contents; }
+.ss-json {
+  margin: 0;
+  padding: var(--ss-space-3);
+  background: var(--ss-surface-2);
+  border-radius: var(--ss-radius-sm);
+  font-family: var(--ss-font-mono);
+  font-size: var(--ss-text-xs);
+  overflow: auto;
+  max-height: 28rem;
+}
+.ss-empty { padding: var(--ss-space-2) 0; }
+
+/* Two panels side by side from 64 rem, stacked below it. */
+@media (min-width: 64rem) {
+  .ss-stack--split { display: grid; grid-template-columns: 1fr 1fr; gap: var(--ss-space-3); align-items: start; }
+}
+
+/* Density switch (`Compact rows`) tightens the live tables too. */
+body.ss-density .ss-table th,
+body.ss-density .ss-table td { padding: var(--ss-row-pad-y-compact) var(--ss-space-2); }
+
+/* The error surface holds a long `type: reason` string; keep it readable. */
+.ss-error { overflow-wrap: anywhere; }
+.ss-unavailable { margin: var(--ss-space-3) 0; }
+
+/* Numeric columns line up without a per-cell class. */
+.ss-table td:not(:first-child) { font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------- data management (T214) */
+
+/* A link-shaped button: same affordance as an anchor, still a real button. */
+.ss-link-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--ss-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.ss-link-btn:hover { text-decoration-thickness: 2px; }
+.ss-link-btn:focus-visible { outline: var(--ss-focus-width) solid var(--ss-focus-ring); outline-offset: var(--ss-focus-offset); }
+
+.ss-list { margin: 0; padding-left: var(--ss-space-5); }
+.ss-list li { margin: var(--ss-space-1) 0; }
+.ss-list li > .ss-link-btn { text-align: left; }
+
+/* Long tables scroll inside their panel, never the page (`200%` zoom). */
+#os-streams-body, #os-aliases-body, #os-templates-body, #os-components-body,
+#os-pipeline-list, #os-policy-list, #os-policy-explain, #os-simulate-body,
+#os-snapshots-body, #os-snap-repo-body, #os-security-roles-body,
+#os-security-mappings-body, #os-security-users-body, #os-security-audit-body,
+#os-disc-results-body, #os-disc-fields-body, #os-wb-hits, #os-wb-aggs,
+#os-settings-body { max-width: 100%; overflow-x: auto; }
+
+/* ------------------------------------------------------------ charts (T217) */
+
+.ss-chart { display: block; width: 100%; height: auto; max-height: 22rem; }
+.ss-chart-bar { fill: var(--ss-accent); }
+.ss-chart-line { fill: none; stroke: var(--ss-accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.ss-chart-area { fill: var(--ss-info-soft); stroke: none; }
+.ss-chart-point { fill: var(--ss-accent); }
+.ss-chart-axis { stroke: var(--ss-line); stroke-width: 1; fill: none; }
+.ss-chart-label { fill: var(--ss-ink-muted); font-family: var(--ss-font-sans); font-size: 12px; }
+.ss-chart-slice { stroke: var(--ss-surface); stroke-width: 1; }
+.ss-chart-slice--0 { fill: var(--ss-accent); }
+.ss-chart-slice--1 { fill: var(--ss-ok); }
+.ss-chart-slice--2 { fill: var(--ss-warn); }
+.ss-chart-slice--3 { fill: var(--ss-info); }
+
+.ss-metric { padding: var(--ss-space-4) 0; }
+.ss-metric-value { margin: 0; font-size: var(--ss-text-2xl); font-weight: 700; font-variant-numeric: tabular-nums; }
+.ss-metric-label { margin: 0; color: var(--ss-ink-muted); }
+.ss-total { margin: 0 0 var(--ss-space-2); }
+
+/* ------------------------------------------------------- dashboards (T218) */
+
+.ss-dash-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: var(--ss-space-3);
+}
+.ss-dash-panel {
+  border: 1px solid var(--ss-line);
+  border-radius: var(--ss-radius-md);
+  background: var(--ss-surface);
+  padding: var(--ss-space-3);
+  min-width: 0;
+}
+.ss-dash-panel-head { display: flex; flex-wrap: wrap; gap: var(--ss-space-2); align-items: baseline; justify-content: space-between; }
+.ss-dash-panel-head h3 { margin: 0; font-size: var(--ss-text-lg); overflow-wrap: anywhere; }
+.ss-dash-panel-body { margin-top: var(--ss-space-2); min-width: 0; }
+
+/* ---------------------------------------------------- honest states (T220) */
+
+.ss-panel--limits { border-left: 4px solid var(--ss-warn); }
+.ss-limits { margin: 0; padding-left: var(--ss-space-5); }
+.ss-limits li { margin: var(--ss-space-1) 0; }
+
+/* Motion is opt-in: the generated tokens define it, and this honours the OS
+   preference for every page that animates (`FR-OS-1619`). */
+@media (prefers-reduced-motion: reduce) {
+  .ss-skeleton-row { animation: none !important; }
+  * { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+}

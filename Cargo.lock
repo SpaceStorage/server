@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -838,6 +844,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+]
+
+[[package]]
 name = "float-cmp"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1535,6 +1551,16 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
 
 [[package]]
 name = "mio"
@@ -2415,6 +2441,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
 name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2495,6 +2527,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "spacestorage-search",
  "thiserror",
  "tokio",
  "tracing",
@@ -2592,6 +2625,7 @@ name = "spacestorage-conformance"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "futures",
  "hex",
  "md-5",
@@ -2630,6 +2664,7 @@ dependencies = [
  "spacestorage-query",
  "spacestorage-release-profile",
  "spacestorage-replication",
+ "spacestorage-search",
  "spacestorage-storage",
  "spacestorage-tenancy",
  "spacestorage-timeseries",
@@ -2694,17 +2729,24 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "crc32fast",
+ "serde",
  "serde_json",
+ "sha2",
  "spacestorage-authz",
+ "spacestorage-codec",
  "spacestorage-compat",
  "spacestorage-protocol-core",
  "spacestorage-query",
+ "spacestorage-storage",
  "spacestorage-tenancy",
  "spacestorage-types",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2730,11 +2772,14 @@ name = "spacestorage-handler-elasticsearch"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
+ "parking_lot",
  "serde",
  "serde_json",
  "spacestorage-compat",
  "spacestorage-protocol-core",
  "spacestorage-query",
+ "spacestorage-search",
  "spacestorage-tenancy",
  "spacestorage-types",
  "thiserror",
@@ -2978,6 +3023,7 @@ dependencies = [
  "spacestorage-query",
  "spacestorage-release-profile",
  "spacestorage-replication",
+ "spacestorage-search",
  "spacestorage-storage",
  "spacestorage-tenancy",
  "spacestorage-timeseries",
@@ -3086,6 +3132,40 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "spacestorage-search"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crc32fast",
+ "memmap2",
+ "parking_lot",
+ "regex",
+ "roaring",
+ "serde",
+ "serde_json",
+ "spacestorage-authz",
+ "spacestorage-codec",
+ "spacestorage-compat",
+ "spacestorage-internode",
+ "spacestorage-observability",
+ "spacestorage-placement",
+ "spacestorage-query",
+ "spacestorage-storage",
+ "spacestorage-tenancy",
+ "spacestorage-timeseries",
+ "spacestorage-types",
+ "spacestorage-vector",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "unicode-segmentation",
+ "uuid",
 ]
 
 [[package]]

@@ -5,15 +5,18 @@
 
 pub mod ack;
 pub mod canonical;
+pub mod cassandra_inventory;
 pub mod catalog;
 pub mod cdc;
 pub mod composition;
+pub mod cql;
 pub mod definition;
 pub mod descriptor;
 pub mod error;
 pub mod ident;
 pub mod l0;
 pub mod schema;
+pub mod search_inventory;
 pub mod timeseries_inventory;
 pub mod validate;
 pub mod vector_inventory;
@@ -23,8 +26,18 @@ pub use canonical::{
     CANONICAL_ENVELOPE_KEYS, CanonicalKind, VECTOR_CANONICAL_KINDS, vector_accepts_version,
     vector_canonical_kind,
 };
+pub use cassandra_inventory::{
+    CASSANDRA_KEYSPACE_TYPE, CASSANDRA_TABLE_TYPE, cassandra_descriptors,
+    cassandra_keyspace_descriptor, cassandra_table_descriptor,
+};
 pub use catalog::{
     Catalog, ContainerCatalog, DurableCreateHook, DurablePutHook, TypeCatalog, WriteInterceptorHook,
+};
+pub use cql::{
+    BigInt, CqlDecimal, CqlDuration, CqlType, CqlTypeError, CqlValue, CqlValueError,
+    civil_from_days, days_from_civil, format_date_days, format_duration, format_time_nanos,
+    format_timestamp_millis, format_uuid, parse_date_days, parse_duration, parse_iso8601_millis,
+    parse_time_nanos, parse_uuid, split_once_top_level, split_top_level,
 };
 pub use cdc::{CdcCatalog, CdcEvent, CdcOp, CdcStream, CdcStreamSummary};
 pub use composition::{
@@ -48,6 +61,10 @@ pub use l0::{
 pub use schema::{
     ContainerSchema, Field, ScoreOrder, VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, ValueDomain,
     VectorDatatype, VectorMetric, validate_vector_field,
+};
+pub use search_inventory::{
+    DOCUMENT_INDEX_OPERATIONS, DOCUMENT_INDEX_TYPE, SEARCH_INDEX_OPERATIONS, SEARCH_INDEX_TYPE,
+    document_index_descriptor, search_descriptors, search_index_descriptor,
 };
 pub use timeseries_inventory::{
     MERGETREE_TYPE, TIMESERIES_OPERATIONS, TIMESERIES_SEGMENT_OPERATIONS, TIMESERIES_SEGMENT_TYPE,
@@ -77,6 +94,13 @@ pub enum L3Model {
     /// Complete-product time-series model (`021`). One engine behind both the
     /// `timeseries` and `timeseries_segment` declared names. Not first-binary.
     TimeSeries,
+    /// Complete-product search index (`023`). The metadata container is a
+    /// `search_index` L3 StorageModel; documents live in the search engine's
+    /// own WAL/segments, never in this container's rows. Not first-binary.
+    SearchIndex,
+    /// Complete-product Cassandra CQL table. The container carries the CQL
+    /// schema in [`cql`]; partition data lives in the engine's SSTables.
+    CassandraTable,
 }
 
 impl L3Model {
@@ -88,6 +112,8 @@ impl L3Model {
             Self::ObjectCollection => "object_collection",
             Self::VectorCollection => "vector_collection",
             Self::TimeSeries => "timeseries",
+            Self::SearchIndex => "search_index",
+            Self::CassandraTable => "cassandra_table",
         }
     }
 
@@ -99,18 +125,24 @@ impl L3Model {
             Self::ObjectCollection => "Object Collection",
             Self::VectorCollection => "Vector Collection",
             Self::TimeSeries => "Time Series",
+            Self::SearchIndex => "Search Index",
+            Self::CassandraTable => "CQL Table",
         }
     }
 
     pub fn schema_required(self) -> bool {
-        matches!(self, Self::RelationalTable | Self::TimeSeries)
+        matches!(self, Self::RelationalTable | Self::TimeSeries | Self::CassandraTable)
     }
 
     /// FR-006: Relational Table / Document Store true; K/V Store false.
     pub fn snapshot_capable(self) -> bool {
         matches!(
             self,
-            Self::RelationalTable | Self::DocumentStore | Self::TimeSeries
+            Self::RelationalTable
+                | Self::DocumentStore
+                | Self::TimeSeries
+                | Self::SearchIndex
+                | Self::CassandraTable
         )
     }
 
@@ -131,6 +163,8 @@ impl L3Model {
             "timeseries" | "Time Series" | "timeseries_segment" | "Time Series Segment" => {
                 Some(Self::TimeSeries)
             }
+            "search_index" | "Search Index" => Some(Self::SearchIndex),
+            "cassandra_table" | "CQL Table" => Some(Self::CassandraTable),
             _ => None,
         }
     }

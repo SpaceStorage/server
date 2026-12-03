@@ -1,0 +1,39 @@
+{
+  "$comment": "Generator INPUT skeleton only. This is NOT the capability matrix. The generated artifacts are capability-matrix.json and capability-matrix.md, produced by `cargo run -p spacestorage-search --bin os-capability-matrix -- --write`. Do not hand-edit generated artifacts. At M0 every documented feature is seeded with status=unsupported and a probe; rows are added by the increments that own them (contracts/capability-matrix.md §3).",
+  "schema_version": 1,
+  "feature": "023-opensearch",
+  "band": "3.0.x",
+  "generated_from": "crates/search/src/capability/mod.rs",
+  "status_default": "unsupported",
+  "row_schema": {
+    "feature_id": "OS-<domain>-<n>, unique, stable",
+    "domain": "D1..D14",
+    "capability": "documented feature name",
+    "doc_ref": "anchor in the pinned 3.0 documentation tree",
+    "status": "implemented | partial | unsupported | not_applicable",
+    "evidence": "string[] of os_* test names / artifact paths",
+    "probe": "string|null named refusal test",
+    "limitations": "string[] non-empty iff status=partial",
+    "rationale": "string|null required iff status=not_applicable",
+    "since": "spec/version of the last status change",
+    "notes": "string|null boundary or tolerance reference"
+  },
+  "domains": [
+    { "id": "D1",  "name": "HTTP/REST core",                 "owner_increments": [1, 4, 10] },
+    { "id": "D2",  "name": "Index & template management",    "owner_increments": [1, 4] },
+    { "id": "D3",  "name": "Documents",                      "owner_increments": [1, 5] },
+    { "id": "D4",  "name": "Mappings",                       "owner_increments": [1, 2] },
+    { "id": "D5",  "name": "Text analysis",                  "owner_increments": [1, 2] },
+    { "id": "D6",  "name": "Search — DSL",                   "owner_increments": [1, 2, 3] },
+    { "id": "D7",  "name": "Aggregations",                   "owner_increments": [1, 3] },
+    { "id": "D8",  "name": "Vector search",                  "owner_increments": [6] },
+    { "id": "D9",  "name": "Time series",                    "owner_increments": [7] },
+    { "id": "D10", "name": "Data streams & lifecycle",       "owner_increments": [8] },
+    { "id": "D11", "name": "Ingest & pipelines",             "owner_increments": [9] },
+    { "id": "D12", "name": "SQL & PPL",                      "owner_increments": [9] },
+    { "id": "D13", "name": "Security & cluster ops",         "owner_increments": [4, 5, 10] },
+    { "id": "D14", "name": "Extensibility",                  "owner_increments": [9, 11] }
+  ],
+  "rows": [],
+  "m0_seed_note": "M0 populates rows from the pinned documentation inventory, one row per documented feature id, all status=unsupported with a named probe. The full inventory is completed in Increment 13; Increment 1 adds only the rows its routes and refusals can evidence."
+}

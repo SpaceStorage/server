@@ -1,7 +1,15 @@
 //! Node roster/detail composers — `GET /v1/ui/nodes*`.
+//!
+//! `023` T211 adds the search-console node explorer: `os_nodes_panel` for the
+//! roster and `os_node_detail_panel` for one node. Both are filled by
+//! `search-ui.js` from `_nodes`, `_nodes/stats`, `_cat/shards` and `_tasks`; the
+//! `_nodes/hot_threads` region is filled with the server's own refusal, because
+//! the route is a documented `not_applicable` boundary (`OS-D13-012`).
 
 use crate::shell::{self, PageParams};
+use crate::ui_components::{panel, skeleton, text_field};
 use crate::ui_time::rfc3339_now;
+use maud::{html, Markup};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,4 +95,70 @@ pub fn compose_nodes_list(
         "next_cursor": next_cursor,
         "nodes": page,
     })
+}
+
+/// Search-console node roster (`023` T211, `FR-OS-1604`).
+pub fn os_nodes_panel() -> Markup {
+    html! {
+        section class="ss-panel" id="os-nodes-panel" aria-labelledby="os-nodes-title" {
+            div class="ss-panel-head" {
+                h2 id="os-nodes-title" { "Search nodes" }
+                p class="ss-fresh" id="os-nodes-fresh" role="status" aria-live="polite" { "not loaded yet" }
+            }
+            p class="hint" {
+                "Roles, topology labels and resources come from "
+                code { "_nodes" }
+                " and "
+                code { "_nodes/stats" }
+                "; hosted shard counts come from "
+                code { "_cat/shards" }
+                "."
+            }
+            div class="row" {
+                (text_field("os-nodes-q", "Filter by name, role or label", "", None))
+                button type="button" class="secondary" id="os-nodes-refresh" { "Refresh" }
+                button type="button" class="secondary" id="os-pause" aria-pressed="false" { "Pause refresh" }
+            }
+            div class="ss-error" id="os-nodes-error" role="alert" hidden {}
+            div id="os-nodes-body" data-ss-scroll="1" { (skeleton("os-nodes-skeleton", 4)) }
+        }
+    }
+}
+
+/// Search-console node detail (`023` T211).
+pub fn os_node_detail_panel(node_id: &str) -> Markup {
+    html! {
+        div class="ss-stack" id="os-node-detail" data-node-id=(node_id) {
+            div class="ss-error" id="os-node-error" role="alert" hidden {}
+            (panel("os-node-facts", "Node", html! {
+                div id="os-node-facts-body" { (skeleton("os-node-facts-skeleton", 4)) }
+            }))
+            (panel("os-node-shards", "Hosted shards", html! {
+                p class="hint" { "Shards this node holds, from " code { "_cat/shards" } "." }
+                div id="os-node-shards-body" data-ss-scroll="1" { (skeleton("os-node-shards-skeleton", 3)) }
+            }))
+            (panel("os-node-metrics", "Resources and thread pools", html! {
+                div id="os-node-metrics-body" { (skeleton("os-node-metrics-skeleton", 4)) }
+            }))
+            (panel("os-node-threads", "Thread and task state", html! {
+                p class="hint" {
+                    "Everything this node is doing right now, from "
+                    code { "_nodes/stats" }
+                    " and "
+                    code { "_tasks" }
+                    ". A JVM thread dump is not part of this runtime: "
+                    code { "_nodes/hot_threads" }
+                    " is refused by the server and the refusal is shown verbatim."
+                }
+                div id="os-node-threads-body" { (skeleton("os-node-threads-skeleton", 2)) }
+                div id="os-node-hot-threads" class="ss-unavailable" hidden {}
+            }))
+            p { a href="/ui/nodes" { "Back to the node roster" } }
+        }
+    }
+}
+
+/// Breadcrumb tail for a node detail link.
+pub fn os_node_href(node_id: &str) -> String {
+    format!("/ui/nodes/{}", shell::encode_cursor(node_id))
 }

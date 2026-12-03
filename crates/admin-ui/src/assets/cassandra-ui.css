@@ -1,0 +1,120 @@
+/* Cassandra console (`/ui/cassandra`) — tabs, cards and CQL result tables.
+   Tokens come from ui.css; this file only adds the engine-specific layout. */
+
+.cql-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ss-space-1);
+  margin: 0 0 var(--ss-space-4);
+  border-bottom: 1px solid var(--ss-line);
+  padding-bottom: var(--ss-space-2);
+}
+
+.cql-tabs button {
+  background: transparent;
+  color: var(--ss-ink);
+  border: 1px solid transparent;
+  border-radius: var(--ss-radius-pill);
+  padding: var(--ss-space-1) var(--ss-space-3);
+  font: inherit;
+  font-size: var(--ss-text-sm);
+  cursor: pointer;
+}
+
+.cql-tabs button:hover { background: var(--ss-surface-2); }
+
+.cql-tabs button.active {
+  background: var(--ss-accent);
+  color: var(--ss-accent-ink);
+  border-color: var(--ss-accent);
+}
+
+.cql-tabs button:focus-visible {
+  outline: var(--ss-focus-width) solid var(--ss-focus-ring);
+  outline-offset: var(--ss-focus-offset);
+}
+
+.cql-body { display: flex; flex-direction: column; gap: var(--ss-space-4); }
+
+.cql-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: var(--ss-space-3);
+}
+
+.cql-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ss-space-1);
+  padding: var(--ss-space-3);
+  background: var(--ss-surface);
+  border: 1px solid var(--ss-line);
+  border-radius: var(--ss-radius-md);
+  box-shadow: var(--ss-elev-1);
+}
+
+.cql-card-label {
+  font-size: var(--ss-text-xs);
+  color: var(--ss-ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.cql-card-value {
+  font-family: var(--ss-font-mono);
+  font-size: var(--ss-text-md);
+  overflow-wrap: anywhere;
+}
+
+.cql-table-wrap { overflow-x: auto; }
+
+.cql-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--ss-text-sm);
+}
+
+.cql-table th,
+.cql-table td {
+  text-align: left;
+  padding: var(--ss-space-1) var(--ss-space-2);
+  border-bottom: 1px solid var(--ss-line);
+  vertical-align: top;
+}
+
+.cql-table th {
+  color: var(--ss-ink-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cql-table td { overflow-wrap: anywhere; }
+
+.cql-table code,
+.cql-ddl {
+  font-family: var(--ss-font-mono);
+  font-size: var(--ss-text-xs);
+}
+
+.cql-ddl {
+  background: var(--ss-surface-2);
+  border-radius: var(--ss-radius-sm);
+  padding: var(--ss-space-3);
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.cql-list { margin: 0; padding-left: var(--ss-space-5); }
+.cql-list li { margin: var(--ss-space-1) 0; }
+.cql-list a { color: var(--ss-accent); }
+.cql-list a.active { font-weight: 600; text-decoration: underline; }
+
+#cassandra-mount .field { min-width: 12rem; }
+#cassandra-mount .row { align-items: flex-end; }
+#cassandra-mount button.danger {
+  background: var(--ss-bad);
+  border-color: var(--ss-bad);
+  color: #fff;
+}
+
+#cassandra-status.err { color: var(--ss-bad); }

@@ -12,6 +12,8 @@ spacestorage-types = { path = "../types" }
 spacestorage-compat = { path = "../compat" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
+spacestorage-storage = { path = "../storage" }
+spacestorage-codec = { path = "../codec" }
 spacestorage-tenancy = { path = "../tenancy" }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -19,8 +21,13 @@ bytes = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+crc32fast = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util"] }
 spacestorage-authz = { path = "../authz" }

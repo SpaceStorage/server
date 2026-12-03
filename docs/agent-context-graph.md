@@ -29,7 +29,7 @@ flowchart TB
 |-------|------|------|
 | Constitution | `.specify/memory/constitution.md` | Non-negotiable principles |
 | Intent | `.specify/intent/` | Speckit input; wins over `start` per domain |
-| Specs | `specs/001`–`016` | Spec, plan, contracts, `tasks.md` |
+| Specs | `specs/001`–`023` | Spec, plan, contracts, `tasks.md` (17–23 below) |
 | Milestones | `docs/milestones/` | Slice ledger `007-complete-product` (slices 1–11 closed). Product tip `009-full-product` |
 | Code | `crates/` | Implementation |
 | Gate | `cargo test -p spacestorage-conformance` | One-server merge gate |
@@ -69,6 +69,29 @@ flowchart LR
 Slice 11 closed on `007-complete-product`. The product tip is [`009-full-product`](milestones/009-full-product.md) (live Raft TCP and the later-not-first mounts). Its Deferred section is the current residual list.
 
 `016` selects and proves the 1–5 subset (release profile, ledger, starters, conformance). It does not own protocol/type/WAL/membership behavior.
+
+## Protocol and engine features (017–023)
+
+Post-v1 protocol work extends the same process and the same type hierarchy; none
+of it adds a second daemon, a second handler name or a second block format.
+
+| Spec | Surface | Seam |
+|------|---------|------|
+| `017` | Redis dialect coverage | `handler-redis` |
+| `018` | Admin UI modernization | `admin-ui` |
+| `019` | S3 protocol | `handler-s3` |
+| `020` | Vector engine | `vector` |
+| `021` | Time-series engine | `timeseries` |
+| `022` | WebDAV protocol | `handler-webdav` |
+| `023` | OpenSearch-compatible search (`opensearch` is an input alias for the one `elasticsearch` handler) | `crates/search` engine behind `handler-elasticsearch` |
+
+`023` is the search subsystem: `crates/search` owns mapping, analysis, segments,
+shard persistence, query, aggregations, SQL/PPL, ingest, transforms, vector and
+time-series projections, cluster/security services and the capability table.
+Entry points: [`specs/023-opensearch/quickstart.md`](../specs/023-opensearch/quickstart.md),
+matrix [`specs/023-opensearch/artifacts/capability-matrix.json`](../specs/023-opensearch/artifacts/capability-matrix.json)
+(generate/verify with `cargo run -p spacestorage-search --bin os-capability-matrix -- --check`),
+ledger [`009-full-product`](milestones/009-full-product.md) Track 4.
 
 ## First-binary implement waves
 

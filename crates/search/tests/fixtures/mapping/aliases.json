@@ -1,0 +1,23 @@
+{
+  "properties": {
+    "title": {
+      "type": "text",
+      "fields": {
+        "sort": {
+          "type": "keyword"
+        }
+      }
+    },
+    "headline": {
+      "type": "alias",
+      "path": "title"
+    },
+    "headline_sort": {
+      "type": "alias",
+      "path": "title.sort"
+    },
+    "published": {
+      "type": "date"
+    }
+  }
+}

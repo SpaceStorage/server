@@ -88,6 +88,7 @@ impl Default for HandlerRegistry {
 
 pub mod admin_http;
 pub mod admin_tcp;
+pub mod cassandra_admin;
 pub mod console_backend;
 pub mod controlplane_namespaces;
 pub mod echo;
@@ -98,6 +99,7 @@ pub mod redis;
 pub mod session_auth;
 pub mod stub_cluster;
 pub mod ui_reads;
+pub mod ui_os;
 
 pub mod cassandra;
 pub mod clickhouse;
@@ -140,6 +142,159 @@ mod vector_wiring_tests {
                 Arc::ptr_eq(wired, &engine),
                 "{name} must share the node's single vector engine"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_wiring_tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+
+    use spacestorage_compat::DialectProfile;
+    use spacestorage_config::model::{ClusterDecl, NodeConfig, QueryDefaults};
+    use spacestorage_handler_elasticsearch::http::request::ParsedRequest;
+    use spacestorage_handler_elasticsearch::http::response::Body;
+    use spacestorage_handler_elasticsearch::{SessionState, router};
+    use spacestorage_release_profile::ReleaseProfile;
+    use spacestorage_types::ContainerCatalog;
+
+    use super::elasticsearch::{SearchEngineDecision, decide_search_engine};
+    use super::elasticsearch;
+
+    fn config(data_dir: Option<&Path>) -> NodeConfig {
+        NodeConfig {
+            node_name: "search-node".into(),
+            threads: Some(2),
+            drain_timeout: Duration::from_secs(1),
+            log_level: "info".into(),
+            log_format: "text".into(),
+            admin_token_file: None,
+            disable_admin: false,
+            disable_admin_http: false,
+            entrypoints: Vec::new(),
+            buffers: BTreeMap::new(),
+            cluster: ClusterDecl::default(),
+            keys: Default::default(),
+            query_defaults: QueryDefaults::default(),
+            labels: BTreeMap::new(),
+            storage_data_dir: data_dir.map(|p| p.to_string_lossy().into_owned()),
+            storage: Default::default(),
+            limits: spacestorage_config::model::EffectiveLimits::built_in(),
+            query: Default::default(),
+            metrics: Default::default(),
+            log_kafka: None,
+            log_syslog: None,
+            jobs: spacestorage_config::model::JobsDecl::default(),
+            kafka_ingests: Vec::new(),
+            namespaces: Vec::new(),
+            protocols: Default::default(),
+        }
+    }
+
+    /// 023 T064: the node builds **one** engine and injects that very handle, so
+    /// an index created through one connection is visible on every connection.
+    #[test]
+    fn node_builds_one_search_engine_and_shares_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(Some(dir.path()));
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::complete_product()));
+        let SearchEngineDecision::Build(engine) = decide_search_engine(
+            ReleaseProfile::CompleteProduct,
+            &cfg,
+            &dir.path().join("node.conf"),
+            Arc::clone(&catalog),
+        ) else {
+            panic!("a complete-product node with storage.data_dir must own a search engine");
+        };
+
+        let first = elasticsearch::ElasticsearchPortHandler::new(Arc::clone(&catalog))
+            .with_search(Arc::clone(&engine));
+        let second = elasticsearch::ElasticsearchPortHandler::new(Arc::clone(&catalog))
+            .with_search(Arc::clone(&engine));
+
+        for (name, port) in [("first", &first), ("second", &second)] {
+            let wired = port
+                .wired_search()
+                .unwrap_or_else(|| panic!("{name} port has no wired search engine"));
+            assert!(
+                Arc::ptr_eq(wired, &engine),
+                "{name} must share the node's single search engine"
+            );
+        }
+    }
+
+    /// 023 T065: a profile that forbids the handler builds no engine, and the
+    /// registered handler answers every route with `503 search_engine_unavailable`
+    /// naming that profile instead of serving fake data.
+    #[tokio::test]
+    async fn first_binary_node_has_no_engine_and_refuses_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(Some(dir.path()));
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::complete_product()));
+        let decision = decide_search_engine(
+            ReleaseProfile::FirstBinary,
+            &cfg,
+            &dir.path().join("node.conf"),
+            Arc::clone(&catalog),
+        );
+        let reason = match decision {
+            SearchEngineDecision::Refuse(reason) => reason,
+            SearchEngineDecision::Build(_) => {
+                panic!("the first-binary profile must not build a search engine")
+            }
+        };
+        assert!(reason.contains("first-binary"), "{reason}");
+
+        let port = elasticsearch::ElasticsearchPortHandler::new(Arc::clone(&catalog))
+            .refusing_search(reason.clone());
+        assert!(port.wired_search().is_none(), "no engine may be wired");
+
+        let mut session = SessionState::demo(catalog);
+        session.profile = DialectProfile::CompleteProduct;
+        session.search_absent_reason = Some(reason.clone());
+        let reply = router::route_http(
+            &mut session,
+            &ParsedRequest {
+                method: "GET".into(),
+                target: "/".into(),
+                path: "/".into(),
+                query: None,
+                headers: Vec::new(),
+                body: Vec::new(),
+                http_10: false,
+            },
+        )
+        .await;
+        assert_eq!(reply.status, 503);
+        let Body::Json(body) = reply.body else {
+            panic!("the refusal must be a JSON envelope");
+        };
+        assert_eq!(body["error"]["type"], "search_engine_unavailable");
+        assert_eq!(body["error"]["reason"], reason.as_str());
+    }
+
+    /// 023 T065: a node with neither `storage.data_dir` nor drives builds no
+    /// engine either — the refusal names the missing durable storage.
+    #[test]
+    fn a_node_without_durable_storage_has_no_engine() {
+        let cfg = config(None);
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::complete_product()));
+        let decision = decide_search_engine(
+            ReleaseProfile::CompleteProduct,
+            &cfg,
+            Path::new("/tmp/node.conf"),
+            catalog,
+        );
+        match decision {
+            SearchEngineDecision::Refuse(reason) => {
+                assert!(reason.contains("storage.data_dir"), "{reason}");
+            }
+            SearchEngineDecision::Build(_) => {
+                panic!("a node without durable storage must not build a search engine")
+            }
         }
     }
 }

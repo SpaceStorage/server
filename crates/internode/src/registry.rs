@@ -32,6 +32,10 @@ pub const MSG_SHUFFLE_PULL: u16 = 32;
 pub const MSG_STAGE_ABORT: u16 = 33;
 /// Job status notify (005).
 pub const MSG_JOB_STATUS: u16 = 34;
+/// One federated search query to a SpaceStorage peer (023 Increment 11;
+/// `FR-OS-1505`). The payload is `{index, body}` and the reply is
+/// `{ok, response}` or `{ok:false, error}`.
+pub const MSG_SEARCH_QUERY: u16 = 40;
 
 pub fn is_known(msg_type: u16) -> bool {
     matches!(
@@ -57,6 +61,7 @@ pub fn is_known(msg_type: u16) -> bool {
             | MSG_SHUFFLE_PULL
             | MSG_STAGE_ABORT
             | MSG_JOB_STATUS
+            | MSG_SEARCH_QUERY
     )
 }
 

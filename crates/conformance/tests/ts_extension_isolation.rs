@@ -81,12 +81,12 @@ fn registering_timeseries_additions_leaves_the_baseline_byte_for_byte_unchanged(
     assert!(baseline.get("timeseries_segment").is_none());
     assert!(baseline.get("mergetree").is_none());
 
-    // `complete_product()` is base + vector (+2) + timeseries (+3).
+    // `complete_product()` is base + vector (+2) + timeseries (+3) + search (+2).
     let complete = TypeCatalog::complete_product();
-    assert_eq!(complete.len(), baseline_count + 5);
+    assert_eq!(complete.len(), baseline_count + 7);
     assert_eq!(
         complete.len(),
-        TypeCatalog::complete_product_base().len() + 5
+        TypeCatalog::complete_product_base().len() + 7
     );
     // The complete catalog has no duplicate-name shadowing: the dump is 1:1.
     assert_eq!(dump(&complete).len(), complete.len());
@@ -141,10 +141,15 @@ fn complete_product_grows_by_three_over_the_vector_baseline() {
         );
     }
 
-    // The shipped `complete_product()` is exactly base + vector + timeseries.
+    // The shipped `complete_product()` is exactly base + vector + timeseries
+    // + search.
+    let mut with_search = TypeCatalog::complete_product_base();
+    with_search.register_vector_extension();
+    with_search.register_timeseries_extension();
+    with_search.register_search_extension();
     let complete = TypeCatalog::complete_product();
-    assert_eq!(complete.len(), vector_baseline.len() + 3);
-    assert_eq!(dump(&complete), dump(&with_timeseries));
+    assert_eq!(complete.len(), vector_baseline.len() + 5);
+    assert_eq!(dump(&complete), dump(&with_search));
 }
 
 /// The new descriptors resolve through the catalog after registration only.

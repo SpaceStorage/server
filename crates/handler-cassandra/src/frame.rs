@@ -17,6 +17,9 @@ pub const OP_QUERY: u8 = 0x07;
 pub const OP_RESULT: u8 = 0x08;
 pub const OP_PREPARE: u8 = 0x09;
 pub const OP_EXECUTE: u8 = 0x0A;
+pub const OP_REGISTER: u8 = 0x0B;
+pub const OP_EVENT: u8 = 0x0C;
+pub const OP_BATCH: u8 = 0x0D;
 pub const OP_AUTH_CHALLENGE: u8 = 0x0E;
 pub const OP_AUTH_RESPONSE: u8 = 0x0F;
 pub const OP_AUTH_SUCCESS: u8 = 0x10;
@@ -28,6 +31,9 @@ pub const RESULT_ROWS: i32 = 0x0002;
 pub const RESULT_PREPARED: i32 = 0x0004;
 
 pub const TYPE_VARCHAR: i16 = 0x000d;
+
+/// CQL version advertised by both `SUPPORTED` and `system.local`.
+pub const CQL_VERSION: &str = "3.4.6";
 
 pub const HEADER_LEN: usize = 9;
 pub const MAX_BODY_LEN: usize = 256 * 1024 * 1024;
@@ -113,12 +119,34 @@ pub fn write_null_bytes(out: &mut Vec<u8>) {
     out.extend_from_slice(&(-1i32).to_be_bytes());
 }
 
+/// `[string map]`: `[short n]` followed by `n` key/value `[string]` pairs.
+///
+/// `STARTUP` and other map bodies carry the count; the old terminator-only
+/// layout was not the protocol's format and broke real drivers.
 pub fn write_string_map(out: &mut Vec<u8>, pairs: &[(&str, &str)]) {
+    out.extend_from_slice(&(pairs.len() as u16).to_be_bytes());
     for (k, v) in pairs {
         write_string(out, k);
         write_string(out, v);
     }
-    write_string(out, "");
+}
+
+/// `[string list]`: `[short n]` then `n` `[string]` values.
+pub fn write_string_list(out: &mut Vec<u8>, values: &[&str]) {
+    out.extend_from_slice(&(values.len() as u16).to_be_bytes());
+    for value in values {
+        write_string(out, value);
+    }
+}
+
+/// `[string multimap]`: `[short n]` then `n` entries of `[string]` key and
+/// `[string list]` values.
+pub fn write_string_multimap(out: &mut Vec<u8>, entries: &[(&str, &[&str])]) {
+    out.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    for (key, values) in entries {
+        write_string(out, key);
+        write_string_list(out, values);
+    }
 }
 
 pub fn read_string(body: &[u8], off: &mut usize) -> Result<String, FrameError> {
@@ -187,25 +215,24 @@ pub fn parse_options(_body: &[u8]) -> Result<(), FrameError> {
 
 pub fn parse_startup(body: &[u8]) -> Result<Vec<(String, String)>, FrameError> {
     let mut off = 0;
-    let mut out = Vec::new();
-    loop {
-        if off + 2 > body.len() {
-            return Err(FrameError::Protocol("short startup map".into()));
-        }
-        let key_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
-        off += 2;
-        if key_len == 0 {
-            break;
-        }
-        if off + key_len > body.len() {
-            return Err(FrameError::Protocol("truncated startup key".into()));
-        }
-        let key = std::str::from_utf8(&body[off..off + key_len])
-            .map_err(|_| FrameError::Protocol("bad utf8".into()))?
-            .to_string();
-        off += key_len;
+    if body.len() < 2 {
+        return Err(FrameError::Protocol("short startup map".into()));
+    }
+    let count = u16::from_be_bytes([body[0], body[1]]) as usize;
+    off += 2;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = read_string(body, &mut off)?;
         let val = read_string(body, &mut off)?;
         out.push((key, val));
+    }
+    // A short count with pairs still present is a protocol error, not a
+    // silently smaller map: the whole body must be accounted for.
+    if off != body.len() {
+        return Err(FrameError::Protocol(format!(
+            "startup map has {} trailing bytes",
+            body.len() - off
+        )));
     }
     Ok(out)
 }
@@ -264,18 +291,39 @@ pub fn encode_prepared_result(version: u8, stream: i16, id: &[u8]) -> Vec<u8> {
     encode_frame(response_version(version), stream, OP_RESULT, 0, &body)
 }
 
-pub fn encode_supported(version: u8, stream: i16) -> Vec<u8> {
+/// `SUPPORTED` for the classification-gated dialect. That path speaks unframed
+/// v4 only, so it must not advertise v5 framing or compression it cannot serve.
+pub fn encode_supported_v4_only(version: u8, stream: i16) -> Vec<u8> {
     let mut body = Vec::new();
-    write_string_map(
+    write_string_multimap(
         &mut body,
         &[
-            ("CQL_VERSION", "3.4.6"),
-            ("COMPRESSION", ""),
-            ("PROTOCOL_VERSION", if (version & 0x7f) == VERSION_V5 as u8 {
-                "5"
-            } else {
-                "4"
-            }),
+            // Single source of the CQL version: `system.rs` reuses this const.
+            ("CQL_VERSION", &[CQL_VERSION]),
+            ("PROTOCOL_VERSIONS", &["4/v4"]),
+        ],
+    );
+    encode_frame(response_version(version), stream, OP_SUPPORTED, 0, &body)
+}
+
+pub fn encode_supported(version: u8, stream: i16) -> Vec<u8> {
+    let mut body = Vec::new();
+    // `PAGE_UNIT: BYTES` is the Cassandra 6.0 byte-paging extension carried
+    // inside v5 framing; v4 has neither `0x400` nor this advertisement.
+    let units: &[&str] = if version & 0x7f >= 5 {
+        &["ROWS", "BYTES"]
+    } else {
+        &["ROWS"]
+    };
+    write_string_multimap(
+        &mut body,
+        &[
+            // Single source of the CQL version: `system.rs` reuses this const.
+            ("CQL_VERSION", &[CQL_VERSION]),
+            // Only LZ4 is offered: snappy is deliberately not implemented.
+            ("COMPRESSION", &["lz4"]),
+            ("PROTOCOL_VERSIONS", &["4/v4", "5/v5"]),
+            ("PAGE_UNIT", units),
         ],
     );
     encode_frame(response_version(version), stream, OP_SUPPORTED, 0, &body)

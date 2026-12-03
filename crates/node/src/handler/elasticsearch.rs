@@ -1,14 +1,24 @@
 //! Node adapter for Elasticsearch HTTP handler.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use spacestorage_compat::LimitServices;
+use spacestorage_config::NodeConfig;
 use spacestorage_handler_elasticsearch::ElasticsearchHandler;
+use spacestorage_release_profile::{HandlerBuildSet, ReleaseProfile};
+use spacestorage_search::index::{IndexEngine, SharedCatalog};
+use spacestorage_search::{SearchOptions, SyncMode, VersionBand};
 use spacestorage_types::ContainerCatalog;
 use tokio_util::sync::CancellationToken;
 
 use crate::handler::{ClientStream, Handler};
+
+/// The namespace Increment 1 serves. Basic auth resolves to `demo` and no
+/// multi-namespace routing exists yet (`023` Phase 10 owns per-namespace
+/// engines); the engine is therefore bound to this one namespace.
+pub const SEARCH_NAMESPACE: &str = "demo";
 
 pub struct ElasticsearchPortHandler {
     inner: ElasticsearchHandler,
@@ -34,6 +44,19 @@ impl ElasticsearchPortHandler {
         speak(ElasticsearchHandler::with_limits(catalog, limit_services).with_tenancy(tenancy))
     }
 
+    /// 023 T064: wire the node's one search engine into this handler.
+    pub fn with_search(mut self, search: Arc<IndexEngine>) -> Self {
+        self.inner = self.inner.with_search(search);
+        self
+    }
+
+    /// 023 T065: no engine — every route answers `503 search_engine_unavailable`
+    /// with the profile/reason that prevented the engine from being built.
+    pub fn refusing_search(mut self, reason: impl Into<String>) -> Self {
+        self.inner = self.inner.with_search_refusal(reason);
+        self
+    }
+
     /// 020 T108: wire the shared vector engine so `_knn_search` is reachable.
     pub fn with_vector(
         mut self,
@@ -49,6 +72,18 @@ impl ElasticsearchPortHandler {
         &self,
     ) -> Option<&spacestorage_query::capability::SharedVectorCapability> {
         self.inner.vector.as_ref()
+    }
+
+    /// Test-only: the wired search engine (T064/T065).
+    #[cfg(test)]
+    pub(crate) fn wired_search(&self) -> Option<&Arc<IndexEngine>> {
+        self.inner.search.as_ref()
+    }
+
+    /// Test-only: the recorded absence reason (T065).
+    #[cfg(test)]
+    pub(crate) fn search_refusal(&self) -> Option<&str> {
+        self.inner.search_absent_reason.as_deref()
     }
 }
 
@@ -78,6 +113,85 @@ impl Handler for ElasticsearchPortHandler {
     fn dialect(&self) -> Option<spacestorage_compat::DialectProfile> {
         Some(self.inner.profile)
     }
+}
+
+/// What `Node::boot` does about the search engine (`023` T065).
+pub(crate) enum SearchEngineDecision {
+    /// Build and wire the one engine for the process.
+    Build(Arc<IndexEngine>),
+    /// Do not build one; the handler refuses with `503` naming this reason.
+    Refuse(String),
+}
+
+/// Decide whether this node may own a search engine, and build it if it may.
+///
+/// Two refusals are honest rather than silent: a release profile that forbids
+/// the `elasticsearch` handler, and a node with no durable storage at all
+/// (`storage.data_dir` and `storage.drives` both absent — the same condition
+/// `lifecycle::restore_storage` uses to skip WAL restore). Neither path serves
+/// fake data.
+pub(crate) fn decide_search_engine(
+    profile: ReleaseProfile,
+    cfg: &NodeConfig,
+    config_path: &Path,
+    catalog: SharedCatalog,
+) -> SearchEngineDecision {
+    if HandlerBuildSet::for_profile(profile).is_forbidden("elasticsearch") {
+        return SearchEngineDecision::Refuse(format!(
+            "the [{}] release profile forbids the [elasticsearch] handler, so no search \
+             engine is wired into this node",
+            profile.as_str()
+        ));
+    }
+    if cfg.storage_data_dir.is_none() && cfg.storage.drives.is_empty() {
+        return SearchEngineDecision::Refuse(
+            "this node has neither [storage.data_dir] nor [storage.drives], so no durable \
+             search engine is wired; set storage.data_dir"
+                .to_string(),
+        );
+    }
+    let sync = match cfg.storage.sync.as_deref() {
+        // Same parse `lifecycle::restore_storage` applies to the WAL; an
+        // invalid mode is named instead of silently defaulted.
+        Some(text) => match SyncMode::parse(text) {
+            Ok(mode) => mode,
+            Err(error) => {
+                return SearchEngineDecision::Refuse(format!(
+                    "[storage.sync] is [{text}], which is not a sync mode: {error}"
+                ))
+            }
+        },
+        None => SyncMode::Fdatasync,
+    };
+    // `contracts/http-surface-increment1.md` §7: the band is configuration and
+    // is never a hardcoded release. `protocols.opensearch` carries no band
+    // field yet (only the handler alias), so the documented default stands.
+    let version_band = VersionBand::default();
+    let options = SearchOptions {
+        version_band,
+        ..SearchOptions::rooted_at(index_root(cfg, config_path))
+    };
+    SearchEngineDecision::Build(Arc::new(IndexEngine::new(
+        options,
+        catalog,
+        SEARCH_NAMESPACE,
+        cfg.node_name.clone(),
+        sync,
+    )))
+}
+
+/// `<storage.data_dir>` when configured, else `<config parent>/data` — the
+/// same fallback `lifecycle::restore_storage` and `start_membership` use.
+fn index_root(cfg: &NodeConfig, config_path: &Path) -> PathBuf {
+    cfg.storage_data_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            config_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("data")
+        })
 }
 
 #[cfg(test)]

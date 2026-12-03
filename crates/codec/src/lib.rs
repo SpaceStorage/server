@@ -342,6 +342,18 @@ impl Codec {
     }
 }
 
+/// Raw LZ4 block compression, with no length prefix. The Cassandra native
+/// protocol keeps the uncompressed length out of band (v5 frame header, v4
+/// body prefix), unlike [`compress`] which prepends one.
+pub fn compress_lz4_block(input: &[u8]) -> Vec<u8> {
+    codec::lz4::compress_block(input)
+}
+
+/// Raw LZ4 block decompression with a known uncompressed length.
+pub fn decompress_lz4_block(input: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, CodecError> {
+    codec::lz4::decompress_block(input, uncompressed_len)
+}
+
 /// Compress one block with `codec` at `level` (levels apply to `zstd` only).
 pub fn compress(codec: Codec, level: Option<i32>, input: &[u8]) -> Result<Vec<u8>, CodecError> {
     match codec {

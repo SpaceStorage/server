@@ -1597,16 +1597,63 @@ fn classify_elasticsearch(profile: DialectProfile, v: &str) -> ClassifyOutcome {
     match v {
         "INDEX"
         | "GET"
+        | "PUT"
         | "DELETE"
+        | "HEAD"
+        | "ROOT"
+        | "INFO"
+        | "CREATE"
         | "CREATE_INDEX"
+        | "GET_INDEX"
+        | "PUT_INDEX"
+        | "DELETE_INDEX"
+        | "HEAD_INDEX"
+        | "MAPPING"
+        | "GET_MAPPING"
+        | "PUT_MAPPING"
+        | "DOC"
+        | "GET_DOC"
+        | "PUT_DOC"
+        | "POST_DOC"
+        | "DELETE_DOC"
+        | "CREATE_DOC"
+        | "MGET"
+        | "BULK"
         | "CAT"
+        | "CAT/INDICES"
+        | "CLUSTER/HEALTH"
+        | "NODES"
+        | "PLUGINS"
         | "LIST"
         | "SEARCH"
+        | "COUNT"
+        | "MSEARCH"
+        | "FIELD_CAPS"
+        | "REFRESH"
+        | "FLUSH"
+        | "ANALYZE"
+        | "UPDATE"
+        | "DELETE_BY_QUERY"
+        | "UPDATE_BY_QUERY"
+        | "ALIAS"
+        | "SETTINGS"
+        | "OPEN_INDEX"
+        | "CLOSE_INDEX"
+        | "FORCE_MERGE"
+        | "STATS"
+        | "SEGMENTS"
+        | "RECOVERY"
+        | "RESOLVE_INDEX"
+        | "INDEX_TEMPLATE"
+        | "COMPONENT_TEMPLATE"
         | "SEARCH_QUERY_STRING"
         | "SEARCH_MATCH"
         | "SEARCH_TERM"
         | "SEARCH_RANGE"
         | "SEARCH_BOOL" => ClassifyOutcome::Must,
+        // `_plugins/*` routes are Inc-1 Must; the prefix is narrow enough that
+        // an invented route still falls through to MustNot (`023` T015/T016).
+        v if v.starts_with("PLUGINS/") => ClassifyOutcome::Must,
         "AGG" | "AGG_TERMS" | "AGG_MIN" | "AGG_MAX" | "AGG_SUM" | "AGG_AVG" | "AGG_HISTOGRAM"
         | "AGG_VALUE_COUNT" | "AGGREGATIONS" => {
             if matches!(profile, DialectProfile::CompleteProduct) {
@@ -1622,7 +1669,82 @@ fn classify_elasticsearch(profile: DialectProfile, v: &str) -> ClassifyOutcome {
                 ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
             }
         }
-        "ILM" | "INGEST" | "ML" | "CCR" | "SCRIPT" | "SIGNIFICANT_TERMS" | "COMPOSITE"
+        // `_snapshot` (`023` Inc-5) is a complete-product surface.
+        "SNAPSHOT" => {
+            if matches!(profile, DialectProfile::CompleteProduct) {
+                ClassifyOutcome::Must
+            } else {
+                ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
+            }
+        }
+        // Data streams, rollover and the ISM/ILM policy registries (`023`
+        // Inc-8) are complete-product surfaces.
+        "DATA_STREAM" | "ROLLOVER" | "ISM" | "ILM" => {
+            if matches!(profile, DialectProfile::CompleteProduct) {
+                ClassifyOutcome::Must
+            } else {
+                ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
+            }
+        }
+        // Ingest, stored scripts, reindex and SQL/PPL (`023` Inc-9) are
+        // complete-product surfaces and never widen into an earlier profile.
+        "INGEST" | "SCRIPT" | "REINDEX" | "SQL" | "PPL" => {
+            if matches!(profile, DialectProfile::CompleteProduct) {
+                ClassifyOutcome::Must
+            } else {
+                ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
+            }
+        }
+        // Search pipelines, transforms and federation reporting (`023` Inc-11)
+        // are complete-product surfaces; the lexical `ML`/`CCR` refusals above
+        // stay MustNot in every profile.
+        "SEARCH_PIPELINE" | "TRANSFORM" | "FEDERATION" => {
+            if matches!(profile, DialectProfile::CompleteProduct) {
+                ClassifyOutcome::Must
+            } else {
+                ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
+            }
+        }
+        // Cluster/node/cat/task/security (`023` Inc-10) are complete-product
+        // surfaces: the state, stats, settings store, task registry and the
+        // fourteen-domain audit sink do not exist earlier.
+        "CLUSTER/STATE"
+        | "CLUSTER/STATS"
+        | "CLUSTER/SETTINGS"
+        | "CAT/SHARDS"
+        | "CAT/NODES"
+        | "CAT/HEALTH"
+        | "CAT/ALIASES"
+        | "CAT/TEMPLATES"
+        | "CAT/COUNT"
+        | "CAT/SEGMENTS"
+        | "CAT/ALLOCATION"
+        | "CAT/FIELDDATA"
+        | "CAT/MASTER"
+        | "CAT/NODEATTRS"
+        | "CAT/PENDING_TASKS"
+        | "CAT/PLUGINS"
+        | "CAT/RECOVERY"
+        | "CAT/REPOSITORIES"
+        | "CAT/SNAPSHOTS"
+        | "CAT/THREAD_POOL"
+        | "TASKS"
+        | "SECURITY"
+        // Cluster-scope refresh/flush and the remaining `023` Convergence
+        // endpoints (`023` T243–T248) share the same complete-product gate.
+        | "REFRESH_ALL"
+        | "FLUSH_ALL"
+        | "VALIDATE/QUERY"
+        | "SEARCH/SHARDS"
+        | "CACHE/CLEAR"
+        | "NODES/PLUGINS" => {
+            if matches!(profile, DialectProfile::CompleteProduct) {
+                ClassifyOutcome::Must
+            } else {
+                ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
+            }
+        }
+        "ML" | "CCR" | "SIGNIFICANT_TERMS" | "COMPOSITE"
         | "DATE_HISTOGRAM" => {
             ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, v))
         }
@@ -1923,6 +2045,163 @@ mod tests {
             ),
             VerbClass::Must
         );
+    }
+
+    #[test]
+    fn es_inc10_verbs_are_complete_product_only() {
+        // `023` Inc-10: cluster state/stats/settings, the seven extra `_cat`
+        // tables, the task registry and the security pages do not exist before
+        // the complete product.
+        for verb in [
+            "CLUSTER/STATE",
+            "CLUSTER/STATS",
+            "CLUSTER/SETTINGS",
+            "CAT/SHARDS",
+            "CAT/NODES",
+            "CAT/HEALTH",
+            "CAT/ALIASES",
+            "CAT/TEMPLATES",
+            "CAT/COUNT",
+            "CAT/SEGMENTS",
+            "TASKS",
+            "SECURITY",
+        ] {
+            assert_eq!(
+                classify(
+                    DialectProfile::CompleteProduct,
+                    ProtocolId::Elasticsearch,
+                    verb
+                ),
+                VerbClass::Must,
+                "{verb} must be Must for the complete product"
+            );
+            assert_eq!(
+                classify_outcome(
+                    DialectProfile::HandlersComplete,
+                    ProtocolId::Elasticsearch,
+                    verb
+                ),
+                ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, verb)),
+                "{verb} must not widen into handlers-complete"
+            );
+        }
+    }
+
+    #[test]
+    fn es_snapshot_gated() {
+        // `023` Inc-5: `_snapshot` is a complete-product surface, never widened
+        // into the earlier profiles.
+        assert_eq!(
+            classify_outcome(
+                DialectProfile::HandlersComplete,
+                ProtocolId::Elasticsearch,
+                "SNAPSHOT"
+            ),
+            ClassifyOutcome::MustNot(generic_must_not(ProtocolId::Elasticsearch, "SNAPSHOT"))
+        );
+        assert_eq!(
+            classify(
+                DialectProfile::CompleteProduct,
+                ProtocolId::Elasticsearch,
+                "SNAPSHOT"
+            ),
+            VerbClass::Must
+        );
+    }
+
+    /// T015: every Increment-1 route is `Must` once the handler exists, and an
+    /// invented route stays `MustNot` (the classifier never widens by accident).
+    #[test]
+    fn es_inc1_verb_set_is_must_for_handlers_complete() {
+        let inc1 = [
+            "ROOT",
+            "INFO",
+            "HEAD",
+            "GET_INDEX",
+            "PUT_INDEX",
+            "DELETE_INDEX",
+            "HEAD_INDEX",
+            "CREATE_INDEX",
+            "MAPPING",
+            "GET_MAPPING",
+            "PUT_MAPPING",
+            "DOC",
+            "GET_DOC",
+            "PUT_DOC",
+            "POST_DOC",
+            "DELETE_DOC",
+            "CREATE_DOC",
+            "MGET",
+            "BULK",
+            "SEARCH",
+            "COUNT",
+            "REFRESH",
+            "FLUSH",
+            "UPDATE",
+            "DELETE_BY_QUERY",
+            "UPDATE_BY_QUERY",
+            "CAT",
+            "CAT/INDICES",
+            "CLUSTER/HEALTH",
+            "NODES",
+            "PLUGINS",
+        ];
+        for profile in [
+            DialectProfile::HandlersComplete,
+            DialectProfile::CompleteProduct,
+        ] {
+            for verb in inc1 {
+                assert_eq!(
+                    classify_outcome(profile, ProtocolId::Elasticsearch, verb),
+                    ClassifyOutcome::Must,
+                    "{profile:?} {verb} must be Must"
+                );
+            }
+        }
+
+        // `_plugins/*` Inc-1 routes are Must.
+        for verb in ["PLUGINS/_QUERY", "PLUGINS/_STATE", "PLUGINS/_RELOAD"] {
+            assert_eq!(
+                classify(
+                    DialectProfile::HandlersComplete,
+                    ProtocolId::Elasticsearch,
+                    verb
+                ),
+                VerbClass::Must,
+                "{verb}"
+            );
+        }
+
+        // A route that does not exist in Increment 1 is MustNot.
+        for verb in [
+            "NO_SUCH_ROUTE",
+            "SEARCH_PIPELINE",
+            "TRANSFORM",
+            "SQL",
+        ] {
+            assert_eq!(
+                classify(
+                    DialectProfile::HandlersComplete,
+                    ProtocolId::Elasticsearch,
+                    verb
+                ),
+                VerbClass::MustNot,
+                "{verb} must not widen"
+            );
+        }
+
+        // The first binary has no search handler at all.
+        for verb in ["SEARCH", "BULK", "CLUSTER/HEALTH"] {
+            assert_eq!(
+                classify(
+                    DialectProfile::FirstBinary,
+                    ProtocolId::Elasticsearch,
+                    verb
+                ),
+                VerbClass::MustNot,
+                "{verb} before the handler exists"
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use spacestorage_compat::LimitServices;
 use spacestorage_handler_cassandra::CassandraHandler;
+use spacestorage_handler_cassandra::engine::CassandraEngine;
 use spacestorage_query::SharedTimeseriesOps;
 use spacestorage_tenancy::NamespaceControl;
 use spacestorage_types::ContainerCatalog;
@@ -15,6 +16,8 @@ use crate::handler::{ClientStream, Handler};
 
 pub struct CassandraPortHandler {
     inner: CassandraHandler,
+    /// Shared handle to the node's Cassandra engine, opened during startup.
+    engine: Option<Arc<tokio::sync::RwLock<Option<Arc<CassandraEngine>>>>>,
 }
 
 impl CassandraPortHandler {
@@ -57,6 +60,15 @@ impl CassandraPortHandler {
         )
     }
 
+    /// Serve the real engine over the native protocol once it is open.
+    pub fn with_engine_handle(
+        mut self,
+        engine: Arc<tokio::sync::RwLock<Option<Arc<CassandraEngine>>>>,
+    ) -> Self {
+        self.engine = Some(engine);
+        self
+    }
+
     /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
     pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
         self.inner = self.inner.with_timeseries(timeseries);
@@ -70,7 +82,10 @@ impl CassandraPortHandler {
 
 fn speak(mut inner: CassandraHandler) -> CassandraPortHandler {
     inner.profile = super::client_dialect();
-    CassandraPortHandler { inner }
+    CassandraPortHandler {
+        inner,
+        engine: None,
+    }
 }
 
 #[async_trait]
@@ -88,7 +103,19 @@ impl Handler for CassandraPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
-        self.inner.serve(stream, cancel).await;
+        let engine = match self.engine.as_ref() {
+            Some(handle) => handle.read().await.clone(),
+            None => None,
+        };
+        match engine {
+            Some(engine) => {
+                self.inner
+                    .for_engine(engine)
+                    .serve(stream, cancel)
+                    .await
+            }
+            None => self.inner.serve(stream, cancel).await,
+        }
     }
 
     fn dialect(&self) -> Option<spacestorage_compat::DialectProfile> {

@@ -1,0 +1,52 @@
+{
+  "dynamic": false,
+  "properties": {
+    "author": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "keyword"
+        },
+        "address": {
+          "type": "object",
+          "dynamic": "strict",
+          "properties": {
+            "city": {
+              "type": "keyword"
+            },
+            "geo": {
+              "type": "object",
+              "properties": {
+                "lat": {
+                  "type": "double"
+                },
+                "lon": {
+                  "type": "double"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "comments": {
+      "type": "nested",
+      "properties": {
+        "author": {
+          "type": "keyword"
+        },
+        "votes": {
+          "type": "integer"
+        },
+        "replies": {
+          "type": "nested",
+          "properties": {
+            "body": {
+              "type": "text"
+            }
+          }
+        }
+      }
+    }
+  }
+}

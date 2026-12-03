@@ -25,6 +25,8 @@
     {"id": "slice-10", "kind": "slice", "specs": ["010", "013"], "first_binary": false},
     {"id": "slice-11", "kind": "slice", "specs": ["009"], "first_binary": false},
     {"id": "016", "kind": "spec", "role": "release-profile / conformance / ledger"},
+    {"id": "017-023", "kind": "spec", "specs": ["017", "018", "019", "020", "021", "022", "023"], "role": "post-v1 protocol and engine features; same process, no second handler name"},
+    {"id": "023-opensearch", "kind": "spec", "path": "specs/023-opensearch/", "role": "OpenSearch-compatible search: quickstart, capability matrix (143 rows), ledger Track 4"},
     {"id": "spacestoraged", "kind": "crate"},
     {"id": "spacestorage", "kind": "crate"},
     {"id": "node", "kind": "crate"},
@@ -42,7 +44,9 @@
     {"id": "conformance", "kind": "crate"},
     {"id": "query", "kind": "crate", "defer": true},
     {"id": "compat", "kind": "crate", "defer": true},
-    {"id": "observability", "kind": "crate", "defer": false, "note": "slice 9 milestoned"}
+    {"id": "observability", "kind": "crate", "defer": false, "note": "slice 9 milestoned"},
+    {"id": "search", "kind": "crate", "note": "023 engine: segments, shard store, query DSL, aggs, SQL/PPL, ingest, transforms, vector/TSDS projections"},
+    {"id": "handler-elasticsearch", "kind": "crate", "note": "one handler for the opensearch/elasticsearch alias"}
   ],
   "edges": [
     {"from": "slice-1", "to": "slice-2", "kind": "implement-after"},
@@ -62,6 +66,8 @@
     {"from": "identity", "to": "internode", "kind": "depends"},
     {"from": "internode", "to": "placement", "kind": "depends"},
     {"from": "node", "to": "spacestoraged", "kind": "depends"},
+    {"from": "search", "to": "handler-elasticsearch", "kind": "depends"},
+    {"from": "handler-elasticsearch", "to": "node", "kind": "depends"},
     {"from": "release-profile", "to": "conformance", "kind": "depends"},
     {"from": "conformance", "to": "milestones", "kind": "gates"},
     {"from": "constitution", "to": "specs", "kind": "supersedes"},

@@ -40,6 +40,21 @@ impl AccessKeyStore {
         self.by_id.read().get(access_key_id).cloned()
     }
 
+    /// Resolve a bearer token against the same key registry (`023` T187): the
+    /// token is the record's `session_token`, never a second credential store.
+    pub fn lookup_session(&self, session_token: &str) -> Option<AccessKeyRecord> {
+        self.by_id
+            .read()
+            .values()
+            .find(|record| record.session_token.as_deref() == Some(session_token))
+            .cloned()
+    }
+
+    /// Revoke one key (`023` FR-OS-1404); `false` when it was already absent.
+    pub fn revoke(&self, access_key_id: &str) -> bool {
+        self.by_id.write().remove(access_key_id).is_some()
+    }
+
     pub fn issue(
         &self,
         access_key_id: impl Into<String>,

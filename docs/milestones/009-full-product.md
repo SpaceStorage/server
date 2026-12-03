@@ -34,6 +34,28 @@
 - Quickstart: `quickstart_full_v1_three_node_raft_and_l0` (3-node + Redis + live Raft TCP + L0)
 - Merge gate: `cargo test -p spacestorage-conformance`
 
+### Track 4 — OpenSearch-compatible search subsystem (`023`)
+
+| Surface | Mount |
+|---|---|
+| Wire protocol | `entrypoint … { handler opensearch; }` → the one `elasticsearch` handler (`023` extends it; no second route tree) |
+| Engine | `crates/search`: `SGF1` segments over `SSB1`, WAL-backed shard store, query DSL, aggregations, scroll/PIT, SQL/PPL, ingest, transforms, TSDS, k-NN projection |
+| Ops surface | cluster/node/`_cat`/`_tasks`, fs snapshots, reroute, slow logs, audit |
+| Web UI | `admin-http` listener `/ui` (13 search pages + the `/v1/ui/os` bridge) |
+| Proof | `specs/023-opensearch/`: 256/256 tasks; matrix 143 rows (96 implemented / 11 partial / 33 unsupported / 3 not-applicable); `cargo test -p spacestorage-conformance --features complete-product` → 1255 passed with 3 pre-existing reds; `spacestorage-search` 464 passed; `os-capability-matrix --check` clean |
+
+Honest limits, each recorded on its matrix row: the HTTP create path refuses
+`number_of_shards > 1`; `_slm` and the S3 snapshot repository are refused by
+name; `nested`/`reverse_nested`, search templates (`_search/template`,
+`_render/template`, `_search_template`, `_msearch/template`), `script_score`,
+sort by a vector field, `_clone`/`_split`/`_shrink` and `_rank_eval` are refused
+by name; `_search/point_in_time` is refused in favour of `_pit`; multi-index
+data-stream search is refused by name; language analyzers are a bounded Snowball
+subset (`OS-D5-002` partial); CCR to a peer is an idempotent `_id` copy, not a
+log follower; differential parity is `unverified` without
+`OS_DIFFERENTIAL_ENDPOINT`; the UI gate is API contract plus static
+accessibility assertions, not a browser/axe run.
+
 ## Deferred (non-goals only)
 
 Honest product non-goals — **not** `still_owed` slices:
@@ -49,6 +71,9 @@ Honest product non-goals — **not** `still_owed` slices:
 
 ```bash
 cargo test -p spacestorage-conformance
+# `023` search surface (the `os_*` suites are feature-gated):
+cargo test -p spacestorage-conformance --features complete-product
+cargo run -p spacestorage-search --bin os-capability-matrix -- --check
 ```
 
 ## Changelog
@@ -57,3 +82,4 @@ cargo test -p spacestorage-conformance
 - **2026-09-27 Track 2**: production mounts for all seven later-not-first surfaces
 - **2026-09-27 Track 3**: full-v1 quickstart + this tip milestone
 - **2026-10-29**: conformance has no `first-binary`, `handlers-complete`, or `complete-product` features. The gate is `cargo test -p spacestorage-conformance`
+- **2026-12-01 `specs/023-opensearch`**: Track 4 — native OpenSearch-compatible search engine, wire surface, ops/security, vector and TSDS projections, search Web UI, generated capability matrix (143 rows). Gate: `cargo test -p spacestorage-conformance --features complete-product` + `os-capability-matrix --check`

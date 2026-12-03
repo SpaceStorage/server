@@ -19,6 +19,20 @@ pub enum ShellSection {
     Audit,
     Map,
     Browse,
+    // Native CQL engine console (`cassandra-ui.js`). Cluster-scoped only.
+    Cassandra,
+    // `023` search console (`FR-OS-1614`). Every section is deep-linkable.
+    Indices,
+    Shards,
+    DataStreams,
+    Ingest,
+    SearchWorkbench,
+    Discover,
+    Visualize,
+    Dashboards,
+    Snapshots,
+    Security,
+    Settings,
 }
 
 impl ShellSection {
@@ -37,6 +51,18 @@ impl ShellSection {
             "/ui/audit" => Some(Self::Audit),
             "/ui/map" => Some(Self::Map),
             "/ui/browse" => Some(Self::Browse),
+            p if p == "/ui/cassandra" || p.starts_with("/ui/cassandra/") => Some(Self::Cassandra),
+            p if p == "/ui/indices" || p.starts_with("/ui/indices/") => Some(Self::Indices),
+            "/ui/shards" => Some(Self::Shards),
+            "/ui/data-streams" => Some(Self::DataStreams),
+            "/ui/ingest" => Some(Self::Ingest),
+            "/ui/search" => Some(Self::SearchWorkbench),
+            "/ui/discover" => Some(Self::Discover),
+            "/ui/visualize" => Some(Self::Visualize),
+            "/ui/dashboards" => Some(Self::Dashboards),
+            "/ui/snapshots" => Some(Self::Snapshots),
+            "/ui/security" => Some(Self::Security),
+            "/ui/settings" => Some(Self::Settings),
             _ => None,
         }
     }
@@ -51,6 +77,18 @@ impl ShellSection {
             Self::Audit => "audit",
             Self::Map => "map",
             Self::Browse => "browse",
+            Self::Cassandra => "cassandra",
+            Self::Indices => "indices",
+            Self::Shards => "shards",
+            Self::DataStreams => "data-streams",
+            Self::Ingest => "ingest",
+            Self::SearchWorkbench => "search",
+            Self::Discover => "discover",
+            Self::Visualize => "visualize",
+            Self::Dashboards => "dashboards",
+            Self::Snapshots => "snapshots",
+            Self::Security => "security",
+            Self::Settings => "settings",
         }
     }
 
@@ -64,7 +102,61 @@ impl ShellSection {
             Self::Audit => "Audit",
             Self::Map => "Cluster map",
             Self::Browse => "Browse",
+            Self::Cassandra => "Cassandra",
+            Self::Indices => "Indices",
+            Self::Shards => "Shards",
+            Self::DataStreams => "Data streams",
+            Self::Ingest => "Ingest",
+            Self::SearchWorkbench => "Search",
+            Self::Discover => "Discover",
+            Self::Visualize => "Visualize",
+            Self::Dashboards => "Dashboards",
+            Self::Snapshots => "Snapshots",
+            Self::Security => "Security",
+            Self::Settings => "Settings",
         }
+    }
+
+    /// Stable deep link (`FR-OS-1614`). A detail page appends its own id.
+    pub fn href(self) -> &'static str {
+        match self {
+            Self::Overview => "/ui/overview",
+            Self::Namespaces => "/ui/namespaces",
+            Self::Nodes => "/ui/nodes",
+            Self::Monitoring => "/ui/monitoring",
+            Self::Jobs => "/ui/jobs",
+            Self::Audit => "/ui/audit",
+            Self::Map => "/ui/map",
+            Self::Browse => "/ui/browse",
+            Self::Cassandra => "/ui/cassandra",
+            Self::Indices => "/ui/indices",
+            Self::Shards => "/ui/shards",
+            Self::DataStreams => "/ui/data-streams",
+            Self::Ingest => "/ui/ingest",
+            Self::SearchWorkbench => "/ui/search",
+            Self::Discover => "/ui/discover",
+            Self::Visualize => "/ui/visualize",
+            Self::Dashboards => "/ui/dashboards",
+            Self::Snapshots => "/ui/snapshots",
+            Self::Security => "/ui/security",
+            Self::Settings => "/ui/settings",
+        }
+    }
+
+    /// `023` search-console sections (everything after `Browse`).
+    pub fn is_search_console(self) -> bool {
+        !matches!(
+            self,
+            Self::Overview
+                | Self::Namespaces
+                | Self::Nodes
+                | Self::Monitoring
+                | Self::Jobs
+                | Self::Audit
+                | Self::Map
+                | Self::Browse
+                | Self::Cassandra
+        )
     }
 
     pub fn affordance_key(self) -> Option<&'static str> {
@@ -74,6 +166,9 @@ impl ShellSection {
             Self::Audit => Some("audit_read"),
             Self::Map => Some("map"),
             Self::Browse => Some("browse"),
+            // The search console follows the caller's session scope; the page
+            // itself is what reports a refusal (`FR-OS-1623`).
+            _ => None,
         }
     }
 }
@@ -104,6 +199,18 @@ pub fn nav_sections(aff: &UiAffordances) -> Vec<ShellSection> {
         Audit,
         Map,
         Browse,
+        Cassandra,
+        Indices,
+        Shards,
+        DataStreams,
+        Ingest,
+        SearchWorkbench,
+        Discover,
+        Visualize,
+        Dashboards,
+        Snapshots,
+        Security,
+        Settings,
     ];
     all.into_iter()
         .filter(|s| match s.affordance_key() {
@@ -167,7 +274,387 @@ pub fn section_allowed_for_scope(section: ShellSection, scope: &str) -> bool {
         | ShellSection::Map
         | ShellSection::Browse => true,
         ShellSection::Monitoring | ShellSection::Audit => false,
+        // The search console is cluster state: a namespace-scoped session has
+        // no per-tenant search surface yet.
+        _ => false,
     }
+}
+
+/// One capability-matrix row a page depends on, as the page renders it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilityRef {
+    pub feature_id: &'static str,
+    pub capability: &'static str,
+    /// `implemented` | `partial` | `unsupported` | `not_applicable`, copied
+    /// from `spacestorage_search::capability::ROWS`. A test in
+    /// `crates/admin-ui/tests/ui_search_pages.rs` fails when the two disagree,
+    /// so a page cannot claim a capability the matrix does not back
+    /// (`FR-OS-1613`, `FR-OS-1615`).
+    pub status: &'static str,
+}
+
+impl CapabilityRef {
+    pub fn is_implemented(&self) -> bool {
+        self.status == "implemented"
+    }
+
+    /// `partial` means the row has a real endpoint for a documented subset. A
+    /// page may ship on it only when it states the documented limitation, which
+    /// [`PageCapability::is_backed`] enforces.
+    pub fn is_partial(&self) -> bool {
+        self.status == "partial"
+    }
+
+    /// Whether this row can back a shipped page at all.
+    pub fn is_supported(&self) -> bool {
+        self.is_implemented() || self.is_partial()
+    }
+}
+
+/// What one search-console page depends on, and whether this build ships it.
+#[derive(Debug, Clone, Copy)]
+pub struct PageCapability {
+    pub section: ShellSection,
+    /// Rows that must all be `implemented` or `partial` for the page to be
+    /// backed.
+    pub required: &'static [CapabilityRef],
+    /// Rows the page documents but does not require (`partial` /
+    /// `not_applicable` surfaces it reports honestly).
+    pub notes: &'static [CapabilityRef],
+    /// The documented limitation a `partial` required row carries. A page that
+    /// ships on a `partial` row must list at least one limitation and mention
+    /// that row id, so a partial capability can never be presented as complete.
+    pub limitations: &'static [&'static str],
+    /// Task that delivers the page. `None` means this build ships it.
+    pub owner_task: Option<&'static str>,
+}
+
+impl PageCapability {
+    /// The capability matrix backs every required row, and every `partial`
+    /// required row is paired with a documented limitation.
+    pub fn is_backed(&self) -> bool {
+        if self.owner_task.is_some() || !self.required.iter().all(CapabilityRef::is_supported) {
+            return false;
+        }
+        self.required
+            .iter()
+            .filter(|row| row.is_partial())
+            .all(|row| {
+                self.limitations
+                    .iter()
+                    .any(|text| text.contains(row.feature_id))
+            })
+    }
+
+    /// Rows to print in the "not available in this build" panel.
+    pub fn blocked_rows(&self) -> Vec<CapabilityRef> {
+        self.required
+            .iter()
+            .chain(self.notes.iter())
+            .copied()
+            .filter(|row| !row.is_supported())
+            .collect()
+    }
+
+    /// Honest reason for an unavailable page.
+    pub fn reason(&self) -> String {
+        if let Some(task) = self.owner_task {
+            return format!("the page is not implemented in this build ({task})");
+        }
+        let blocked = self.blocked_rows();
+        if blocked.is_empty() {
+            return "the capability matrix does not back this page".to_string();
+        }
+        let rows = blocked
+            .iter()
+            .map(|row| format!("{}({})", row.feature_id, row.status))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("the capability matrix marks this page {}", rows)
+    }
+}
+
+const R_HEALTH: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-001",
+    capability: "`_cluster/health` computed from real shard state",
+    status: "implemented",
+};
+const R_CLUSTER_STATS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-007",
+    capability: "`_cluster/stats` real counters",
+    status: "implemented",
+};
+const R_CLUSTER_STATE: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-004",
+    capability: "Routed cluster state (`_cluster/state`) and dynamic `_cluster/settings`",
+    status: "implemented",
+};
+const R_NODES: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-008",
+    capability: "`_nodes`, `_nodes/{id}`, `_nodes/stats`, `_nodes/{id}/stats`",
+    status: "implemented",
+};
+const R_CAT: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-009",
+    capability: "`_cat` tables with `?format=json|yaml|text`, `?h=`, `?v`, `?help`",
+    status: "implemented",
+};
+const R_HOT_THREADS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-012",
+    capability: "`_nodes/hot_threads` JVM thread dump",
+    status: "not_applicable",
+};
+const R_CREATE: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-001",
+    capability: "Create index (`PUT /{index}`)",
+    status: "implemented",
+};
+const R_GET: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-003",
+    capability: "Get index (`GET /{index}`)",
+    status: "implemented",
+};
+const R_DELETE: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-004",
+    capability: "Delete index (`DELETE /{index}`)",
+    status: "implemented",
+};
+const R_OPEN_CLOSE: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-011",
+    capability: "Open/close index (`POST /{index}/_open`, `/_close`)",
+    status: "implemented",
+};
+const R_STATS_SEGMENTS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-013",
+    capability: "Per-index stats and segments (`GET /{index}/_stats`, `/_segments`)",
+    status: "implemented",
+};
+const R_MULTI_SHARD: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-005",
+    capability: "Multi-shard index creation (`number_of_shards > 1`)",
+    status: "partial",
+};
+const R_DATA_STREAMS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D10-001",
+    capability: "Data streams and index lifecycle management",
+    status: "partial",
+};
+const R_INGEST: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D11-001",
+    capability: "Ingest pipelines and processors",
+    status: "implemented",
+};
+const R_SQL_PPL: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D12-001",
+    capability: "SQL and PPL query endpoints",
+    status: "implemented",
+};
+const R_DSL: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D6-001",
+    capability: "`match_all` with `from`/`size`",
+    status: "implemented",
+};
+const R_AGGS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D7-001",
+    capability: "Aggregations (`terms`, `histogram`, `date_histogram`, `range`, `filter`, …)",
+    status: "partial",
+};
+const R_SNAPSHOTS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-003",
+    capability: "Snapshots and SLM (`_snapshot`, `_slm`)",
+    status: "partial",
+};
+const R_SECURITY: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-002",
+    capability: "Authorization model (`_security`, roles, index patterns, audit)",
+    status: "partial",
+};
+const R_SETTINGS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D13-004",
+    capability: "Routed cluster state (`_cluster/state`) and dynamic `_cluster/settings`",
+    status: "implemented",
+};
+const R_TEMPLATES: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-006",
+    capability: "Composable index templates (`/_index_template`)",
+    status: "implemented",
+};
+const R_ALIASES: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D2-008",
+    capability: "Alias management APIs (`_alias`, `_aliases`, `/{index}/_alias`)",
+    status: "implemented",
+};
+const R_FIELD_CAPS: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D4-003",
+    capability: "Field capabilities (`GET /_field_caps`)",
+    status: "implemented",
+};
+const R_PROFILE: CapabilityRef = CapabilityRef {
+    feature_id: "OS-D6-047",
+    capability: "`profile` and the search profiler",
+    status: "unsupported",
+};
+
+/// Every search-console page with the matrix rows it depends on
+/// (`FR-OS-1613`/`FR-OS-1614`).
+pub const SEARCH_PAGES: &[PageCapability] = &[
+    PageCapability {
+        section: ShellSection::Overview,
+        required: &[R_HEALTH, R_CLUSTER_STATS, R_CLUSTER_STATE],
+        notes: &[],
+        limitations: &[],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Nodes,
+        required: &[R_NODES, R_CAT],
+        notes: &[R_HOT_THREADS],
+        limitations: &[],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Indices,
+        required: &[R_CREATE, R_GET, R_DELETE, R_OPEN_CLOSE, R_STATS_SEGMENTS],
+        notes: &[R_MULTI_SHARD],
+        limitations: &[],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Shards,
+        required: &[R_HEALTH, R_CLUSTER_STATE, R_CAT],
+        notes: &[],
+        limitations: &[],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::DataStreams,
+        required: &[R_TEMPLATES, R_ALIASES, R_DATA_STREAMS],
+        notes: &[],
+        limitations: &[
+            "OS-D10-001: one search or write request targets one concrete index; a generation chain with more than one backing index is refused with `data_stream_search` instead of being merged, so this page shows every generation and acts on the current write index",
+            "OS-D10-001: the `shrink`, `allocate`/`allocation`, `set_priority`, `freeze`, `searchable_snapshot` and `downsample` actions are refused by name when a policy is written",
+        ],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Ingest,
+        required: &[R_INGEST],
+        notes: &[],
+        limitations: &[],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::SearchWorkbench,
+        required: &[R_DSL, R_SQL_PPL],
+        notes: &[R_PROFILE],
+        limitations: &[],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Discover,
+        required: &[R_DSL, R_FIELD_CAPS],
+        notes: &[],
+        limitations: &[],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Visualize,
+        required: &[R_AGGS],
+        notes: &[],
+        limitations: &[
+            "OS-D7-001: only the terms, histogram, date_histogram, range, filter and metric aggregations the engine executes are offered; nested, geo and the other named families are refused by name",
+            "OS-D7-001: a visualization targets one concrete index, one alias, or the current write index of a generation chain",
+        ],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Dashboards,
+        required: &[R_DSL, R_AGGS],
+        notes: &[],
+        limitations: &[
+            "OS-D7-001: a panel can only use the aggregation families the engine executes; a refused aggregation is printed with the server's own reason",
+            "OS-D7-001: a dashboard document is stored through the document API in an index the operator names; this build has no saved-objects service",
+        ],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Snapshots,
+        required: &[R_SNAPSHOTS],
+        notes: &[],
+        limitations: &[
+            "OS-D13-003: SLM policies (`_slm`) are refused by name; a snapshot is taken and restored explicitly",
+            "OS-D13-003: only the filesystem repository is served; the S3 repository needs the `019` object-store library API",
+        ],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Security,
+        required: &[R_SECURITY],
+        notes: &[],
+        limitations: &[
+            "OS-D13-002: the page is read-only; user, role and security-config mutation is refused by name",
+            "OS-D13-002: no API-key management endpoint exists in this build, so the page offers none instead of a dead control",
+            "OS-D13-002: document-level and field-level security do not exist, and a node without a wired identity store answers with the handler's own refusal",
+        ],
+        owner_task: None,
+    },
+    PageCapability {
+        section: ShellSection::Settings,
+        required: &[R_SETTINGS, R_CLUSTER_STATS],
+        notes: &[],
+        limitations: &[
+            "`_cluster/allocation/explain` names the real `010` planner decision; with one data node a replica copy is `same_shard`-refused rather than allocated",
+        ],
+        owner_task: None,
+    },
+];
+
+/// The capability record for a search-console section.
+pub fn page_capability(section: ShellSection) -> Option<&'static PageCapability> {
+    SEARCH_PAGES.iter().find(|page| page.section == section)
+}
+
+/// One breadcrumb: label plus the link it points at (`None` = current page).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Crumb {
+    pub label: String,
+    pub href: Option<String>,
+}
+
+/// Breadcrumbs for a path (`FR-OS-1614`). Detail pages keep their filter/time
+/// state in the query string, which the caller passes through.
+pub fn breadcrumbs(section: ShellSection, path: &str) -> Vec<Crumb> {
+    let mut crumbs = vec![
+        Crumb {
+            label: "Console".to_string(),
+            href: Some("/ui/overview".to_string()),
+        },
+        Crumb {
+            label: section.label().to_string(),
+            href: if path.trim_end_matches('/') == section.href() {
+                None
+            } else {
+                Some(section.href().to_string())
+            },
+        },
+    ];
+    if let Some(detail) = detail_id(section, path) {
+        crumbs.push(Crumb {
+            label: detail,
+            href: None,
+        });
+    }
+    crumbs
+}
+
+/// The detail id in `/ui/indices/{name}` (or `nodes/{id}`, `jobs/{id}`).
+pub fn detail_id(section: ShellSection, path: &str) -> Option<String> {
+    let base = section.href().trim_end_matches('/');
+    let rest = path.trim_end_matches('/').strip_prefix(base)?.trim_start_matches('/');
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 impl UiAffordances {
@@ -240,7 +727,7 @@ pub fn page_close_on_byte_budget<T: Serialize>(
 ) -> Option<String> {
     let mut size = 2; // `[]`
     let mut keep = 0;
-    for (row, key) in rows.iter().zip(sort_keys.iter()) {
+    for row in rows.iter() {
         let json = serde_json::to_vec(&serializer(row)).unwrap_or_default();
         let next = size + json.len() + if keep > 0 { 1 } else { 0 };
         if next > PAGE_BYTE_CAP {

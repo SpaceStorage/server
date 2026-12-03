@@ -1,0 +1,146 @@
+{
+  "artifact": "os-perf-v1",
+  "declared_reference_profile": "specs/023-opensearch/artifacts/perf-profile.json",
+  "failures": [],
+  "fixture": {
+    "aggregation_fixture_documents": 10000,
+    "bulk_batch_documents": 1000,
+    "docs_per_index": 10000,
+    "indices": 2,
+    "install_secs": 0.583,
+    "installed": {
+      "bytes": 1529051,
+      "documents": 20000,
+      "indices": 2,
+      "segments": 20,
+      "shards": 10
+    },
+    "profile": "os_perf_v1",
+    "restart_fixture": {
+      "documents": 5000,
+      "segments": 50,
+      "shards": 50
+    },
+    "seed": "0x5eed0f0beef",
+    "segments_per_shard": 2,
+    "shards": 5
+  },
+  "generated_at": "2026-12-01T12:52:21Z",
+  "generated_by": "crates/conformance/tests/os_perf.rs",
+  "host": {
+    "build_profile": "release",
+    "cpus": 14,
+    "hostname": "mac2925",
+    "platform": "Darwin 27.2.0 arm64",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (Homebrew)",
+    "sync_mode": "fdatasync"
+  },
+  "measurements": [
+    {
+      "ceiling": 8000.0,
+      "comparison": "ge",
+      "derivation": "10000 documents over 0.320 s of sequential single-task bulk on one connection; the rate is therefore already per vCPU (one task, no parallelism divided out). Each 1 000-document batch stages every item into its shard's WAL and pays one group-commit flush for the request, so the request costs one durability syscall per shard instead of one per document (`index.translog.durability: request`)",
+      "id": "bulk_throughput",
+      "measured": 31237.338,
+      "result": "pass",
+      "samples": 10000,
+      "shape": "NDJSON _bulk, 1 000 documents per batch, 4 short fields",
+      "stat": "docs/s",
+      "unit": "docs/s per vCPU"
+    },
+    {
+      "ceiling": 4.0,
+      "comparison": "le",
+      "derivation": "200 timed engine searches after 20 warmup; nearest-rank percentile; min 1.620 ms, max 1.780 ms",
+      "id": "term_latency",
+      "measured": 1.692,
+      "result": "pass",
+      "samples": 200,
+      "shape": "term on `tag` (keyword), size 10",
+      "stat": "p50",
+      "unit": "ms"
+    },
+    {
+      "ceiling": 25.0,
+      "comparison": "le",
+      "derivation": "200 timed engine searches after 20 warmup; nearest-rank percentile; min 1.620 ms, max 1.780 ms",
+      "id": "term_latency",
+      "measured": 1.772,
+      "result": "pass",
+      "samples": 200,
+      "shape": "term on `tag` (keyword), size 10",
+      "stat": "p99",
+      "unit": "ms"
+    },
+    {
+      "ceiling": 9.0,
+      "comparison": "le",
+      "derivation": "200 timed engine searches after 20 warmup; nearest-rank percentile; min 2.944 ms, max 3.118 ms",
+      "id": "bool_three_latency",
+      "measured": 3.044,
+      "result": "pass",
+      "samples": 200,
+      "shape": "bool: must term + should match + filter range",
+      "stat": "p50",
+      "unit": "ms"
+    },
+    {
+      "ceiling": 60.0,
+      "comparison": "le",
+      "derivation": "200 timed engine searches after 20 warmup; nearest-rank percentile; min 2.944 ms, max 3.118 ms",
+      "id": "bool_three_latency",
+      "measured": 3.108,
+      "result": "pass",
+      "samples": 200,
+      "shape": "bool: must term + should match + filter range",
+      "stat": "p99",
+      "unit": "ms"
+    },
+    {
+      "ceiling": 40.0,
+      "comparison": "le",
+      "derivation": "200 timed engine searches over 10000 documents after 20 warmup; nearest-rank percentile; min 28.378 ms, max 36.156 ms",
+      "id": "filtered_agg_latency",
+      "measured": 28.85,
+      "result": "pass",
+      "samples": 200,
+      "shape": "range filter + date_histogram(fixed_interval=1d) + terms(tag) sub-agg",
+      "stat": "p50",
+      "unit": "ms"
+    },
+    {
+      "ceiling": 250.0,
+      "comparison": "le",
+      "derivation": "200 timed engine searches over 10000 documents after 20 warmup; nearest-rank percentile; min 28.378 ms, max 36.156 ms",
+      "id": "filtered_agg_latency",
+      "measured": 33.113,
+      "result": "pass",
+      "samples": 200,
+      "shape": "range filter + date_histogram(fixed_interval=1d) + terms(tag) sub-agg",
+      "stat": "p99",
+      "unit": "ms"
+    },
+    {
+      "ceiling": 30.0,
+      "comparison": "le",
+      "derivation": "Instant from the start of `restart()` (engine drop + reopen of 50 shards + endpoint rebind) to the first HTTP 200 whose `hits.total.value` is 5000 (100 docs/shard)",
+      "id": "restart_to_searchable",
+      "measured": 1.487,
+      "result": "pass",
+      "samples": 1,
+      "shape": "close, reopen and serve a search on 50 shards",
+      "stat": "seconds",
+      "unit": "s"
+    }
+  ],
+  "notes": [
+    "Every measured value is a wall-clock Instant in this process; nothing is estimated.",
+    "Bulk throughput is sequential single-task, so it is per-vCPU by construction; no parallelism is divided out.",
+    "Percentiles are nearest-rank over the recorded samples.",
+    "Unit tests inside the same process are not run by this binary; the harness owns the machine while it measures (one test, sequential phases)."
+  ],
+  "result": "pass",
+  "scale_note": "The generator, seed and shape are the committed `os_perf_v1` ones; the document count is reduced to 10000 per index (20000 total) so the harness fits a test host. The declared reference profile's 2 x 5 000 000 documents are NOT measured here, and no number below is presented as that profile's result.",
+  "schema_version": 1,
+  "status": "measured"
+}

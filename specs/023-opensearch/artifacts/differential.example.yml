@@ -1,0 +1,45 @@
+# Differential harness example configuration (FR-OS-013 / FR-OS-1803).
+#
+# Copy to a local file OUTSIDE the repository, fill the credential from your
+# secret store, and export OS_DIFFERENTIAL_CONFIG=<path>. Never commit a
+# password, token or private endpoint.
+#
+# Without a configured endpoint every differential case is recorded as
+# "unverified" and MUST NOT be cited as evidence for an `implemented` row.
+
+endpoint: "https://reference-opensearch.example:9200"
+band: "3.0.x"
+
+auth:
+  kind: "basic"            # basic | bearer | api_key
+  username_env: "OS_DIFFERENTIAL_USER"
+  password_env: "OS_DIFFERENTIAL_PASSWORD"
+
+transport:
+  verify_tls: true
+  ca_bundle_env: "OS_DIFFERENTIAL_CA"   # optional
+  timeout_secs: 30
+
+cases:
+  - id: "diff_search_term"
+    test: "os_search_term_keyword"
+    compare: ["hits.total.value", "hits.hits[*]._id", "hits.hits[*]._source"]
+    tolerance: "exact"
+  - id: "diff_search_scores"
+    test: "os_search_bool_must_filter"
+    compare: ["hits.hits[*]._id", "hits.hits[*]._score"]
+    tolerance: "score_relative"        # 1e-6, artifacts/perf-profile.json
+    allow_rank_only: true               # BM25 is not bit-identical to Lucene
+  - id: "diff_agg_terms"
+    test: "os_agg_terms_order"
+    compare: ["aggregations.*.buckets[*].key", "aggregations.*.buckets[*].doc_count"]
+    tolerance: "exact"
+  - id: "diff_agg_percentiles"
+    test: "os_agg_percentiles_tolerance"
+    compare: ["aggregations.*.values"]
+    tolerance: { kind: "relative", value: 0.01 }
+
+report:
+  path: "target/os-differential/report.json"
+  include_raw: false
+  mark_unverified: true

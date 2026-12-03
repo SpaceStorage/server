@@ -2,7 +2,9 @@
 
 mod dispatch;
 mod handler;
+pub mod http;
 pub mod router;
+pub mod routes;
 
 pub use dispatch::{EsReply, SessionState, dispatch};
 pub use router::{route, HttpRequest};

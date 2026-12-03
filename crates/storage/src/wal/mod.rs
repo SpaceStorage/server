@@ -11,6 +11,7 @@ pub use record::{
 };
 pub use replay::replay_segment;
 
+
 use crate::AckKind;
 use crate::error::StorageError;
 use crate::metrics::WalMetrics;
@@ -61,6 +62,43 @@ struct Pending {
     bytes: Vec<u8>,
     notify: Arc<Notify>,
     done: Arc<Mutex<Option<Result<(), StorageError>>>>,
+}
+
+/// A record that has its LSN, is encrypted and sits in the group-commit queue,
+/// but is **not** durable yet.
+///
+/// [`DriveWal::append_pending`] returns one per record; the caller enqueues a
+/// whole request and then calls [`DriveWal::flush_pending`] once, so `N` records
+/// pay one durability syscall instead of `N` — the same trade OpenSearch's
+/// `index.translog.durability: request` makes for one bulk request. The record
+/// is only acknowledged after [`PendingRecord::await_durable`] returns `Ok`, so
+/// an ack still means "durable before I answered".
+///
+/// A concurrent writer that flushes for its own reasons may carry these records
+/// in its batch; the result is published on the same handle either way.
+#[derive(Debug)]
+pub struct PendingRecord {
+    lsn: u64,
+    notify: Arc<Notify>,
+    done: Arc<Mutex<Option<Result<(), StorageError>>>>,
+}
+
+impl PendingRecord {
+    /// The LSN assigned to this record.
+    pub fn lsn(&self) -> u64 {
+        self.lsn
+    }
+
+    /// Wait for the flush that carries this record. Returns the flush's honest
+    /// result: a failed flush fails every record it carried.
+    pub async fn await_durable(&self) -> Result<(), StorageError> {
+        loop {
+            if let Some(result) = self.done.lock().await.take() {
+                return result;
+            }
+            self.notify.notified().await;
+        }
+    }
 }
 
 pub struct DriveWal {
@@ -233,6 +271,14 @@ impl DriveWal {
         self.durable_lsn.load(Ordering::SeqCst)
     }
 
+    /// The `db_wal_*` counters this WAL publishes.
+    ///
+    /// A `_bulk` test uses it to assert that one request pays one durability
+    /// flush rather than one per document.
+    pub fn metrics(&self) -> &Arc<WalMetrics> {
+        &self.metrics
+    }
+
     /// Cumulative bytes durably appended to this WAL.
     ///
     /// The time-series engine publishes it as `db_ts_wal_size_bytes` (`021`
@@ -253,6 +299,28 @@ impl DriveWal {
         payload: Vec<u8>,
         data_key: Option<&[u8; 32]>,
     ) -> Result<DurableAck, StorageError> {
+        let record = self
+            .append_pending(container_id, stamp, ty, payload, data_key)
+            .await?;
+        self.flush_pending().await?;
+        record.await_durable().await?;
+        Ok(self.ack(record.lsn()))
+    }
+
+    /// Assign the LSN, encrypt the payload and enqueue the record for the next
+    /// group-commit flush **without flushing**.
+    ///
+    /// The caller owns the durability decision: enqueue the whole request, call
+    /// [`DriveWal::flush_pending`] once, then await every returned handle. A
+    /// record enqueued this way is never acknowledged before it is durable.
+    pub async fn append_pending(
+        &self,
+        container_id: Uuid,
+        stamp: u64,
+        ty: WalRecordType,
+        payload: Vec<u8>,
+        data_key: Option<&[u8; 32]>,
+    ) -> Result<PendingRecord, StorageError> {
         let lsn = self.next_lsn.fetch_add(1, Ordering::SeqCst);
         let aad = wal_payload_aad(&self.drive_id, lsn, container_id);
         let payload = maybe_encrypt_payload(&payload, data_key, &aad)?;
@@ -275,25 +343,30 @@ impl DriveWal {
                 done: Arc::clone(&done),
             });
         }
-        self.flush_group().await?;
-        loop {
-            if let Some(result) = done.lock().await.take() {
-                result?;
-                break;
-            }
-            notify.notified().await;
-        }
+        Ok(PendingRecord { lsn, notify, done })
+    }
+
+    /// Write and sync everything currently queued as one group-commit batch.
+    ///
+    /// Additive to [`DriveWal::append_durable`]: a caller that enqueued records
+    /// through [`DriveWal::append_pending`] calls this once for the whole batch.
+    pub async fn flush_pending(&self) -> Result<(), StorageError> {
+        self.flush_group().await
+    }
+
+    /// The durable acknowledgement one enqueued record carries once flushed.
+    pub fn ack(&self, lsn: u64) -> DurableAck {
         let kind = if matches!(self.sync, SyncMode::None) {
             AckKind::Memory
         } else {
             AckKind::Durable
         };
-        Ok(DurableAck {
+        DurableAck {
             replica: self.node_id.clone(),
             drive_id: self.drive_id.clone(),
             lsn,
             kind,
-        })
+        }
     }
 
     /// Synchronous append + fsync for the sync durable hook (`013`).
@@ -548,6 +621,145 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].payload, b"hello");
         assert!(metrics.wal_fsync_total.load(Ordering::Relaxed) >= 1);
+    }
+
+    /// A batch of enqueued records pays one fsync, and every record's ack is
+    /// only complete once that flush returns.
+    #[tokio::test]
+    async fn a_pending_batch_pays_one_fsync_and_acks_every_record() {
+        let dir = tempdir().unwrap();
+        let metrics = Arc::new(WalMetrics::default());
+        let wal = DriveWal::open(
+            "default".into(),
+            dir.path().to_path_buf(),
+            SyncMode::Fdatasync,
+            Duration::from_millis(2),
+            1024 * 1024,
+            "n1",
+            Arc::clone(&metrics),
+        )
+        .await
+        .unwrap();
+        let container = Uuid::new_v4();
+        let mut records = Vec::new();
+        for i in 0..64u64 {
+            records.push(
+                wal.append_pending(
+                    container,
+                    i,
+                    WalRecordType::Put,
+                    format!("doc-{i}").into_bytes(),
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        assert_eq!(
+            metrics.wal_fsync_total.load(Ordering::Relaxed),
+            0,
+            "enqueueing alone never fsyncs"
+        );
+        assert_eq!(records.len(), 64);
+        assert_eq!(records[63].lsn() - records[0].lsn(), 63);
+
+        wal.flush_pending().await.unwrap();
+        for record in &records {
+            record.await_durable().await.unwrap();
+        }
+        assert_eq!(
+            metrics.wal_fsync_total.load(Ordering::Relaxed),
+            1,
+            "64 records must cost exactly one durability syscall"
+        );
+        assert!(wal.durable_lsn() >= records[63].lsn());
+
+        let replayed = wal.replay_all().await.unwrap();
+        assert_eq!(replayed.len(), 64);
+        assert_eq!(replayed[63].payload, b"doc-63");
+        assert_eq!(wal.ack(records[63].lsn()).kind, AckKind::Durable);
+
+        // The records written as one batch survive a torn tail: everything the
+        // batch acknowledged is replayed, and only an unacknowledged suffix is
+        // discarded.
+        let seg = wal.path.join(format!("{:016}.wal", 0u64));
+        let mut bytes = std::fs::read(&seg).unwrap();
+        let tail = encode_record(&WalRecord {
+            lsn: 65,
+            container_id: container,
+            stamp: 65,
+            ty: WalRecordType::Put,
+            payload: b"never-acked".to_vec(),
+        });
+        bytes.extend_from_slice(&tail);
+        bytes.truncate(bytes.len() - 4);
+        std::fs::write(&seg, &bytes).unwrap();
+        let reopened = DriveWal::open(
+            "default".into(),
+            dir.path().to_path_buf(),
+            SyncMode::Fdatasync,
+            Duration::from_millis(2),
+            1024 * 1024,
+            "n1",
+            Arc::new(WalMetrics::default()),
+        )
+        .await
+        .unwrap();
+        let replayed = reopened.replay_all().await.unwrap();
+        assert_eq!(
+            replayed.len(),
+            64,
+            "every acknowledged record of the batch survives the torn tail"
+        );
+        assert_eq!(replayed[0].payload, b"doc-0");
+        assert_eq!(replayed[63].payload, b"doc-63");
+        assert!(reopened.next_lsn() >= 65);
+    }
+
+    /// A failed flush fails **every** record it carried: no handle ever reports
+    /// a success the disk did not confirm.
+    #[tokio::test]
+    async fn a_failed_batch_flush_fails_every_record_it_carried() {
+        let dir = tempdir().unwrap();
+        let metrics = Arc::new(WalMetrics::default());
+        let wal = DriveWal::open(
+            "default".into(),
+            dir.path().to_path_buf(),
+            SyncMode::Fdatasync,
+            Duration::from_millis(2),
+            1024 * 1024,
+            "n1",
+            Arc::clone(&metrics),
+        )
+        .await
+        .unwrap();
+        let mut records = Vec::new();
+        for i in 0..8u64 {
+            records.push(
+                wal.append_pending(Uuid::nil(), i, WalRecordType::Put, b"x".to_vec(), None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Make the append fail deterministically (EISDIR, root or not).
+        let segment = wal.path.join(format!("{:016}.wal", 0u64));
+        std::fs::remove_file(&segment).unwrap();
+        std::fs::create_dir(&segment).unwrap();
+
+        assert!(wal.flush_pending().await.is_err(), "the flush is refused");
+        for record in &records {
+            assert!(
+                record.await_durable().await.is_err(),
+                "record {} was carried by the failed flush and must not ack",
+                record.lsn()
+            );
+        }
+        assert_eq!(
+            metrics.wal_fsync_total.load(Ordering::Relaxed),
+            0,
+            "a refused flush never counts as a durability syscall"
+        );
+        std::fs::remove_dir(&segment).unwrap();
     }
 
     #[tokio::test]

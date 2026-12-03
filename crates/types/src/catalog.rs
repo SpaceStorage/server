@@ -47,6 +47,8 @@ impl TypeCatalog {
         let mut t = Self::complete_product_base();
         t.register_vector_extension();
         t.register_timeseries_extension();
+        t.register_search_extension();
+        t.register_cassandra_extension();
         t
     }
 
@@ -101,6 +103,35 @@ impl TypeCatalog {
         for descriptor in crate::timeseries_inventory::timeseries_descriptors() {
             self.types.insert(descriptor.name.clone(), descriptor);
         }
+    }
+
+    /// Register the 023 search extension (`003` FR-045–FR-049). Additive: inserts
+    /// exactly `search_index` (L3 StorageModel) and `document_index` (L2
+    /// Abstraction) with R13's op sets. No baseline descriptor and no baseline
+    /// count changes (`023` FR-OS-002 / FR-OS-006).
+    pub fn register_search_extension(&mut self) {
+        for descriptor in crate::search_inventory::search_descriptors() {
+            self.types.insert(descriptor.name.clone(), descriptor);
+        }
+    }
+
+    /// Register the Cassandra CQL extension. Additive like the other three
+    /// extensions: `cassandra_keyspace` (L2) and `cassandra_table` (L3) are
+    /// inserted, no baseline descriptor is replaced.
+    pub fn register_cassandra_extension(&mut self) {
+        for descriptor in crate::cassandra_inventory::cassandra_descriptors() {
+            self.types.insert(descriptor.name.clone(), descriptor);
+        }
+    }
+
+    /// A catalog containing only the 023 search descriptors, for callers that
+    /// need the extension surface without the baseline (`023` T008).
+    pub fn search_registry() -> Self {
+        let mut t = Self::empty();
+        for descriptor in crate::search_inventory::search_descriptors() {
+            t.types.insert(descriptor.name.clone(), descriptor);
+        }
+        t
     }
 
     /// Number of registered type descriptors (baseline count + any extensions).
@@ -615,6 +646,53 @@ mod tests {
     use crate::schema::{Field, ValueDomain};
     use uuid::Uuid;
 
+    /// T006 (`023` FR-OS-002/FR-OS-006): search registration is additive over the
+    /// `020`/`021` baseline.
+    #[test]
+    fn search_registration_is_additive_over_the_baseline() {
+        let base = TypeCatalog::complete_product_base();
+        let base_count = base.len();
+        let snapshot: Vec<(String, String)> = base
+            .names()
+            .into_iter()
+            .map(|name| {
+                let descriptor = base.get(&name).expect("baseline descriptor");
+                (name, format!("{descriptor:?}"))
+            })
+            .collect();
+
+        let mut extended = TypeCatalog::complete_product_base();
+        extended.register_search_extension();
+        assert_eq!(extended.len(), base_count + 2);
+
+        for (name, before) in &snapshot {
+            let after = extended.get(name).expect("baseline descriptor survives");
+            assert_eq!(
+                &format!("{after:?}"),
+                before,
+                "baseline descriptor {name} changed after search registration"
+            );
+        }
+
+        for name in ["search_index", "document_index"] {
+            assert!(extended.get(name).is_some(), "{name} registered");
+        }
+
+        // The full complete-product catalog is base + 2 vector + 3 time-series
+        // + 2 search + 2 Cassandra.
+        let complete = TypeCatalog::complete_product();
+        assert_eq!(complete.len(), base_count + 9);
+        assert_eq!(
+            TypeCatalog::search_registry().len(),
+            2,
+            "the search registry is exactly the two descriptors"
+        );
+
+        // `complete_product_base()` itself stays free of the extension.
+        assert!(base.get("search_index").is_none());
+        assert!(base.get("document_index").is_none());
+    }
+
     #[test]
     fn default_matches_first_binary_new() {
         let a = TypeCatalog::default();
@@ -882,9 +960,10 @@ mod tests {
 
         // The two containers are resolvable through the catalog.
         assert!(cat.resolve("Vector Collection").is_some());
-        // base + 2 vector + 3 time-series (`021` T031); the baseline set stays
-        // untouched, which `registration_is_additive_over_the_baseline` proves.
-        assert_eq!(cat.len(), TypeCatalog::complete_product_base().len() + 5);
+        // base + 2 vector + 3 time-series (`021` T031) + 2 search (`023`) + 2
+        // Cassandra (`024`); the baseline set stays untouched, which
+        // `registration_is_additive_over_the_baseline` proves.
+        assert_eq!(cat.len(), TypeCatalog::complete_product_base().len() + 9);
     }
 
     /// The `vector_collection` container is creatable through the L3 model path.

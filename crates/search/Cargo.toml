@@ -1,0 +1,58 @@
+[package]
+name = "spacestorage-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "OpenSearch-compatible search engine: mapping, analysis, segments, store, query, aggregations (023)"
+publish = false
+
+[dependencies]
+# Sibling crates reused at the seam (023 plan §Technical Context). The engine
+# owns no parallel hierarchy: bytes are `codec`/`storage`, types are `types`,
+# dialect limits are `compat`, metrics are `observability`.
+spacestorage-codec = { path = "../codec" }
+spacestorage-storage = { path = "../storage" }
+spacestorage-types = { path = "../types" }
+spacestorage-compat = { path = "../compat" }
+spacestorage-observability = { path = "../observability" }
+# The `020` vector engine is the only ANN implementation; `023` projects its
+# `knn_vector` dialect onto it (`FR-OS-801`). There is no dependency back from
+# `vector` onto `search`, so this is a leaf edge.
+spacestorage-vector = { path = "../vector" }
+# The `021` engine is the only time-series implementation; a TSDS index is a
+# projection onto it (`FR-OS-903`/`FR-OS-905`). `021` does not depend back on
+# `search`, so this edge stays a leaf too.
+spacestorage-timeseries = { path = "../timeseries" }
+# `AggFn` is the `021` window vocabulary the projection passes through.
+spacestorage-query = { path = "../query" }
+# Increment 10 reuses the `014` identity store and key registry; there is no
+# second user/role store in `search` (`FR-OS-1401/1403`).
+spacestorage-authz = { path = "../authz" }
+spacestorage-tenancy = { path = "../tenancy" }
+# Increment 11 federates a search over the `012` internode frames (`FR-OS-1505`).
+# `012` does not depend back on `search`, so this stays a leaf edge.
+spacestorage-internode = { path = "../internode" }
+# Cluster reroute and allocation explain ask the `010` placement planner; there
+# is no second placement decision in `search` (`FR-OS-1305`/`FR-OS-1606`).
+spacestorage-placement = { path = "../placement" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+bytes = { workspace = true }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+uuid = { workspace = true }
+roaring = { workspace = true }
+memmap2 = { workspace = true }
+crc32fast = { workspace = true }
+# Analysis: UAX #29 word boundaries and NFKD ASCII folding (023 R3/R4).
+unicode-segmentation = { workspace = true }
+unicode-normalization = { workspace = true }
+# Pattern tokenizer, `pattern_replace` char filter, `regexp` query (023 R9).
+regex = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

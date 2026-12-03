@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -32,6 +32,7 @@ use spacestorage_admin_ui::{
     compose_namespace_list, compose_node_detail, compose_nodes_list, merge_audit_page,
 };
 use super::Handler;
+use crate::handler::cassandra_admin;
 
 pub struct AdminHttpHandler {
     pub node: Arc<Node>,
@@ -104,6 +105,8 @@ fn router(node: Arc<Node>) -> Router {
         .route("/v1/ui/jobs", get(get_ui_jobs))
         .route("/v1/ui/jobs/{id}", get(get_ui_job_detail))
         .route("/v1/ui/audit", get(get_ui_audit))
+        .route("/v1/ui/os", any(ui_os_bridge))
+        .route("/v1/ui/os/{*rest}", any(ui_os_bridge))
         .route("/ui", get(ui_root))
         .route("/ui/overview", get(ui_overview))
         .route("/ui/namespaces", get(ui_shell_page))
@@ -115,8 +118,22 @@ fn router(node: Arc<Node>) -> Router {
         .route("/ui/jobs", get(ui_shell_page))
         .route("/ui/jobs/{*tail}", get(ui_shell_page))
         .route("/ui/audit", get(ui_shell_page))
+        .route("/ui/indices", get(ui_shell_page))
+        .route("/ui/indices/{*tail}", get(ui_shell_page))
+        .route("/ui/shards", get(ui_shell_page))
+        .route("/ui/data-streams", get(ui_shell_page))
+        .route("/ui/ingest", get(ui_shell_page))
+        .route("/ui/search", get(ui_shell_page))
+        .route("/ui/discover", get(ui_shell_page))
+        .route("/ui/visualize", get(ui_shell_page))
+        .route("/ui/dashboards", get(ui_shell_page))
+        .route("/ui/snapshots", get(ui_shell_page))
+        .route("/ui/security", get(ui_shell_page))
+        .route("/ui/settings", get(ui_shell_page))
         .route("/ui/map", get(ui_map_page))
         .route("/ui/browse", get(ui_browse_page))
+        .route("/ui/cassandra", get(ui_shell_page))
+        .route("/ui/cassandra/{*tail}", get(ui_shell_page))
         .route("/ui/cluster", get(ui_cluster_redirect))
         .route("/ui/console", get(ui_console_redirect))
         .route("/ui/assets/{*name}", get(ui_asset))
@@ -144,6 +161,25 @@ fn router(node: Arc<Node>) -> Router {
         .route("/v1/compositions", post(composition_create))
         .route("/v1/billing/estimate", post(billing_estimate))
         .route("/v1/kms/status", get(kms_status))
+        .route("/v1/cassandra/status", get(cassandra_admin::status))
+        .route("/v1/cassandra/schema", get(cassandra_admin::schema))
+        .route(
+            "/v1/cassandra/keyspaces/{keyspace}",
+            get(cassandra_admin::keyspace_detail),
+        )
+        .route(
+            "/v1/cassandra/keyspaces/{keyspace}/tables/{table}",
+            get(cassandra_admin::table_detail),
+        )
+        .route("/v1/cassandra/diagnostics", get(cassandra_admin::diagnostics))
+        .route(
+            "/v1/cassandra/hints",
+            get(cassandra_admin::hints).post(cassandra_admin::replay_hints),
+        )
+        .route("/v1/cassandra/query", post(cassandra_admin::query))
+        .route("/v1/cassandra/flush", post(cassandra_admin::flush))
+        .route("/v1/cassandra/compact", post(cassandra_admin::compact))
+        .route("/v1/cassandra/truncate", post(cassandra_admin::truncate))
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(ADMIN_HTTP_BODY_LIMIT))
         .with_state(node)
@@ -241,7 +277,7 @@ fn record_ui_api_request(node: &Node, status: StatusCode) {
     }
 }
 
-fn with_ui_json(node: &Node, resp: axum::response::Response) -> axum::response::Response {
+pub(super) fn with_ui_json(node: &Node, resp: axum::response::Response) -> axum::response::Response {
     record_ui_api_request(node, resp.status());
     let mut r = with_headers(node, resp);
     spacestorage_admin_ui::apply_shell_security_headers(&mut r);
@@ -365,7 +401,7 @@ fn ui_forbidden() -> axum::response::Response {
         .into_response()
 }
 
-async fn require_ui_session(
+pub(super) async fn require_ui_session(
     node: &Arc<Node>,
     headers: &HeaderMap,
     path: &str,
@@ -912,10 +948,42 @@ fn compat_must_not_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
         .collect()
 }
 
+/// Search-console series (`023` T221, `FR-OS-1624`): process-local counters the
+/// admin UI records for the pages it renders and the bridge calls it serves.
+fn search_ui_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
+    use spacestorage_observability::{LabelSet, SampleKind, SeriesSnapshot};
+    spacestorage_admin_ui::search_ui_series()
+        .into_iter()
+        .map(|series| {
+            let mut labels = LabelSet::new();
+            for (name, value) in &series.labels {
+                let _ = labels.insert(*name, value.as_str());
+            }
+            let kind = match series.kind {
+                spacestorage_admin_ui::MetricKind::Counter => SampleKind::Counter,
+                spacestorage_admin_ui::MetricKind::Gauge => SampleKind::Gauge,
+            };
+            SeriesSnapshot {
+                name: series.name.to_string(),
+                labels,
+                kind,
+                help: series.help,
+                counter: matches!(kind, SampleKind::Counter).then(|| series.value as u64),
+                gauge: matches!(kind, SampleKind::Gauge).then_some(series.value),
+                hist_bounds: None,
+                hist_counts: None,
+                hist_sum: None,
+                hist_count: None,
+            }
+        })
+        .collect()
+}
+
 async fn metrics(State(node): State<Arc<Node>>) -> impl IntoResponse {
     // 008 scrape plus 015 process-local MUST NOT counters (absolute; not re-incremented).
     let mut extra = compat_must_not_series();
     extra.extend(tenancy_usage_series(&node));
+    extra.extend(search_ui_series());
     let body = node
         .metrics
         .render_with_system_extra(&system_snapshot(&node), &extra);
@@ -1607,6 +1675,57 @@ async fn ui_shell_page(
     shell_page_response(spacestorage_admin_ui::pages::shell_html(path, section))
 }
 
+/// Search-console bridge (`023` T207–T213). The browser reads OpenSearch state
+/// through this same-origin route; the handler's own router answers.
+async fn ui_os_bridge(
+    State(node): State<Arc<Node>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let path = uri.path().to_string();
+    if !super::ui_os::bridge_allowed(method.as_str(), &path) {
+        return with_ui_json(&node, super::ui_os::refused(method.as_str(), &path));
+    }
+    let principal = match require_ui_session(&node, &headers, "/ui/overview").await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    if !principal.cluster_admin {
+        return with_ui_json(
+            &node,
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": {
+                        "type": "security_exception",
+                        "reason": "the search console reads cluster state and requires a cluster-scoped session",
+                    },
+                    "status": 403,
+                })),
+            )
+                .into_response(),
+        );
+    }
+    let started = std::time::Instant::now();
+    let response = super::ui_os::bridge(
+        &node,
+        method.as_str(),
+        &path,
+        uri.query(),
+        &headers,
+        body,
+    )
+    .await;
+    let status = response.status();
+    spacestorage_admin_ui::search_ui_metrics().record_bridge(
+        started.elapsed(),
+        status.is_success() || status == StatusCode::NOT_MODIFIED,
+    );
+    with_ui_json(&node, response)
+}
+
 async fn ui_map_page(State(node): State<Arc<Node>>) -> axum::response::Response {
     if !node.admin_ui.read().unwrap().slice11_enabled {
         return slice11_required();
@@ -1683,6 +1802,21 @@ async fn ui_asset(
             include_str!("../../../admin-ui/src/assets/ui.css"),
         )
             .into_response(),
+        "keyed.js" => (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            include_str!("../../../admin-ui/src/assets/keyed.js"),
+        )
+            .into_response(),
+        "search-ui.js" => (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            include_str!("../../../admin-ui/src/assets/search-ui.js"),
+        )
+            .into_response(),
+        "search-ui.css" => (
+            [(header::CONTENT_TYPE, "text/css")],
+            include_str!("../../../admin-ui/src/assets/search-ui.css"),
+        )
+            .into_response(),
         "shell.js" => (
             [(header::CONTENT_TYPE, "application/javascript")],
             spacestorage_admin_ui::pages::SHELL_JS,
@@ -1691,6 +1825,16 @@ async fn ui_asset(
         "shell.css" => (
             [(header::CONTENT_TYPE, "text/css")],
             spacestorage_admin_ui::pages::SHELL_CSS,
+        )
+            .into_response(),
+        "cassandra-ui.js" => (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            spacestorage_admin_ui::pages::CASSANDRA_JS,
+        )
+            .into_response(),
+        "cassandra-ui.css" => (
+            [(header::CONTENT_TYPE, "text/css")],
+            spacestorage_admin_ui::pages::CASSANDRA_CSS,
         )
             .into_response(),
         _ => return StatusCode::NOT_FOUND.into_response(),

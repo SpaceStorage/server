@@ -29,6 +29,9 @@ use uuid::Uuid;
 /// How often the scheduled time-series tick runs (`021` T151).
 pub const TIMESERIES_JOB_TICK: Duration = Duration::from_secs(30);
 
+/// How often the single lifecycle executor runs (`023` T158).
+pub const LIFECYCLE_TICK: Duration = Duration::from_secs(15);
+
 /// Install drive + persist + dual-write hooks on a freshly built node.
 pub fn install(node: &Arc<Node>) {
     let n = Arc::clone(node);
@@ -138,6 +141,54 @@ pub fn spawn_timeseries_job_tick(node: Arc<Node>, engines: EngineRegistry) {
             }
         }
     });
+}
+
+/// Start the node's single lifecycle executor (`023` T158).
+///
+/// The tick resolves the cluster leader from the control plane and passes its
+/// identity only when this node owns the cluster primary. `crates/search` never
+/// links the control plane, so a node that is not the primary always calls the
+/// tick with `None` and the engine performs no lifecycle work.
+pub fn spawn_lifecycle_tick(node: Arc<Node>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::debug!("lifecycle tick deferred: no tokio runtime");
+        return;
+    };
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(LIFECYCLE_TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let Some(engine) = node.search.clone() else {
+                continue;
+            };
+            let leader = lifecycle_leader(&node, engine.node_id()).await;
+            match engine.run_lifecycle_tick(leader.as_deref()).await {
+                Ok(report) if report.leader => {
+                    if report.applied > 0 || !report.errors.is_empty() {
+                        tracing::debug!(
+                            applied = report.applied,
+                            errors = report.errors.len(),
+                            "lifecycle tick"
+                        );
+                    }
+                    for error in &report.errors {
+                        tracing::warn!(error = %error, "lifecycle tick failed");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(error = %error, "lifecycle tick failed"),
+            }
+        }
+    });
+}
+
+/// The leader identity to hand the lifecycle executor, or `None` when this node
+/// is not the cluster primary.
+async fn lifecycle_leader(node: &Node, node_id: &str) -> Option<String> {
+    let cp = node.controlplane.read().await.clone()?;
+    let view = cp.controllers_view().await;
+    (view.cluster_primary == Some(cp.node_id)).then(|| node_id.to_string())
 }
 
 /// Run one scheduled pass over every declared container (`021` T151).

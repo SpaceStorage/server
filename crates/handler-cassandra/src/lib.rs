@@ -1,11 +1,29 @@
 //! Cassandra HandlersComplete dialect — CQL DML/DDL over catalog IR (classify-gated).
 
+pub mod ast;
+pub mod auth;
+pub mod cluster;
 mod cql;
 mod dispatch;
+pub mod engine;
+pub mod events;
+pub mod error;
+pub mod exec;
+pub mod framing;
 mod frame;
 mod handler;
+pub mod keys;
+pub mod lexer;
+pub mod native;
+pub mod parser;
+pub mod schema;
+pub mod store;
+pub mod system;
+pub mod trace;
 mod timeseries;
 mod vector;
+
+pub use error::{CassandraError, Result as CassandraResult};
 
 pub use dispatch::{CassandraReply, SessionState, dispatch, dispatch_cql};
 pub use handler::CassandraHandler;

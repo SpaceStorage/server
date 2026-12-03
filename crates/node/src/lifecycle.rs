@@ -480,12 +480,18 @@ pub async fn start_membership(node: &Node) -> Result<(), String> {
     // T073: inject cluster join secret into fabric (empty↔empty must not succeed).
     // Bootstrap/restore: accepted epochs. Join mode: presented secret from token_file.
     if let Some(secret) = svc.accepted_join_secret() {
-        node.fabric.set_join_secret(secret);
+        node.fabric.set_join_secret(secret.clone());
+        if let Some(search) = node.search.as_ref() {
+            search.set_federation_secret(secret);
+        }
         info!("fabric: join secret injected from membership epochs");
     } else if svc.is_join_mode() {
         match svc.load_presented_secret().await {
             Ok(secret) => {
-                node.fabric.set_join_secret(secret);
+                node.fabric.set_join_secret(secret.clone());
+                if let Some(search) = node.search.as_ref() {
+                    search.set_federation_secret(secret);
+                }
                 info!("fabric: join secret injected from token_file");
             }
             Err(e) => {
@@ -547,7 +553,10 @@ pub async fn drive_first_join(
         | spacestorage_membership::JoinAck::Replaced { .. } => {
             // Re-inject epochs after admit so fabric matches cluster secret epochs.
             if let Some(secret) = svc.accepted_join_secret() {
-                node.fabric.set_join_secret(secret);
+                node.fabric.set_join_secret(secret.clone());
+                if let Some(search) = node.search.as_ref() {
+                    search.set_federation_secret(secret);
+                }
             }
             Ok(())
         }

@@ -25,6 +25,30 @@ pub fn compress(input: &[u8]) -> Vec<u8> {
     lz4_flex::block::compress_prepend_size(input)
 }
 
+/// Compress one block without the size prefix. The Cassandra native protocol
+/// carries the uncompressed length itself: as a frame-header field in v5 and as
+/// a big-endian `[int]` in v4, so neither side may prepend one.
+pub fn compress_block(input: &[u8]) -> Vec<u8> {
+    lz4_flex::block::compress(input)
+}
+
+/// Decompress one raw block against the known uncompressed length.
+pub fn decompress_block(input: &[u8], expected_len: usize) -> Result<Vec<u8>, CodecError> {
+    let decoded = lz4_flex::block::decompress(input, expected_len).map_err(|error| {
+        CodecError::CodecFailure {
+            codec: "lz4",
+            detail: error.to_string(),
+        }
+    })?;
+    if decoded.len() != expected_len {
+        return Err(CodecError::LengthMismatch {
+            expected: expected_len,
+            got: decoded.len(),
+        });
+    }
+    Ok(decoded)
+}
+
 /// Decompress one block and check it against the declared length.
 pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>, CodecError> {
     let decoded = lz4_flex::block::decompress_size_prepended(input).map_err(|error| {

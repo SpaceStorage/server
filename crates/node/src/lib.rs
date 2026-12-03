@@ -16,6 +16,7 @@ pub mod stats;
 
 use crate::buffer::BufferRegistry;
 use crate::effective::EffectiveStore;
+use crate::handler::elasticsearch::{SearchEngineDecision, decide_search_engine};
 use crate::handler::{HandlerRegistry, admin_http, admin_tcp, echo, fabric, postgresql, redis};
 use crate::later_surfaces::LaterSurfaces;
 use crate::lifecycle::{NodeState, NodeStateMachine};
@@ -23,6 +24,7 @@ use crate::stats::Stats;
 use arc_swap::ArcSwap;
 use spacestorage_config::NodeConfig;
 use spacestorage_crypto::SharedKeyAuthority;
+use spacestorage_handler_cassandra::engine::{CassandraEngine, EngineConfig};
 use spacestorage_membership::MembershipService;
 use spacestorage_storage::StorageEngine;
 use spacestorage_types::ContainerCatalog;
@@ -45,6 +47,11 @@ pub struct Node {
     pub stats: Arc<Stats>,
     /// First-binary L3 container catalog (create/describe/CRUD/drop before protocol wiring).
     pub catalog: Arc<RwLock<ContainerCatalog>>,
+    /// The one `023` search engine of this process (`None` → the `elasticsearch`
+    /// handler refuses with `503 search_engine_unavailable`).
+    pub search: Option<Arc<spacestorage_search::index::IndexEngine>>,
+    /// Why `search` is absent (`023` T065): the refusal names this reason.
+    pub search_refusal: Option<String>,
     /// Open storage engine after restore (013); held for runtime I/O.
     pub storage: tokio::sync::RwLock<Option<Arc<StorageEngine>>>,
     /// Optional `014` envelope KeyAuthority for WAL decrypt-on-restore (T065).
@@ -65,6 +72,11 @@ pub struct Node {
     pub metrics: Arc<spacestorage_observability::Metrics>,
     /// Data migration / transform / backup jobs (010).
     pub jobs: Arc<spacestorage_migrate::JobService>,
+    /// The node's Cassandra engine (real CQL engine + native protocol). Opened
+    /// lazily by [`Node::cassandra_engine`] and eagerly during startup.
+    pub cassandra: Arc<tokio::sync::RwLock<Option<Arc<spacestorage_handler_cassandra::engine::CassandraEngine>>>>,
+    /// Base data directory the Cassandra engine opens (`<dir>/cassandra`).
+    cassandra_data_dir: PathBuf,
     /// Admin UI (009 slice 11).
     pub admin_ui: Arc<std::sync::RwLock<spacestorage_admin_ui::AdminUiState>>,
     /// `014` SessionToken store for admin/UI bearer sessions.
@@ -101,6 +113,37 @@ impl Node {
         self.key_authority.read().await.clone()
     }
 
+    /// Open (or return) the node's Cassandra engine. The engine owns the CQL
+    /// schema, the per-table stores, the shared commit log and hinted handoff.
+    pub async fn open_cassandra_engine(&self) -> Result<Arc<CassandraEngine>, String> {
+        let mut guard = self.cassandra.write().await;
+        if let Some(engine) = guard.as_ref() {
+            return Ok(Arc::clone(engine));
+        }
+        let mut config = EngineConfig::new(&self.cassandra_data_dir);
+        {
+            let snapshot = self.config.load();
+            if let Some(name) = snapshot.cluster.name.as_ref() {
+                if !name.is_empty() {
+                    config.cluster_name = name.clone();
+                }
+            }
+        }
+        let engine = CassandraEngine::open(config)
+            .await
+            .map_err(|error| error.to_string())?;
+        *guard = Some(Arc::clone(&engine));
+        Ok(engine)
+    }
+
+    /// The node's Cassandra engine, opening it on first use.
+    pub async fn cassandra_engine(&self) -> Result<Arc<CassandraEngine>, String> {
+        if let Some(engine) = self.cassandra.read().await.as_ref() {
+            return Ok(Arc::clone(engine));
+        }
+        self.open_cassandra_engine().await
+    }
+
     /// Install envelope KeyAuthority (014) for WAL encrypt/decrypt seams.
     pub async fn set_key_authority(&self, auth: Option<SharedKeyAuthority>) {
         *self.key_authority.write().await = auth;
@@ -123,6 +166,16 @@ impl Node {
             .unwrap_or_else(|| "default".into());
         let buffers = BufferRegistry::from_config(&cfg);
         let effective = EffectiveStore::new(&cfg, worker_threads, &threads_source, vec![]);
+        let cassandra_data_dir = cfg
+            .storage_data_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                config_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("data")
+            });
         let replication_dir = cfg
             .storage_data_dir
             .as_ref()
@@ -161,6 +214,21 @@ impl Node {
         ));
         let audit = Arc::new(spacestorage_authz::SharedAuditLog::new());
         let sessions_for_ui = Arc::clone(&sessions);
+        // The node is the complete product (`CLIENT_RELEASE`), so its single
+        // catalog carries the complete-product type set. `new()` is the
+        // first-binary baseline and would refuse the `search_index`/
+        // `vector_collection`/`timeseries` descriptors the wired engines create.
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::complete_product()));
+        let search_profile = spacestorage_release_profile::ReleaseProfile::parse(CLIENT_RELEASE)
+            .expect("CLIENT_RELEASE names a release profile");
+        let (search, search_refusal) =
+            match decide_search_engine(search_profile, &cfg, &config_path, Arc::clone(&catalog)) {
+                SearchEngineDecision::Build(engine) => (Some(engine), None),
+                SearchEngineDecision::Refuse(reason) => {
+                    warn!(%reason, "search engine not wired; the elasticsearch handler will refuse");
+                    (None, Some(reason))
+                }
+            };
         let admin_ui = {
             let st = if slice11 {
                 spacestorage_admin_ui::AdminUiState {
@@ -207,7 +275,9 @@ impl Node {
             handlers: Arc::new(RwLock::new(HandlerRegistry::new())),
             buffers: Arc::new(buffers),
             stats: Arc::new(Stats::new(worker_threads)),
-            catalog: Arc::new(RwLock::new(ContainerCatalog::new())),
+            catalog: Arc::clone(&catalog),
+            search,
+            search_refusal,
             storage: tokio::sync::RwLock::new(None),
             key_authority: tokio::sync::RwLock::new(None),
             membership: Arc::new(tokio::sync::RwLock::new(None)),
@@ -219,6 +289,8 @@ impl Node {
             fabric: Arc::clone(&fabric_rt),
             metrics,
             jobs,
+            cassandra: Arc::new(tokio::sync::RwLock::new(None)),
+            cassandra_data_dir,
             admin_ui,
             sessions,
             audit,
@@ -251,6 +323,7 @@ impl Node {
                 fabric: Arc::clone(&fabric_rt),
                 membership: Arc::clone(&node.membership),
                 tenancy: Arc::clone(&node.tenancy),
+                search: node.search.as_ref().map(Arc::clone),
             }))
             .unwrap();
             reg.register(Arc::new(fabric::ReplicationHandler {
@@ -308,18 +381,29 @@ impl Node {
                     limit_services.clone(),
                     Arc::clone(&node.controlplane),
                     Arc::clone(&node.tenancy),
-                ),
+                )
+                .with_engine_handle(Arc::clone(&node.cassandra)),
             ))
             .unwrap();
-            reg.register(Arc::new(
+            // 023 T064/T065: the node's single search engine is injected here; a
+            // node without one keeps the handler registered and refuses every
+            // route with `503 search_engine_unavailable` naming the reason.
+            let elasticsearch =
                 crate::handler::elasticsearch::ElasticsearchPortHandler::with_tenancy(
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
                     Arc::clone(&node.tenancy),
                 )
-                .with_vector(Arc::clone(&vector)),
-            ))
-            .unwrap();
+                .with_vector(Arc::clone(&vector));
+            let elasticsearch = match node.search.as_ref() {
+                Some(engine) => elasticsearch.with_search(Arc::clone(engine)),
+                None => elasticsearch.refusing_search(
+                    node.search_refusal
+                        .clone()
+                        .unwrap_or_else(|| "no search engine is wired into this node".to_string()),
+                ),
+            };
+            reg.register(Arc::new(elasticsearch)).unwrap();
             reg.register(Arc::new(
                 crate::handler::clickhouse::ClickHousePortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
@@ -398,11 +482,36 @@ impl Node {
             return Err(e);
         }
 
+        // 023 T158: exactly one elected lifecycle executor per cluster.
+        crate::job_driver::spawn_lifecycle_tick(Arc::clone(&self));
+
         // 013 US2: open per-drive WAL and restore content after Raft definitions (T070).
         if let Err(e) = lifecycle::restore_storage(&self).await {
             tracing::error!(error = %e, "storage restore failed");
             self.state.set(lifecycle::NodeState::Failed);
             return Err(e);
+        }
+
+        // Cassandra: open the real CQL engine (schema, commit log, hints) before
+        // ready, so the port speaks the native protocol from the first connection.
+        if let Err(error) = self.open_cassandra_engine().await {
+            tracing::error!(error = %error, "cassandra engine open failed");
+            self.state.set(lifecycle::NodeState::Failed);
+            return Err(format!("cassandra engine open failed: {error}"));
+        }
+
+        // 023 T065: recovery of catalog-backed search indexes happens before ready,
+        // so an index is searchable the moment the node advertises ready.
+        if let Some(search) = self.search.as_ref() {
+            if let Err(error) = search.load_open_indexes().await {
+                tracing::error!(error = %error, "search index recovery failed");
+                self.state.set(lifecycle::NodeState::Failed);
+                return Err(format!("search index recovery failed: {error}"));
+            }
+            info!(
+                indexes = search.index_names().len(),
+                "search engine: ready"
+            );
         }
 
         let handles = entrypoint::bind_all(self.clone()).await?;

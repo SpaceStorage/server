@@ -1,0 +1,30 @@
+{
+  "dynamic": true,
+  "dynamic_templates": [
+    {
+      "strings_as_keywords": {
+        "match_mapping_type": "string",
+        "mapping": {
+          "type": "keyword",
+          "ignore_above": 128
+        }
+      }
+    },
+    {
+      "counts_as_longs": {
+        "match": "count_*",
+        "mapping": {
+          "type": "long"
+        }
+      }
+    }
+  ],
+  "properties": {
+    "count_hits": {
+      "type": "long"
+    },
+    "label": {
+      "type": "keyword"
+    }
+  }
+}

@@ -8,7 +8,10 @@
 //! artifact-producing command on top of this model.
 
 use crate::error::VectorError;
-use spacestorage_types::{TIMESERIES_OPERATIONS, TIMESERIES_SEGMENT_OPERATIONS, TypeDescriptor};
+use spacestorage_types::{
+    DOCUMENT_INDEX_OPERATIONS, SEARCH_INDEX_OPERATIONS, TIMESERIES_OPERATIONS,
+    TIMESERIES_SEGMENT_OPERATIONS, TypeDescriptor,
+};
 use std::path::Path;
 
 /// The two statuses a capability row may carry (contract §1). No Preview tier.
@@ -475,6 +478,11 @@ fn known_top_level_operations(name: &str) -> &'static [&'static str] {
         "hyperloglog" => &["add", "count", "merge", "clear"],
         "timeseries" => TIMESERIES_OPERATIONS,
         "timeseries_segment" => TIMESERIES_SEGMENT_OPERATIONS,
+        // `023` search extension (`003` FR-045–FR-049 path): the declared sets
+        // live in `types::search_inventory`, so the audit reads the same
+        // constants the descriptors are built from instead of a copy.
+        "search_index" => SEARCH_INDEX_OPERATIONS,
+        "document_index" => DOCUMENT_INDEX_OPERATIONS,
         _ => &[],
     }
 }

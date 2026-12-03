@@ -1,5 +1,6 @@
 //! Principal id, login, and record shapes (014 foundational stubs).
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -198,5 +199,99 @@ mod tests {
         );
         // A realm the principal was not provisioned for yields no HA1.
         assert_eq!(r.digest_ha1_for("SpaceStorage"), None);
+    }
+}
+
+/// Additive (`023` Phase 10, `FR-OS-005`/`FR-OS-1401`): a login-addressed view
+/// over the same [`PrincipalRecord`] the `014` credential store owns. There is
+/// deliberately no second identity model here — the store only answers "which
+/// record has this login" and verifies that record's Basic password.
+#[derive(Debug, Default)]
+pub struct PrincipalStore {
+    by_login: RwLock<BTreeMap<String, PrincipalRecord>>,
+}
+
+impl PrincipalStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, record: PrincipalRecord) {
+        self.by_login
+            .write()
+            .insert(record.login.as_str().to_string(), record);
+    }
+
+    pub fn get(&self, login: &str) -> Option<PrincipalRecord> {
+        self.by_login.read().get(login).cloned()
+    }
+
+    pub fn remove(&self, login: &str) -> Option<PrincipalRecord> {
+        self.by_login.write().remove(login)
+    }
+
+    /// Every provisioned record (used by the read-only security API).
+    pub fn list(&self) -> Vec<PrincipalRecord> {
+        self.by_login.read().values().cloned().collect()
+    }
+
+    /// Verify a Basic credential. A disabled principal never authenticates.
+    pub fn authenticate(&self, login: &str, password: &str) -> Option<PrincipalRecord> {
+        let record = self.get(login)?;
+        if !record.enabled || !record.verify_basic(password) {
+            return None;
+        }
+        Some(record)
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+    use crate::SCRAM_ITERATIONS_DEFAULT;
+
+    fn record(login: &str, password: &str) -> PrincipalRecord {
+        let mut record = PrincipalRecord {
+            id: Uuid::new_v4(),
+            login: LoginName::parse(login).unwrap(),
+            scram: ScramVerifier {
+                salt: vec![1, 2, 3],
+                iterations: SCRAM_ITERATIONS_DEFAULT,
+                stored_key: vec![4],
+                server_key: vec![5],
+            },
+            basic: Some(BasicVerifier::derive(password, vec![7; 16], 2048)),
+            digest_ha1: DigestHa1ByRealm::default(),
+            credential_generation: 1,
+            enabled: true,
+            bootstrap: false,
+        };
+        record.set_password(password, &[], vec![7; 16], 2048);
+        record
+    }
+
+    #[test]
+    fn login_auth_verifies_the_stored_password_and_honours_enabled() {
+        let store = PrincipalStore::new();
+        store.insert(record("alice", "s3cret"));
+        assert!(store.authenticate("alice", "s3cret").is_some());
+        assert!(store.authenticate("alice", "wrong").is_none());
+        assert!(store.authenticate("missing", "s3cret").is_none());
+
+        let mut disabled = record("bob", "s3cret");
+        disabled.enabled = false;
+        store.insert(disabled);
+        assert!(store.authenticate("bob", "s3cret").is_none());
+    }
+
+    #[test]
+    fn list_and_remove_expose_the_same_records() {
+        let store = PrincipalStore::new();
+        store.insert(record("alice", "a"));
+        store.insert(record("bob", "b"));
+        assert_eq!(store.list().len(), 2);
+        assert!(store.remove("alice").is_some());
+        assert!(store.get("alice").is_none());
+        assert_eq!(store.list().len(), 1);
     }
 }

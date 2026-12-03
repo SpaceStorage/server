@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "description": "023 T227 committed HTTP framing corpus; request_hex is the raw request, decoded_hex the body after Content-Encoding.",
+  "limits": {
+    "max_header_bytes": 16384,
+    "max_body_bytes": 2097152
+  },
+  "cases": [
+    {
+      "name": "get_root",
+      "request_hex": "474554202f20485454502f312e310d0a486f73743a20780d0a0d0a",
+      "expect": "complete",
+      "method": "GET",
+      "path": "/"
+    },
+    {
+      "name": "get_search_with_repeated_query",
+      "request_hex": "474554202f6964782f5f7365617263683f713d6126713d6226666c616720485454502f312e310d0a486f73743a20780d0a4163636570743a206170706c69636174696f6e2f6a736f6e0d0a0d0a",
+      "expect": "complete",
+      "method": "GET",
+      "path": "/idx/_search"
+    },
+    {
+      "name": "put_doc_json",
+      "request_hex": "505554202f6964782f5f646f632f313f726566726573683d7472756520485454502f312e310d0a486f73743a20780d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a436f6e74656e742d4c656e6774683a2031330d0a0d0a7b2261223a312c2262223a327d",
+      "expect": "complete",
+      "method": "PUT",
+      "path": "/idx/_doc/1"
+    },
+    {
+      "name": "bulk_ndjson",
+      "request_hex": "504f5354202f5f62756c6b20485454502f312e310d0a486f73743a20780d0a436f6e74656e742d547970653a206170706c69636174696f6e2f782d6e646a736f6e0d0a436f6e74656e742d4c656e6774683a2033300d0a0d0a7b22696e646578223a7b225f6964223a2231227d7d0a7b2261223a317d0a",
+      "expect": "complete",
+      "method": "POST",
+      "path": "/_bulk"
+    },
+    {
+      "name": "head_index",
+      "request_hex": "48454144202f69647820485454502f312e310d0a486f73743a20780d0a0d0a",
+      "expect": "complete",
+      "method": "HEAD",
+      "path": "/idx"
+    },
+    {
+      "name": "zero_length_body",
+      "request_hex": "504f5354202f7820485454502f312e310d0a486f73743a20780d0a436f6e74656e742d4c656e6774683a20300d0a0d0a",
+      "expect": "complete",
+      "method": "POST",
+      "path": "/x"
+    },
+    {
+      "name": "absolute_form_target",
+      "request_hex": "47455420687474703a2f2f6578616d706c653a393230302f6964782f5f646f632f3120485454502f312e310d0a486f73743a20780d0a0d0a",
+      "expect": "complete",
+      "method": "GET",
+      "path": "/idx/_doc/1"
+    },
+    {
+      "name": "chunked_simple",
+      "request_hex": "504f5354202f7820485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a370d0a7b2261223a317d0d0a300d0a0d0a",
+      "expect": "complete",
+      "method": "POST",
+      "path": "/x"
+    },
+    {
+      "name": "chunked_extension_and_trailers",
+      "request_hex": "504f5354202f7820485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a353b6e616d653d76616c75650d0a68656c6c6f0d0a300d0a582d547261696c65723a207965730d0a0d0a",
+      "expect": "complete",
+      "method": "POST",
+      "path": "/x"
+    },
+    {
+      "name": "gzip_body",
+      "request_hex": "505554202f6964782f5f646f632f3120485454502f312e310d0a486f73743a20780d0a436f6e74656e742d547970653a206170706c69636174696f6e2f6a736f6e0d0a436f6e74656e742d456e636f64696e673a20677a69700d0a436f6e74656e742d4c656e6774683a2032370d0a0d0a1f8b08000000000002ffab564a54b232ac0500afac1b5607000000",
+      "expect": "complete",
+      "method": "PUT",
+      "path": "/idx/_doc/1",
+      "content_encoding": "gzip",
+      "decoded_hex": "7b2261223a317d"
+    },
+    {
+      "name": "truncated_head",
+      "request_hex": "474554202f20485454502f312e310d0a486f73743a20780d0a",
+      "expect": "need_more"
+    },
+    {
+      "name": "truncated_body",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a436f6e74656e742d4c656e6774683a20350d0a0d0a6162",
+      "expect": "need_more"
+    },
+    {
+      "name": "truncated_chunk",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a350d0a616263",
+      "expect": "need_more"
+    },
+    {
+      "name": "request_line_two_fields",
+      "request_hex": "474554202f0d0a486f73743a20780d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "bad_http_version",
+      "request_hex": "474554202f20485454502f322e300d0a486f73743a20780d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "folded_header",
+      "request_hex": "474554202f20485454502f312e310d0a486f73743a20780d0a20636f6e74696e756174696f6e0d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "header_without_colon",
+      "request_hex": "474554202f20485454502f312e310d0a486f737420780d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "bad_header_name",
+      "request_hex": "474554202f20485454502f312e310d0a426164204865616465723a20780d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "conflicting_framing",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a436f6e74656e742d4c656e6774683a20310d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "conflicting_content_length",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a436f6e74656e742d4c656e6774683a20310d0a436f6e74656e742d4c656e6774683a20320d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "non_numeric_content_length",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a436f6e74656e742d4c656e6774683a206162630d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "unsupported_transfer_encoding",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a20677a69700d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "non_hex_chunk_size",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a5a0d0a6162630d0a300d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "chunk_without_crlf_terminator",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a330d0a616263580d0a300d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "chunk_trailer_without_colon",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a300d0a6e6f70650d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "empty_target",
+      "request_hex": "4745542020485454502f312e310d0a486f73743a20780d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "target_without_slash",
+      "request_hex": "474554206e6f706520485454502f312e310d0a486f73743a20780d0a0d0a",
+      "expect": "refused",
+      "status": 400,
+      "error_type": "illegal_argument_exception"
+    },
+    {
+      "name": "body_over_limit",
+      "request_hex": "505554202f20485454502f312e310d0a486f73743a20780d0a436f6e74656e742d4c656e6774683a20333030303030300d0a0d0a",
+      "expect": "refused",
+      "status": 413,
+      "error_type": "content_too_long"
+    },
+    {
+      "name": "chunk_chain_over_limit",
+      "request_hex": "504f5354202f20485454502f312e310d0a486f73743a20780d0a5472616e736665722d456e636f64696e673a206368756e6b65640d0a0d0a464646464646460d0a",
+      "expect": "refused",
+      "status": 413,
+      "error_type": "content_too_long"
+    },
+    {
+      "name": "header_section_over_limit",
+      "request_hex": "474554202f20485454502f312e310d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a582d5061643a2061616161616161616161616161616161616161616161616161616161616161610d0a",
+      "expect": "refused",
+      "status": 431,
+      "error_type": "request_header_fields_too_large",
+      "limits": {
+        "max_header_bytes": 256,
+        "max_body_bytes": 2097152
+      }
+    }
+  ]
+}

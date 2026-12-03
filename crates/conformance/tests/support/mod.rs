@@ -116,3 +116,14 @@ pub mod redis_live {
         }
     }
 }
+
+/// `023` Increment 1: a live loopback HTTP harness over the real search engine,
+/// used by every `os_*` conformance module (T066).
+#[cfg(feature = "opensearch")]
+pub mod os_live;
+
+/// `023` T226: the opt-in differential harness against a reference OpenSearch
+/// (`FR-OS-013`, `FR-OS-1803`). Unconfigured runs compare nothing and leave
+/// every differential-capable row at `differential: unverified`.
+#[cfg(feature = "opensearch")]
+pub mod os_differential;

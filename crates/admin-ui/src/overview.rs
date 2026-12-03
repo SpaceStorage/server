@@ -1,7 +1,15 @@
 //! Cluster overview snapshot composer — `GET /v1/ui/overview`.
 //! Contract: `specs/018-admin-ui-modernization/contracts/ui-read-models.md`.
+//!
+//! `023` T210 adds the search-console overview below: every number on that page
+//! is rendered from `_cluster/health`, `_cluster/stats` and `_cluster/state` by
+//! `assets/search-ui.js`. The markup here contains no value at all — a static
+//! number in this file would be a fabricated metric (`FR-OS-1603`,
+//! `FR-OS-1615`).
 
+use crate::ui_components::{panel, skeleton};
 use crate::ui_time::rfc3339_now;
+use maud::{html, Markup};
 use serde::{Deserialize, Serialize};
 
 pub const DEGRADED_CAP: usize = 20;
@@ -135,4 +143,34 @@ pub fn filter_overview_for_namespaces(input: &mut OverviewComposeInput, allowed:
     input.lagging_named
         .retain(|r| allowed.iter().any(|n| n == &r.namespace));
     input.replicas_lagging = input.lagging_named.len() as u64;
+}
+
+/// Search-console cluster overview (`023` T210, `FR-OS-1603`).
+///
+/// Every region below is filled by `search-ui.js` from a real cluster endpoint:
+/// `health` ← `_cluster/health?level=shards`, `counts`/`capacity` ←
+/// `_cluster/stats`, `topology` ← `_cluster/state`. Nothing is pre-rendered.
+pub fn search_overview_panel() -> Markup {
+    html! {
+        div class="ss-stack" id="os-overview" {
+            div class="ss-error" id="os-overview-error" role="alert" hidden {}
+            (panel("os-overview-health", "Health", html! {
+                div id="os-overview-health-body" { (skeleton("os-overview-health-skeleton", 2)) }
+            }))
+            (panel("os-overview-counts", "Nodes, indices and shards", html! {
+                div id="os-overview-counts-body" { (skeleton("os-overview-counts-skeleton", 3)) }
+            }))
+            (panel("os-overview-capacity", "Capacity", html! {
+                div id="os-overview-capacity-body" { (skeleton("os-overview-capacity-skeleton", 3)) }
+            }))
+            (panel("os-overview-topology", "Topology", html! {
+                p class="hint" {
+                    "Nodes and their routing position, from "
+                    code { "_cluster/state" }
+                    " (placement/membership), not a drawing."
+                }
+                div id="os-overview-topology-body" data-ss-scroll="1" { (skeleton("os-overview-topology-skeleton", 3)) }
+            }))
+        }
+    }
 }

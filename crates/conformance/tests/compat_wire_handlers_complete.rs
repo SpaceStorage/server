@@ -211,6 +211,77 @@ async fn wire_cassandra_native_v5_must_smoke() {
     )
     .await;
     assert_eq!(f.opcode, OP_RESULT);
+    // FR-CNP-072: this is a compatibility quirk of the no-engine path, not a v5
+    // capability claim. The reply is a plain v4-layout envelope that echoes the
+    // request major (`0x85`, or `0x84` for a v4 request); `cass_read_frame`
+    // decoded envelopes straight from the stream, so no 3-byte frame header was
+    // present.
+    assert_eq!(f.version, VERSION_V5 | 0x80, "the reply echoes the request major");
+    assert_eq!(f.flags & 0x01, 0, "the legacy path never compresses");
+    cancel.cancel();
+}
+
+/// Read a `[string multimap]` (`SUPPORTED`). Local to this file so the shared
+/// `cass_handshake` helper keeps its current shape for the two Cassandra tests.
+fn cass_read_multimap(body: &[u8]) -> Vec<(String, Vec<String>)> {
+    let mut offset = 0;
+    let count = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+    offset += 2;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let n = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+        offset += 2;
+        let key = String::from_utf8(body[offset..offset + n].to_vec()).unwrap();
+        offset += n;
+        let values_count = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+        offset += 2;
+        let mut values = Vec::with_capacity(values_count);
+        for _ in 0..values_count {
+            let len = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+            offset += 2;
+            values.push(String::from_utf8(body[offset..offset + len].to_vec()).unwrap());
+            offset += len;
+        }
+        out.push((key, values));
+    }
+    assert_eq!(offset, body.len(), "SUPPORTED body must be fully consumed");
+    out
+}
+
+#[tokio::test]
+async fn wire_cassandra_legacy_supported_advertises_v4_only() {
+    let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+    let handler = CassandraHandler::with_demo(cat);
+    let (client, server) = tokio::io::duplex(65536);
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let c = cancel.clone();
+        async move { handler.serve(server, c).await }
+    });
+
+    let mut acc = BytesMut::new();
+    cw.write_all(&encode_frame(VERSION_V4, 0, OP_OPTIONS, 0, &[]))
+        .await
+        .unwrap();
+    let f = cass_read_frame(&mut cr, &mut acc).await;
+    assert_eq!(f.opcode, OP_SUPPORTED, "{:?}", f.body);
+
+    let supported = cass_read_multimap(&f.body);
+    let get = |name: &str| {
+        supported
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, values)| values.clone())
+    };
+    assert_eq!(
+        get("PROTOCOL_VERSIONS"),
+        Some(vec!["4/v4".to_string()]),
+        "the legacy path serves v4 only"
+    );
+    assert_eq!(get("COMPRESSION"), None, "it must not advertise compression");
+    assert_eq!(get("PAGE_UNIT"), None, "it must not advertise byte paging");
+
     cancel.cancel();
 }
 
@@ -282,7 +353,7 @@ async fn wire_elasticsearch_http_must_search_agg_must_not() {
     client
         .write_all(
             format!(
-                "PUT /docs/_doc/1 HTTP/1.1\r\nHost: localhost\r\n{ES_AUTH}Content-Length: 17\r\n\r\n{{\"title\":\"hello\"}}"
+                "PUT /docs/_doc/1?refresh=true HTTP/1.1\r\nHost: localhost\r\n{ES_AUTH}Content-Length: 17\r\n\r\n{{\"title\":\"hello\"}}"
             )
             .as_bytes(),
         )
@@ -404,7 +475,7 @@ async fn wire_elasticsearch_delete_cat_list_must() {
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert!(resp.contains("200 OK"), "{resp}");
+    assert!(resp.contains("201 Created"), "{resp}");
 
     client
         .write_all(
@@ -718,12 +789,39 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+/// `YYYYMMDDTHHMMSSZ` for the wall clock. SigV4 header auth rejects requests
+/// outside the handler's skew window, so the signed date must be "now" — a
+/// hardcoded date turns this suite red as soon as the clock moves past it.
+fn amz_date_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before 1970")
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
 fn build_signed_get(path: &str, host: &str) -> String {
-    let amz_date = "20220301T120000Z";
+    let amz_date = amz_date_now();
     let payload_hash = sha256_hex(b"");
     let headers = [
         ("host", host),
-        ("x-amz-date", amz_date),
+        ("x-amz-date", amz_date.as_str()),
         ("x-amz-content-sha256", payload_hash.as_str()),
     ];
     let req = SigV4Request {
@@ -737,8 +835,8 @@ fn build_signed_get(path: &str, host: &str) -> String {
         DEMO_SECRET_KEY,
         DEMO_ACCESS_KEY,
         &req,
-        amz_date,
-        "20220301",
+        &amz_date,
+        &amz_date[..8],
         "us-east-1",
         "s3",
         &["host", "x-amz-date", "x-amz-content-sha256"],
@@ -749,11 +847,11 @@ fn build_signed_get(path: &str, host: &str) -> String {
 }
 
 fn build_signed_put(path: &str, body: &[u8], host: &str) -> String {
-    let amz_date = "20220301T120000Z";
+    let amz_date = amz_date_now();
     let payload_hash = "UNSIGNED-PAYLOAD".to_string();
     let headers = [
         ("host", host),
-        ("x-amz-date", amz_date),
+        ("x-amz-date", amz_date.as_str()),
         ("x-amz-content-sha256", payload_hash.as_str()),
     ];
     let req = SigV4Request {
@@ -767,8 +865,8 @@ fn build_signed_put(path: &str, body: &[u8], host: &str) -> String {
         DEMO_SECRET_KEY,
         DEMO_ACCESS_KEY,
         &req,
-        amz_date,
-        "20220301",
+        &amz_date,
+        &amz_date[..8],
         "us-east-1",
         "s3",
         &["host", "x-amz-date", "x-amz-content-sha256"],
@@ -780,11 +878,11 @@ fn build_signed_put(path: &str, body: &[u8], host: &str) -> String {
 }
 
 fn build_signed_get_query(path: &str, query: &str, host: &str) -> String {
-    let amz_date = "20220301T120000Z";
+    let amz_date = amz_date_now();
     let payload_hash = sha256_hex(b"");
     let headers = [
         ("host", host),
-        ("x-amz-date", amz_date),
+        ("x-amz-date", amz_date.as_str()),
         ("x-amz-content-sha256", payload_hash.as_str()),
     ];
     let req = SigV4Request {
@@ -798,8 +896,8 @@ fn build_signed_get_query(path: &str, query: &str, host: &str) -> String {
         DEMO_SECRET_KEY,
         DEMO_ACCESS_KEY,
         &req,
-        amz_date,
-        "20220301",
+        &amz_date,
+        &amz_date[..8],
         "us-east-1",
         "s3",
         &["host", "x-amz-date", "x-amz-content-sha256"],
@@ -810,12 +908,12 @@ fn build_signed_get_query(path: &str, query: &str, host: &str) -> String {
 }
 
 fn build_signed_get_versioning(path: &str, host: &str) -> String {
-    let amz_date = "20220301T120000Z";
+    let amz_date = amz_date_now();
     let payload_hash = sha256_hex(b"");
     let query = "versioning";
     let headers = [
         ("host", host),
-        ("x-amz-date", amz_date),
+        ("x-amz-date", amz_date.as_str()),
         ("x-amz-content-sha256", payload_hash.as_str()),
     ];
     let req = SigV4Request {
@@ -829,8 +927,8 @@ fn build_signed_get_versioning(path: &str, host: &str) -> String {
         DEMO_SECRET_KEY,
         DEMO_ACCESS_KEY,
         &req,
-        amz_date,
-        "20220301",
+        &amz_date,
+        &amz_date[..8],
         "us-east-1",
         "s3",
         &["host", "x-amz-date", "x-amz-content-sha256"],

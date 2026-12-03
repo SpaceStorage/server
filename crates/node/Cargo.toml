@@ -33,6 +33,9 @@ spacestorage-handler-s3 = { path = "../handler-s3" }
 spacestorage-handler-webdav = { path = "../handler-webdav" }
 spacestorage-handler-prometheus = { path = "../handler-prometheus" }
 spacestorage-timeseries = { path = "../timeseries" }
+# 023 T064/T065: the one search engine the node owns and injects into the
+# `elasticsearch` handler.
+spacestorage-search = { path = "../search" }
 spacestorage-observability = { path = "../observability" }
 spacestorage-migrate = { path = "../migrate", features = ["migrate"] }
 spacestorage-backup = { path = "../backup" }

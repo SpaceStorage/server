@@ -18,6 +18,9 @@ pub struct InternodeHandler {
     pub fabric: Arc<FabricRuntime>,
     pub membership: Arc<tokio::sync::RwLock<Option<Arc<MembershipService>>>>,
     pub tenancy: Arc<spacestorage_tenancy::Tenancy>,
+    /// The `023` search engine, when the release profile wires one. A peer
+    /// search (`MSG_SEARCH_QUERY`) answers from this engine.
+    pub search: Option<Arc<spacestorage_search::index::IndexEngine>>,
 }
 
 pub struct ReplicationHandler {
@@ -47,6 +50,7 @@ impl Handler for InternodeHandler {
             Some(Arc::clone(&self.membership)),
             None,
             Some(Arc::clone(&self.tenancy)),
+            self.search.as_ref().map(Arc::clone),
         )
         .await;
     }
@@ -74,6 +78,7 @@ impl Handler for ReplicationHandler {
             None,
             Some(Arc::clone(&self.durable)),
             None,
+            None,
         )
         .await;
     }
@@ -86,6 +91,7 @@ async fn serve_framed(
     membership: Option<Arc<tokio::sync::RwLock<Option<Arc<MembershipService>>>>>,
     durable: Option<Arc<DurableAccept>>,
     tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
+    search: Option<Arc<spacestorage_search::index::IndexEngine>>,
 ) {
     // First frame MUST be auth: msg_type 0 with secret bytes as payload.
     let mut buf = Vec::with_capacity(4096);
@@ -127,6 +133,7 @@ async fn serve_framed(
                                     fabric,
                                     membership.as_ref(),
                                     tenancy.as_deref(),
+                                    search.as_deref(),
                                     &mut stream,
                                     frame.msg_type,
                                     &frame.payload,
@@ -152,6 +159,7 @@ async fn handle_control(
     fabric: &FabricRuntime,
     membership: Option<&Arc<tokio::sync::RwLock<Option<Arc<MembershipService>>>>>,
     tenancy: Option<&spacestorage_tenancy::Tenancy>,
+    search: Option<&spacestorage_search::index::IndexEngine>,
     stream: &mut ClientStream,
     msg_type: u16,
     payload: &[u8],
@@ -220,6 +228,19 @@ async fn handle_control(
                 ))
                 .await;
         }
+        return;
+    }
+    // 023 T200: a peer search answers from the one search engine, in the same
+    // envelope the client expects (`{ok, response}` or `{ok:false, error}`).
+    if msg_type == registry::MSG_SEARCH_QUERY {
+        let answer = match search {
+            Some(engine) => spacestorage_search::federation::peer::answer(engine, payload).await,
+            None => br#"{"ok":false,"error":"[peer_unavailable] this node has no search engine"}"#
+                .to_vec(),
+        };
+        let _ = stream
+            .write_all(&encode_frame(registry::MSG_ACK, &answer))
+            .await;
         return;
     }
     if !registry::is_known(msg_type) {

@@ -130,6 +130,8 @@ pub enum ErrorCode {
     /// A `jobs { rollup … }` declaration is incomplete or names an unsupported
     /// function or interval (`021` T152).
     RollupJobInvalid,
+    /// An unrecognised `protocols.<block>` declaration (`023` FR-OS-009/FR-OS-010).
+    UnknownProtocolBlock,
 }
 
 impl ErrorCode {
@@ -193,6 +195,7 @@ impl ErrorCode {
             Self::PrometheusRoutingInvalidSelector => "prometheus_routing_invalid_selector",
             Self::PrometheusRoutingIncomplete => "prometheus_routing_incomplete",
             Self::RollupJobInvalid => "rollup_job_invalid",
+            Self::UnknownProtocolBlock => "unknown_protocol_block",
         }
     }
 }

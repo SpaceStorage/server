@@ -5,6 +5,8 @@ use maud::{html, Markup, DOCTYPE, PreEscaped};
 
 pub const SHELL_JS: &str = include_str!("assets/shell.js");
 pub const SHELL_CSS: &str = include_str!("assets/shell.css");
+pub const CASSANDRA_JS: &str = include_str!("assets/cassandra-ui.js");
+pub const CASSANDRA_CSS: &str = include_str!("assets/cassandra-ui.css");
 
 /// Shared console browse panels (`009`) for standalone and shell-hosted browse.
 fn console_panels() -> Markup {
@@ -186,9 +188,10 @@ fn shell_nav(active: ShellSection) -> Markup {
         (ShellSection::Audit, "/ui/audit", Some("audit_read")),
         (ShellSection::Map, "/ui/map", Some("map")),
         (ShellSection::Browse, "/ui/browse", Some("browse")),
+        (ShellSection::Cassandra, "/ui/cassandra", None),
     ];
     html! {
-        nav class="shell-nav" hidden {
+        nav class="shell-nav" aria-label="Console sections" hidden {
             @for (sec, href, aff) in links {
                 @if let Some(key) = aff {
                     a href=(href) class=(if sec == active { "active" } else { "" }) data-aff=(key) { (sec.label()) }
@@ -196,23 +199,152 @@ fn shell_nav(active: ShellSection) -> Markup {
                     a href=(href) class=(if sec == active { "active" } else { "" }) { (sec.label()) }
                 }
             }
+            span class="ss-nav-group-label" aria-hidden="true" { "Search console" }
+            @for page in crate::shell::SEARCH_PAGES.iter().filter(|p| p.section.is_search_console()) {
+                a href=(page.section.href())
+                    class=(if page.section == active { "active" } else { "" })
+                    data-os-section=(page.section.id())
+                    aria-current=(if page.section == active { "page" } else { "false" }) {
+                    (page.section.label())
+                }
+            }
         }
+    }
+}
+
+/// Breadcrumbs for the current path (`FR-OS-1614`).
+fn breadcrumbs(section: ShellSection, path: &str) -> Markup {
+    html! {
+        nav class="ss-crumbs" aria-label="Breadcrumb" {
+            ol {
+                @for crumb in crate::shell::breadcrumbs(section, path) {
+                    li {
+                        @if let Some(href) = crumb.href {
+                            a href=(href) { (crumb.label) }
+                        } @else {
+                            span aria-current="page" { (crumb.label) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Markup for a search-console section: the real page when this build ships it
+/// and the capability matrix backs it, otherwise the honest panel (`T209`).
+fn search_console_page(section: ShellSection, path: &str) -> Markup {
+    let detail = crate::shell::detail_id(section, path);
+    let page = crate::shell::page_capability(section);
+    let backed = page.map(|p| p.is_backed()).unwrap_or(false);
+    if !backed {
+        let rows = page
+            .map(|p| {
+                p.required
+                    .iter()
+                    .chain(p.notes.iter())
+                    .map(|row| {
+                        (
+                            row.feature_id.to_string(),
+                            row.capability.to_string(),
+                            row.status.to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let reason = page
+            .map(|p| p.reason())
+            .unwrap_or_else(|| "no capability record exists for this page".to_string());
+        return html! {
+            (crate::ui_components::unavailable_panel(
+                "os-unavailable",
+                section.label(),
+                &rows,
+            ))
+            p class="hint" { "Reason: " (reason) "." }
+        };
+    }
+    let panel = match section {
+        ShellSection::Overview => crate::overview::search_overview_panel(),
+        ShellSection::Nodes => match detail {
+            Some(id) => crate::nodes::os_node_detail_panel(&id),
+            None => crate::nodes::os_nodes_panel(),
+        },
+        ShellSection::Indices => match detail {
+            Some(name) => crate::search_index::os_index_detail_panel(
+                &crate::search_index::url_decode(&name),
+            ),
+            None => crate::search_index::os_indices_panel(),
+        },
+        ShellSection::Shards => crate::shards::os_shards_panel(),
+        ShellSection::DataStreams => crate::data_management::os_data_streams_panel(),
+        ShellSection::Ingest => crate::data_management::os_ingest_panel(),
+        ShellSection::SearchWorkbench => crate::workbench::os_workbench_panel(),
+        ShellSection::Discover => crate::discover::os_discover_panel(),
+        ShellSection::Visualize => crate::visualize::os_visualize_panel(),
+        ShellSection::Dashboards => crate::dashboards::os_dashboards_panel(),
+        ShellSection::Snapshots => crate::cluster_ops::os_snapshots_panel(),
+        ShellSection::Security => crate::security::os_security_panel(),
+        ShellSection::Settings => crate::cluster_ops::os_settings_panel(),
+        _ => crate::ui_components::unavailable_panel("os-unavailable", section.label(), &[]),
+    };
+    html! {
+        (panel)
+        (limitations_banner(page))
+    }
+}
+
+/// The documented limitations of a page that ships on a `partial` row
+/// (`FR-OS-1613`): a partial capability is never presented as complete.
+fn limitations_banner(page: Option<&'static crate::shell::PageCapability>) -> Markup {
+    let limitations = page.map(|p| p.limitations).unwrap_or_default();
+    if limitations.is_empty() {
+        return Markup::default();
+    }
+    html! {
+        section class="ss-panel ss-panel--limits" id="os-limitations" aria-labelledby="os-limitations-title" {
+            h2 id="os-limitations-title" { "Known limitations in this build" }
+            ul class="ss-limits" {
+                @for text in limitations {
+                    li { (text) }
+                }
+            }
+        }
+    }
+}
+
+/// Search-console assets are loaded only for sections that host search panels.
+fn search_console_assets() -> Markup {
+    html! {
+        link rel="stylesheet" href="/ui/assets/search-ui.css";
     }
 }
 
 /// Authenticated or login-only shell document (`contracts/shell-http.md`).
 pub fn shell_html(data_path: &str, section: ShellSection) -> String {
+    // Every page that hosts search panels counts as a view of the console;
+    // Overview and Nodes are shell pages that mount search panels.
+    let hosts_search_panels =
+        section.is_search_console() || matches!(section, ShellSection::Overview | ShellSection::Nodes);
+    if hosts_search_panels {
+        crate::search_ui_metrics().record_page_view(section.id());
+    }
     let markup: Markup = html! {
         (DOCTYPE)
-        html {
+        html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (section.label()) " — SpaceStorage" }
                 link rel="stylesheet" href="/ui/assets/shell.css";
                 link rel="stylesheet" href="/ui/assets/ui.css";
+                @if hosts_search_panels {
+                    (search_console_assets())
+                }
             }
             body data-path=(data_path) {
+                a class="ss-skip" href="#main" { "Skip to content" }
                 header class="app" role="banner" {
                     span class="brand" { "SpaceStorage" }
                     span id="principal-label" class="muted" {}
@@ -223,7 +355,7 @@ pub fn shell_html(data_path: &str, section: ShellSection) -> String {
                     button id="logout" type="button" class="secondary" { "Sign out" }
                 }
                 (shell_nav(section))
-                main role="main" {
+                main role="main" id="main" data-os-section=(section.id()) {
                     noscript {
                         p { "This console has limited interactivity without JavaScript. Sign-in and navigation require the shell script." }
                     }
@@ -245,12 +377,15 @@ pub fn shell_html(data_path: &str, section: ShellSection) -> String {
                         }
                     }
                     section class="panel" id="section-mount" hidden {
+                        (breadcrumbs(section, data_path))
                         h1 { (section.label()) }
                         @if section == ShellSection::Overview {
                             div class="row" {
                                 button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }
+                                button id="os-overview-refresh" type="button" class="secondary" { "Refresh now" }
                             }
                             div id="overview-panel" {}
+                            (crate::overview::search_overview_panel())
                         } @else if section == ShellSection::Map {
                             div class="row" {
                                 button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }
@@ -267,23 +402,39 @@ pub fn shell_html(data_path: &str, section: ShellSection) -> String {
                             }
                             div id="console-status" class="banner" {}
                             script src="/ui/assets/console.js" {}
+                        } @else if section == ShellSection::Cassandra {
+                            link rel="stylesheet" href="/ui/assets/cassandra-ui.css";
+                            div id="cassandra-mount" data-tab="overview" {}
+                            div id="cassandra-status" class="banner" role="status" {}
+                            script src="/ui/assets/cassandra-ui.js" {}
                         } @else if section == ShellSection::Jobs || section == ShellSection::Monitoring {
                             div class="row" {
                                 button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }
                             }
                             div id="section-panel" {}
-                        } @else if section == ShellSection::Namespaces || section == ShellSection::Nodes || section == ShellSection::Audit {
+                        } @else if section == ShellSection::Namespaces || section == ShellSection::Audit {
                             div class="row" {
                                 button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }
                             }
                             div id="section-panel" {}
                             p class="muted" { "Data for this section loads after session probe succeeds." }
+                        } @else if section == ShellSection::Nodes {
+                            div class="row" {
+                                button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }
+                            }
+                            div id="section-panel" {}
+                            (search_console_page(section, data_path))
                         } @else {
-                            p class="muted" { "Data for this section loads after session probe succeeds." }
+                            (search_console_page(section, data_path))
                         }
                     }
                 }
+                (crate::ui_components::toast_region())
                 script src="/ui/assets/shell.js" {}
+                @if hosts_search_panels {
+                    script src="/ui/assets/keyed.js" {}
+                    script src="/ui/assets/search-ui.js" {}
+                }
             }
         }
     };
