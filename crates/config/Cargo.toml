@@ -14,6 +14,15 @@ controlplane-ops = []
 migration-backup = []
 # Slice 11: allow UI/ingest config (otherwise first-binary rejects).
 complete-product = []
+# 025 W0: `ch-core` parses/validates the `clickhouse { }` block with no engine
+# linkage. Each later wave includes the previous one.
+ch-core = []
+ch-analytics = ["ch-core"]
+ch-types = ["ch-analytics"]
+ch-cluster = ["ch-types"]
+ch-surface = ["ch-cluster"]
+ch-ui = ["ch-surface"]
+ch-complete = ["ch-ui"]
 # Slice 7: accept namespace quota blocks.
 tenancy-quotas = []
 

@@ -483,6 +483,11 @@ fn known_top_level_operations(name: &str) -> &'static [&'static str] {
         // constants the descriptors are built from instead of a copy.
         "search_index" => SEARCH_INDEX_OPERATIONS,
         "document_index" => DOCUMENT_INDEX_OPERATIONS,
+        // `024` Cassandra extension: the declared sets live in
+        // `types::cassandra_inventory`, so the audit reads the same constants
+        // the `cassandra_keyspace`/`cassandra_table` descriptors are built from.
+        "cassandra_keyspace" => spacestorage_types::cassandra_inventory::CASSANDRA_KEYSPACE_OPERATIONS,
+        "cassandra_table" => spacestorage_types::cassandra_inventory::CASSANDRA_TABLE_OPERATIONS,
         _ => &[],
     }
 }

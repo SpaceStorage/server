@@ -675,13 +675,15 @@ async fn t169_mergetree_mapping_agrees_with_prometheus() {
 // T170 — every ClickHouse refusal names the dialect and the element
 // ---------------------------------------------------------------------------
 
-/// T170 (US5.6; FR-074): each inexpressible ClickHouse construct is
-/// `DialectUnsupported { dialect: "clickhouse", element }`.
+/// T170 (US5.6; FR-074): each inexpressible ClickHouse construct is either the
+/// `§8` wire `48 NOT_IMPLEMENTED` (`T231`) or, for the `021` dialect-only
+/// refusals, `DialectUnsupported { dialect: "clickhouse", element }`.
 #[tokio::test]
 async fn t170_every_inexpressible_clickhouse_construct_is_refused_by_name() {
     let lab = boot_default().await;
     let mut session = ch(&lab, true);
 
+    // `§8`: the construct has no engine expression at all → `48`.
     for (sql, element) in [
         (
             "CREATE TABLE r (series String, ts DateTime64(3), value Float64) ENGINE = ReplacingMergeTree() ORDER BY (series, ts)",
@@ -725,6 +727,27 @@ async fn t170_every_inexpressible_clickhouse_construct_is_refused_by_name() {
         ),
         ("ALTER TABLE metrics UPDATE value = 0 WHERE ts > 0", "ALTER"),
         ("ALTER TABLE metrics DELETE WHERE ts > 0", "ALTER"),
+    ] {
+        match execute_sql_async(&mut session, sql).await {
+            ClickHouseReply::Exception(exception) => {
+                assert_eq!(exception.code, 48, "`{sql}`");
+                assert_eq!(exception.name, "NOT_IMPLEMENTED", "`{sql}`");
+                assert!(
+                    exception
+                        .message
+                        .to_ascii_lowercase()
+                        .contains(&element.to_ascii_lowercase()),
+                    "`{sql}`: expected `{element}`, got {}",
+                    exception.message
+                );
+            }
+            other => panic!("`{sql}` must be a 48 exception, got {other:?}"),
+        }
+    }
+
+    // `021` dialect-only: the construct exists but the W1 statement shape does
+    // not express it → `dialect_unsupported` (numeric `1000` at the wire).
+    for (sql, element) in [
         (
             "SELECT series, ts, value FROM metrics WHERE ts BETWEEN 0 AND 1 ORDER BY ts DESC, series",
             "ORDER BY",

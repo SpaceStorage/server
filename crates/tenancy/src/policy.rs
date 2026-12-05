@@ -37,6 +37,7 @@ pub fn evaluate(policy: Option<&AccessPolicy>, verb_bits: u16, requested: u16) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::TenancyError;
     use spacestorage_authz::Verb;
 
     #[test]
@@ -63,5 +64,34 @@ mod tests {
     fn configure_cannot_replace_policy() {
         let err = policy_replace(Verb::CONFIGURE.bits(), Vec::new()).unwrap_err();
         assert!(matches!(err, TenancyError::NotClusterAdmin));
+    }
+
+    /// T226: `policy_replace` has two gates — cluster admin first, then the
+    /// slice-7 feature. Both branches are exercised so the test target compiles
+    /// with `tenancy-quotas` on and off (the handler dev-dependency unifies it
+    /// on for the whole workspace).
+    #[test]
+    fn policy_replace_slice7_gate_matches_the_build() {
+        let admin = Verb::CLUSTER_ADMIN.bits();
+        let policies = vec![AccessPolicy {
+            datatype: "kv_store".into(),
+            allow_verbs: Verb::READ.bits(),
+        }];
+
+        #[cfg(not(feature = "tenancy-quotas"))]
+        {
+            let err = policy_replace(admin, policies).unwrap_err();
+            assert!(
+                matches!(err, TenancyError::Slice7Required { .. }),
+                "{err:?}"
+            );
+        }
+
+        #[cfg(feature = "tenancy-quotas")]
+        {
+            let stored = policy_replace(admin, policies).expect("cluster admin may replace");
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].datatype, "kv_store");
+        }
     }
 }

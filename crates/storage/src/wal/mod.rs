@@ -1,4 +1,10 @@
 //! Per-drive WAL: `{drive.path}/wal/<seq>.wal`.
+//!
+//! `025` T046 is closed without a new accessor: `025` T045 proved that
+//! `crates/storage/tests/columnar_drive.rs::columnar_drive_opens_with_drive_id_and_group_commit`
+//! opens a `DriveWal` with `drive_id = "columnar"` and uses `append_pending` /
+//! `flush_pending` / `await_durable` unchanged, so the columnar engine needs no
+//! open-by-drive-id or durable-hook API in this crate.
 
 mod group_commit;
 mod record;

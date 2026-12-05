@@ -18,6 +18,9 @@ fn lab_config(admin_port: u16, http_port: u16, token_path: &str) -> NodeConfig {
         admin_token_file: Some(token_path.into()),
         disable_admin: false,
         disable_admin_http: false,
+        // `025` added the `clickhouse { }` block with defaults; this lab keeps
+        // the built-in defaults.
+        clickhouse: Default::default(),
         entrypoints: vec![
             EntrypointDecl {
                 name: "admin".into(),

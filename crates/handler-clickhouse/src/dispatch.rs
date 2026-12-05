@@ -6,11 +6,78 @@ use spacestorage_compat::{
     ClassifyOutcome, CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId,
     classify_outcome, record_must_not,
 };
+use spacestorage_query::capability::{ColumnarResult, SharedColumnarOps};
+use spacestorage_query::columnar_ir::OutputFormat;
 use spacestorage_query::{
     AggFn, CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult,
 };
 use spacestorage_tenancy::{NamespaceControl, Result as TenancyResult};
 use spacestorage_types::ContainerCatalog;
+
+/// A refusal rendered as the ClickHouse `Exception` packet / HTTP header on both
+/// transports (`contracts/wire-refusals.md` §2/§3.4). The numeric code is the
+/// same on native and HTTP; `name` is the symbolic name for the same code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireException {
+    pub code: u32,
+    pub name: String,
+    pub message: String,
+}
+
+impl WireException {
+    pub fn new(code: u32, name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            name: name.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// `T249`: a product-authorization refusal is always `497 ACCESS_DENIED`, never
+/// the generic `1000 POCO_EXCEPTION` the planner's `ExecError::Msg` would take.
+fn access_denied(message: impl Into<String>) -> WireException {
+    WireException::new(497, "ACCESS_DENIED", message)
+}
+
+/// The symbolic name for a W1 code, plus the two auth codes the tenancy path
+/// raises. Unknown codes collapse to `1000` only at the wire edge.
+pub fn clickhouse_name(code: u32) -> &'static str {
+    match code {
+        36 => "BAD_ARGUMENTS",
+        46 => "UNKNOWN_FUNCTION",
+        47 => "UNKNOWN_IDENTIFIER",
+        48 => "NOT_IMPLEMENTED",
+        53 => "TYPE_MISMATCH",
+        57 => "TABLE_ALREADY_EXISTS",
+        60 => "UNKNOWN_TABLE",
+        62 => "SYNTAX_ERROR",
+        81 => "UNKNOWN_DATABASE",
+        159 => "TIMEOUT_EXCEEDED",
+        201 => "QUOTA_EXCEEDED",
+        202 => "TOO_MANY_SIMULTANEOUS_QUERIES",
+        241 => "MEMORY_LIMIT_EXCEEDED",
+        243 => "NOT_ENOUGH_SPACE",
+        497 => "ACCESS_DENIED",
+        516 => "AUTHENTICATION_FAILED",
+        _ => "POCO_EXCEPTION",
+    }
+}
+
+/// Render a legacy named/numeric error code as the one wire exception.
+pub fn legacy_error(code: &str, message: &str) -> WireException {
+    let numeric = code
+        .parse::<u32>()
+        .unwrap_or_else(|_| match code {
+            "limit_exceeded" => 241,
+            "not_supported_by_type" | "not_supported" => 48,
+            "admin_right_missing" => 497,
+            "quorum_unsatisfiable" | "timeout" => 159,
+            "admission_rejected" => 202,
+            _ => 1000,
+        });
+    WireException::new(numeric, clickhouse_name(numeric), message.to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickHouseReply {
@@ -18,10 +85,19 @@ pub enum ClickHouseReply {
     Rows(Vec<(String, String)>),
     /// A canonical `$type` payload (`021` T171/T176).
     Payload(String),
+    /// A typed columnar result the transport encodes itself (`025` T121/T123).
+    Columnar {
+        result: ColumnarResult,
+        /// The format the statement/HTTP request asked for; the native transport
+        /// always writes `Native` blocks.
+        format: OutputFormat,
+    },
     Error {
         code: String,
         message: String,
     },
+    /// A named ClickHouse exception with the wire code, used by the CH path.
+    Exception(WireException),
 }
 
 pub struct SessionState {
@@ -37,12 +113,32 @@ pub struct SessionState {
     /// Namespace currently holding the `connections` quota (when tenancy is attached).
     pub connection_charged_namespace: Option<String>,
     pub principal: Option<String>,
+    /// `T249`: the shared `014` credential store and per-login namespace
+    /// binding. `None` keeps the documented `demo` compatibility path.
+    pub auth: Option<Arc<crate::auth::ClickHouseAuth>>,
+    /// The namespace the authenticated principal is bound to (`T249`).
+    pub principal_namespace: Option<String>,
     /// Set once when hello/auth passes registry check; data SQL does not re-query the registry.
     pub registry_accepted: bool,
     /// The node's single time-series engine handle (`021` T180).
     pub timeseries: Option<spacestorage_query::SharedTimeseriesOps>,
     /// Whether this session holds the `014` `container_admin` right.
     pub admin_granted: bool,
+    /// The node's one columnar engine, when the `clickhouse` feature is on
+    /// (`025` T121). A session without it keeps the legacy path.
+    pub columnar: Option<SharedColumnarOps>,
+    /// One planner per session, built lazily and shared with every statement so
+    /// the columnar engine and the admission controller are constructed once
+    /// (`025` T121/T127). `None` until the first statement needs it.
+    pub planner: Option<PlannerEngine>,
+    /// The connection's statement cancellation token (`T230`). The transports
+    /// cancel it when the connection goes away so a long result stream stops
+    /// producing instead of encoding into a dead socket.
+    pub cancel: CancelToken,
+    /// Connection-level read consistency (`T234`): the HTTP
+    /// `select_sequential_consistency` query parameter. A statement-level
+    /// `SETTINGS` value wins over it; `None` keeps the statement default.
+    pub read_consistency: Option<spacestorage_query::columnar_ir::ReadConsistency>,
 }
 
 impl SessionState {
@@ -59,9 +155,15 @@ impl SessionState {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: None,
+            auth: None,
+            principal_namespace: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
+            columnar: None,
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         }
     }
 
@@ -69,6 +171,20 @@ impl SessionState {
     pub fn with_timeseries(mut self, timeseries: spacestorage_query::SharedTimeseriesOps) -> Self {
         self.timeseries = Some(timeseries);
         self
+    }
+
+    /// Inject the node's one columnar engine (`025` T121/T133). The session's
+    /// planner is built lazily over this same handle and its admission
+    /// controller, so every statement shares one budget.
+    pub fn with_columnar(mut self, columnar: SharedColumnarOps) -> Self {
+        self.columnar = Some(columnar);
+        self
+    }
+
+    /// Attach the engine on a live session (HTTP reuses one session object).
+    pub fn attach_columnar(&mut self, columnar: SharedColumnarOps) {
+        self.columnar = Some(columnar);
+        self.planner = None;
     }
 
     /// Grant (or withhold) `container_admin` for admin time-series ops.
@@ -90,9 +206,15 @@ impl SessionState {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: None,
+            auth: None,
+            principal_namespace: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
+            columnar: None,
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         }
     }
 
@@ -160,8 +282,7 @@ impl SessionState {
     }
 
     /// `USE` against the cluster registry: charge the new name before releasing the previous hold (T096).
-    pub fn try_use_registry_namespace(&mut self, name: &str) -> TenancyResult<()> {
-        if self.tenancy.is_none() {
+    pub fn try_use_registry_namespace(&mut self, name: &str) -> TenancyResult<()> {        if self.tenancy.is_none() {
             self.namespace = name.to_string();
             return Ok(());
         }
@@ -179,13 +300,125 @@ impl SessionState {
         Ok(())
     }
 
-    fn engine(&self) -> PlannerEngine {
+    /// `T249`: bind an authenticated product principal to its namespace. A
+    /// non-admin login must have a binding and may present only that namespace;
+    /// a foreign `?database=` / Hello database is `497`, not a silent switch.
+    /// `replication` is never a tenant login (`admit_tenant_login`).
+    pub fn bind_product_principal(
+        &mut self,
+        login: &str,
+        presented_database: Option<&str>,
+    ) -> Result<(), WireException> {
+        self.principal = Some(login.to_string());
+        let Some(auth) = self.auth.clone() else {
+            return Ok(());
+        };
+        let bound = auth.namespace_of(login).map(str::to_string);
+        if login != "admin" {
+            let Some(bound) = bound.as_deref() else {
+                return Err(access_denied(format!(
+                    "principal {login} has no namespace binding"
+                )));
+            };
+            if let Some(presented) = presented_database {
+                if presented != bound {
+                    return Err(access_denied(format!(
+                        "principal {login} is bound to {bound}, not {presented}"
+                    )));
+                }
+            }
+            spacestorage_tenancy::admit_tenant_login(login, Some(bound))
+                .map_err(|error| access_denied(error.to_string()))?;
+            self.namespace = bound.to_string();
+        }
+        self.principal_namespace = bound;
+        Ok(())
+    }
+
+    /// `T249`: deny-by-default authorization for one columnar statement, before
+    /// any descriptor lookup. The principal must be bound to the addressed
+    /// namespace, hold a role in the tenancy authority, and that role must pass
+    /// `authorize_consuming` for the requested verb (FR-CH-234/235).
+    pub fn authorize_columnar(
+        &self,
+        database: &str,
+        write: bool,
+    ) -> Result<(), WireException> {
+        let Some(auth) = self.auth.as_ref() else {
+            // No identity store is wired: the documented demo path.
+            return Ok(());
+        };
+        let Some(login) = self.principal.as_deref() else {
+            return Err(access_denied("no authenticated principal"));
+        };
+        if login == "admin" {
+            return Ok(());
+        }
+        let bound = self
+            .principal_namespace
+            .as_deref()
+            .or_else(|| auth.namespace_of(login));
+        match bound {
+            Some(namespace) if namespace == database => {}
+            _ => {
+                return Err(access_denied(format!(
+                    "principal {login} may not address database {database}"
+                )))
+            }
+        }
+        let Some(tenancy) = self.tenancy.as_ref() else {
+            return Err(access_denied("no tenancy authority is attached"));
+        };
+        let record = tenancy
+            .registry
+            .lock()
+            .get_by_name(database)
+            .cloned()
+            .ok_or_else(|| {
+                WireException::new(
+                    81,
+                    "UNKNOWN_DATABASE",
+                    format!("database {database} is not registered"),
+                )
+            })?;
+        let role = tenancy
+            .roles
+            .lock()
+            .get(login)
+            .cloned()
+            .ok_or_else(|| access_denied(format!("principal {login} has no role")))?;
+        let verb = if write {
+            spacestorage_authz::Verb::WRITE.bits()
+        } else {
+            spacestorage_authz::Verb::READ.bits()
+        };
+        spacestorage_tenancy::authorize_consuming(login, &role, &record, "columnar_table", verb)
+            .map_err(|error| access_denied(error.to_string()))
+    }
+
+    fn build_engine(&self, columnar: Option<SharedColumnarOps>) -> PlannerEngine {
         let distributed = matches!(self.profile, DialectProfile::CompleteProduct);
         let mut engine = PlannerEngine::with_distributed(Arc::clone(&self.catalog), distributed);
         if let Some(t) = &self.tenancy {
             engine = engine.with_tenancy(Arc::clone(t));
         }
+        if let Some(columnar) = columnar {
+            // One admission budget for the planner, the columnar engine and the
+            // merge scheduler (`025` T127/T130).
+            engine = engine
+                .with_shared_admission(columnar.admission().clone())
+                .with_columnar_capability(columnar);
+        }
         engine
+    }
+
+    /// The session's one planner, built on first use (`025` T121/T127).
+    pub fn planner_mut(&mut self) -> &mut PlannerEngine {
+        if self.planner.is_none() {
+            let columnar = self.columnar.clone();
+            self.planner = Some(self.build_engine(columnar));
+        }
+        self.planner.as_mut().expect("planner was just built")
     }
 
     fn exec_opts(&self) -> QueryOptions {
@@ -196,14 +429,16 @@ impl SessionState {
         options
     }
 
-    fn exec(&self, req: LogicalRequest) -> Result<QueryResult, ClickHouseReply> {
-        self.engine()
+    fn exec(&mut self, req: LogicalRequest) -> Result<QueryResult, ClickHouseReply> {
+        let namespace = self.namespace.clone();
+        let options = self.exec_opts();
+        self.planner_mut()
             .execute_blocking(
-                &self.namespace,
+                &namespace,
                 "ch",
                 "clickhouse",
                 req,
-                self.exec_opts(),
+                options,
                 CancelToken::new(),
             )
             .map_err(|e| ClickHouseReply::Error {
@@ -212,7 +447,7 @@ impl SessionState {
             })
     }
 
-    fn ensure_table(&self, table: &str) -> Result<(), ClickHouseReply> {
+    fn ensure_table(&mut self, table: &str) -> Result<(), ClickHouseReply> {
         self.exec(LogicalRequest::TypeOp {
             container: table.into(),
             op: "ensure_table".into(),
@@ -315,6 +550,24 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> ClickH
                 Err(e) => e,
             }
         }
+        "DICTIONARY" | "MATERIALIZED_VIEW" => {
+            // The `015` ceiling amendment makes these product-native MUST
+            // surfaces, but this wave has not built them. A MUST verb may not
+            // answer `compat_must_not`; the honest answer is the named
+            // ClickHouse refusal, `48 NOT_IMPLEMENTED`, with the construct in
+            // the message. `REPLICATION` is the native/Keeper shape and stays
+            // `MustNot`, so it is refused above.
+            let construct = if upper == "DICTIONARY" {
+                "DICTIONARY"
+            } else {
+                "MATERIALIZED VIEW"
+            };
+            ClickHouseReply::Exception(WireException::new(
+                48,
+                "NOT_IMPLEMENTED",
+                format!("{construct} is a MUST surface but this wave has not built it"),
+            ))
+        }
         other => refuse(
             session.protocol,
             other,
@@ -374,9 +627,15 @@ mod tests {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: Some("demo".into()),
+            auth: None,
+            principal_namespace: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
+            columnar: None,
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         };
         match dispatch(&mut s, "SELECT", &["t"]) {
             ClickHouseReply::Error { message, .. } => {
@@ -399,9 +658,15 @@ mod tests {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: Some("demo".into()),
+            auth: None,
+            principal_namespace: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
+            columnar: None,
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         }
     }
 
@@ -490,15 +755,103 @@ mod tests {
     }
 
     #[test]
-    fn group_by_and_dictionary_refused() {
+    fn group_by_refused_and_dictionary_is_a_named_refusal() {
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo_http(cat);
-        for v in ["GROUP_BY", "DICTIONARY"] {
-            match dispatch(&mut s, v, &[]) {
-                ClickHouseReply::Error { .. } => {}
-                other => panic!("{v} must refuse, got {other:?}"),
-            }
+        match dispatch(&mut s, "GROUP_BY", &[]) {
+            ClickHouseReply::Error { .. } => {}
+            other => panic!("GROUP_BY must refuse in HC, got {other:?}"),
         }
+        // T224: dictionary is MUST under the amended ceiling, so the handler
+        // refuses it with `48 NOT_IMPLEMENTED` instead of `compat_must_not`.
+        match dispatch(&mut s, "DICTIONARY", &[]) {
+            ClickHouseReply::Exception(exception) => {
+                assert_eq!(exception.code, 48);
+                assert_eq!(exception.name, "NOT_IMPLEMENTED");
+                assert!(exception.message.contains("DICTIONARY"));
+            }
+            other => panic!("DICTIONARY must refuse by name, got {other:?}"),
+        }
+    }
+
+    /// T127: one `PlannerEngine` per session, built over the engine's single
+    /// admission controller. Holding the only slot rejects every further
+    /// statement with `202` — an `INSERT` and a merge share the same budget.
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn one_planner_engine_per_session_and_shared_admission() {
+        use spacestorage_columnar::engine::{ColumnarEngine, ColumnarEngineConfig};
+        use spacestorage_query::admission::AdmissionLimits;
+        use spacestorage_query::columnar_ir::ReadConsistency;
+        use spacestorage_query::relational::{
+            RelationalNode, RelationalPlan, ScanNode, TableSource,
+        };
+
+        let root = std::env::temp_dir().join(format!("ch-t127-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = ColumnarEngineConfig {
+            admission: AdmissionLimits {
+                max_concurrent_per_node: 1,
+                max_concurrent_per_namespace: 1,
+                max_memory: 1024 * 1024,
+                spill: false,
+            },
+            ..Default::default()
+        };
+        let engine = ColumnarEngine::open(root.clone(), config).await.unwrap();
+        let mut session =
+            SessionState::demo_http(Arc::new(RwLock::new(ContainerCatalog::new())))
+                .with_columnar(engine.clone());
+
+        // The session reuses one planner object for every statement.
+        let first: *const PlannerEngine = session.planner_mut();
+        let second: *const PlannerEngine = session.planner_mut();
+        assert!(
+            std::ptr::eq(first, second),
+            "a session must build exactly one planner"
+        );
+
+        let plan = RelationalPlan {
+            ir_version: spacestorage_query::relational::IR_VERSION,
+            namespace: "demo".into(),
+            database: None,
+            table: "t".into(),
+            root: RelationalNode::Scan(ScanNode {
+                source: TableSource::User {
+                    database: "demo".into(),
+                    table: "t".into(),
+                },
+                projection: Vec::new(),
+                alias: None,
+            }),
+            read_consistency: ReadConsistency::Local,
+            settings: Default::default(),
+        };
+
+        // One held slot (a merge, or the first of N+1 statements) rejects the
+        // next statements from the same session planner with `202`.
+        let held = engine.admission().try_acquire("demo", 0).unwrap();
+        for _ in 0..3 {
+            let error = session
+                .planner_mut()
+                .execute_relational_typed(
+                    "demo",
+                    "ch",
+                    "clickhouse",
+                    plan.clone(),
+                    QueryOptions::default(),
+                    CancelToken::new(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, spacestorage_query::ExecError::Admission { .. }),
+                "{error:?}"
+            );
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(feature = "query-distributed")]

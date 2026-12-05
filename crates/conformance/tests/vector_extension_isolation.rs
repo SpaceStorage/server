@@ -71,10 +71,11 @@ fn registering_vector_additions_leaves_the_baseline_byte_for_byte_unchanged() {
     assert!(baseline.get("vector_search").is_none());
 
     // `complete_product()` is now base + vector (+2) + time-series (+3)
-    // + search (+2). The `+ 2` above still describes the vector extension alone,
-    // so the `020` isolation proof is untouched (`021` T031, `023` T010).
+    // + search (+2) + cassandra (+2). The `+ 2` above still describes the vector
+    // extension alone, so the `020` isolation proof is untouched
+    // (`021` T031, `023` T010, `024` cassandra inventory).
     let complete = TypeCatalog::complete_product();
-    assert_eq!(complete.len(), baseline_count + 7);
+    assert_eq!(complete.len(), baseline_count + 9);
     assert_eq!(dump(&complete).len(), complete.len());
 }
 

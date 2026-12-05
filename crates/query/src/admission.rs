@@ -102,6 +102,7 @@ impl AdmissionController {
             state: Arc::clone(&self.state),
             namespace: namespace.to_string(),
             memory: if over_memory { 0 } else { memory },
+            max_memory: self.limits.max_memory,
             spilled: over_memory && self.limits.spill && spillable,
         })
     }
@@ -116,8 +117,32 @@ pub struct AdmissionToken {
     state: Arc<Mutex<AdmissionState>>,
     namespace: String,
     memory: u64,
+    /// The controller's memory cap, copied so [`AdmissionToken::grow`] can
+    /// enforce it without a second lock on the controller.
+    max_memory: u64,
     /// True when this query was admitted via spill past the memory cap.
     pub spilled: bool,
+}
+
+impl AdmissionToken {
+    /// Charge `extra` more bytes against the node's admitted memory, refusing
+    /// when the cap would be exceeded. A reader uses this to grow its result
+    /// buffer budget as it scans (`025` T237), so a `SELECT` cannot accumulate an
+    /// unbounded result outside admission accounting.
+    pub fn grow(&mut self, extra: u64) -> Result<(), ExecError> {
+        let mut st = self.state.lock();
+        let next = st.memory_reserved.saturating_add(extra);
+        if next > self.max_memory {
+            return Err(ExecError::Admission {
+                limit: "query_memory".into(),
+                current: next,
+                max: self.max_memory,
+            });
+        }
+        st.memory_reserved = next;
+        self.memory = self.memory.saturating_add(extra);
+        Ok(())
+    }
 }
 
 impl Drop for AdmissionToken {
@@ -172,5 +197,37 @@ mod tests {
             ExecError::Admission { limit, .. } => assert_eq!(limit, "query_memory"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// T237: a read result budget grows through its admission token and is
+    /// refused when the node cap would be exceeded; dropping releases it all.
+    #[test]
+    fn token_grow_charges_memory_and_refuses_over_the_cap() {
+        let c = AdmissionController::new(AdmissionLimits {
+            max_concurrent_per_node: 8,
+            max_concurrent_per_namespace: 8,
+            max_memory: 1024,
+            spill: false,
+        });
+        let mut token = c.try_acquire("ns", 0).unwrap();
+        token.grow(600).unwrap();
+        token.grow(424).unwrap();
+        let err = token.grow(1).unwrap_err();
+        match err {
+            ExecError::Admission {
+                limit,
+                current,
+                max,
+            } => {
+                assert_eq!(limit, "query_memory");
+                assert_eq!((current, max), (1025, 1024));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A second query cannot take the memory the first one charged.
+        assert!(c.try_acquire("ns", 1024).is_err());
+        drop(token);
+        // The whole charge is returned with the token.
+        let _again = c.try_acquire("ns", 1024).unwrap();
     }
 }

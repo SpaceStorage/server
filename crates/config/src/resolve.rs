@@ -1,9 +1,10 @@
 use crate::ast::{Arg, Document, Item};
 use crate::error::{ConfigError, ErrorCode};
 use crate::model::{
-    ClusterDecl, DriveDecl, EntrypointDecl, JobsDecl, KafkaIngestDecl, KeysDecl, LogKafkaDecl,
-    LogSyslogDecl, MetricsDecl, NamespaceDecl, NodeConfig, ProtocolsDecl, QueryDecl, QueryDefaults,
-    RollupJobDecl, S3ProtocolDecl, StorageDecl, SyslogIngestDecl, TlsDecl, Transport,
+    ClickhouseDecl, ClickhouseDurability, ClickhouseReadConsistency, ClusterDecl, DriveDecl,
+    EntrypointDecl, JobsDecl, KafkaIngestDecl, KeysDecl, LogKafkaDecl, LogSyslogDecl, MetricsDecl,
+    NamespaceDecl, NodeConfig, ProtocolsDecl, QueryDecl, QueryDefaults, RollupJobDecl,
+    S3ProtocolDecl, StorageDecl, SyslogIngestDecl, TlsDecl, Transport,
 };
 use spacestorage_compat::{EffectiveLimits, Limits};
 use std::collections::BTreeMap;
@@ -41,6 +42,7 @@ pub fn resolve(
         kafka_ingests: Vec::new(),
         namespaces: Vec::new(),
         protocols: ProtocolsDecl::default(),
+        clickhouse: ClickhouseDecl::default(),
     };
 
     for item in &doc.items {
@@ -982,6 +984,189 @@ pub fn resolve(
                         }
                     }
                 }
+                "clickhouse" => {
+                    // `025`: strict block. Every key is documented in quickstart
+                    // §8; anything else is refused at startup, never silently
+                    // ignored.
+                    for it in &b.items {
+                        let Item::Directive(d) = it else {
+                            errors.push(ConfigError::new(
+                                file,
+                                b.line,
+                                b.col,
+                                "clickhouse",
+                                ErrorCode::UnknownDirective,
+                                "clickhouse takes directives only, not nested blocks",
+                            ));
+                            continue;
+                        };
+                        match d.name.as_str() {
+                            "enabled" => {
+                                cfg.clickhouse.enabled = d
+                                    .args
+                                    .first()
+                                    .map(|a| matches!(a.as_str().as_str(), "on" | "true" | "1"))
+                                    .unwrap_or(true);
+                            }
+                            "wal_path" => {
+                                cfg.clickhouse.wal_path = d.args.first().map(|a| a.as_str());
+                            }
+                            "merge_interval" => {
+                                cfg.clickhouse.merge_interval =
+                                    duration_arg(d.args.first()).unwrap_or(Duration::from_secs(5));
+                            }
+                            "flush_interval" => {
+                                cfg.clickhouse.flush_interval =
+                                    duration_arg(d.args.first()).unwrap_or(Duration::from_secs(1));
+                            }
+                            "index_granularity" => {
+                                if let Some(Arg::Number(n)) = d.args.first() {
+                                    if (1..=1_048_576).contains(n) {
+                                        cfg.clickhouse.index_granularity = *n as u32;
+                                    } else {
+                                        errors.push(ConfigError::new(
+                                            file,
+                                            d.line,
+                                            d.col,
+                                            "clickhouse.index_granularity",
+                                            ErrorCode::BufferOutOfRange,
+                                            "index_granularity must be 1..=1048576",
+                                        ));
+                                    }
+                                } else {
+                                    errors.push(ConfigError::new(
+                                        file,
+                                        d.line,
+                                        d.col,
+                                        "clickhouse.index_granularity",
+                                        ErrorCode::BadLiteral,
+                                        "index_granularity expects an integer",
+                                    ));
+                                }
+                            }
+                            "max_memtable" | "max_memtable_bytes" => {
+                                match d.args.first() {
+                                    Some(Arg::Size(n)) | Some(Arg::Number(n)) => {
+                                        cfg.clickhouse.max_memtable = *n;
+                                    }
+                                    _ => errors.push(ConfigError::new(
+                                        file,
+                                        d.line,
+                                        d.col,
+                                        "clickhouse.max_memtable",
+                                        ErrorCode::BadLiteral,
+                                        "max_memtable expects a size",
+                                    )),
+                                }
+                            }
+                            "max_memtable_blocks" => {
+                                if let Some(Arg::Number(n)) = d.args.first() {
+                                    cfg.clickhouse.max_memtable_blocks = *n;
+                                } else {
+                                    errors.push(ConfigError::new(
+                                        file,
+                                        d.line,
+                                        d.col,
+                                        "clickhouse.max_memtable_blocks",
+                                        ErrorCode::BadLiteral,
+                                        "max_memtable_blocks expects an integer",
+                                    ));
+                                }
+                            }
+                            "sort_max_bytes" => {
+                                match d.args.first() {
+                                    Some(Arg::Size(n)) | Some(Arg::Number(n)) => {
+                                        cfg.clickhouse.sort_max_bytes = *n;
+                                    }
+                                    _ => errors.push(ConfigError::new(
+                                        file,
+                                        d.line,
+                                        d.col,
+                                        "clickhouse.sort_max_bytes",
+                                        ErrorCode::BadLiteral,
+                                        "sort_max_bytes expects a size",
+                                    )),
+                                }
+                            }
+                            "read_result_max_bytes" => {
+                                match d.args.first() {
+                                    Some(Arg::Size(n)) | Some(Arg::Number(n)) => {
+                                        cfg.clickhouse.read_result_max_bytes = *n;
+                                    }
+                                    _ => errors.push(ConfigError::new(
+                                        file,
+                                        d.line,
+                                        d.col,
+                                        "clickhouse.read_result_max_bytes",
+                                        ErrorCode::BadLiteral,
+                                        "read_result_max_bytes expects a size",
+                                    )),
+                                }
+                            }
+                            "durability" => {
+                                match d.args.first().map(|a| a.as_str()) {
+                                    Some(value) if value.eq_ignore_ascii_case("per_block") => {
+                                        cfg.clickhouse.durability = ClickhouseDurability::PerBlock;
+                                    }
+                                    Some(value)
+                                        if value.eq_ignore_ascii_case("per_statement") =>
+                                    {
+                                        cfg.clickhouse.durability =
+                                            ClickhouseDurability::PerStatement;
+                                    }
+                                    other => errors.push(ConfigError::new(
+                                        file,
+                                        d.line,
+                                        d.col,
+                                        "clickhouse.durability",
+                                        ErrorCode::BadLiteral,
+                                        format!(
+                                            "durability must be per_block or per_statement, got {}",
+                                            other.unwrap_or_default()
+                                        ),
+                                    )),
+                                }
+                            }
+                            "read_consistency" => {
+                                match d.args.first().map(|a| a.as_str()) {
+                                    Some(value) if value.eq_ignore_ascii_case("local") => {
+                                        cfg.clickhouse.read_consistency =
+                                            ClickhouseReadConsistency::Local;
+                                    }
+                                    Some(value) if value.eq_ignore_ascii_case("quorum") => {
+                                        cfg.clickhouse.read_consistency =
+                                            ClickhouseReadConsistency::Quorum;
+                                    }
+                                    Some(value)
+                                        if value.eq_ignore_ascii_case("current_replica") =>
+                                    {
+                                        cfg.clickhouse.read_consistency =
+                                            ClickhouseReadConsistency::CurrentReplica;
+                                    }
+                                    other => errors.push(ConfigError::new(
+                                        file,
+                                        d.line,
+                                        d.col,
+                                        "clickhouse.read_consistency",
+                                        ErrorCode::BadLiteral,
+                                        format!(
+                                            "read_consistency must be local, quorum or current_replica, got {}",
+                                            other.unwrap_or_default()
+                                        ),
+                                    )),
+                                }
+                            }
+                            _ => errors.push(ConfigError::new(
+                                file,
+                                d.line,
+                                d.col,
+                                format!("clickhouse.{}", d.name),
+                                ErrorCode::UnknownDirective,
+                                format!("unknown clickhouse key '{}'", d.name),
+                            )),
+                        }
+                    }
+                }
                 "storage" => {
                     for it in &b.items {
                         match it {
@@ -1459,4 +1644,61 @@ fn parse_duration_ms(text: &str) -> Option<i64> {
     };
     let value = digits.parse::<i64>().ok()?;
     Some(value.saturating_mul(unit))
+}
+
+/// A duration directive: `5s`/`500ms` arrive as `DurationMs`, a bare number as
+/// seconds. Used by the `025` `clickhouse { }` block.
+fn duration_arg(arg: Option<&Arg>) -> Option<Duration> {
+    match arg {
+        Some(Arg::DurationMs(ms)) => Some(Duration::from_millis(*ms)),
+        Some(Arg::Number(seconds)) => Some(Duration::from_secs(*seconds)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod clickhouse_resolve_tests {
+    use super::*;
+
+    fn resolve_text(text: &str) -> Result<NodeConfig, Vec<ConfigError>> {
+        let doc = crate::parser::parse(text, "test.conf").expect("config parses");
+        resolve(&doc, "test.conf", &[])
+    }
+
+    /// T038: an unknown key inside `clickhouse { }` is refused, not ignored.
+    #[test]
+    fn unknown_clickhouse_key_is_refused() {
+        let errors = resolve_text("clickhouse {\n  wal_path /tmp/wal;\n  bogus_key 1;\n}\n")
+            .expect_err("unknown key must be refused");
+        assert!(
+            errors.iter().any(|error| {
+                error.code == ErrorCode::UnknownDirective.as_str()
+                    && error.setting == "clickhouse.bogus_key"
+            }),
+            "{errors:?}"
+        );
+    }
+
+    /// Every documented key parses and overrides its default.
+    #[test]
+    fn clickhouse_block_overrides_defaults() {
+        let cfg = resolve_text(
+            "clickhouse {\n  enabled off;\n  wal_path /tmp/wal;\n  merge_interval 7s;\n  flush_interval 2s;\n  index_granularity 4096;\n  max_memtable 128MiB;\n  max_memtable_blocks 32;\n  sort_max_bytes 48MiB;\n  read_result_max_bytes 24MiB;\n  durability per_statement;\n  read_consistency quorum;\n}\n",
+        )
+        .expect("documented keys parse");
+        assert!(!cfg.clickhouse.enabled);
+        assert_eq!(cfg.clickhouse.wal_path.as_deref(), Some("/tmp/wal"));
+        assert_eq!(cfg.clickhouse.merge_interval, Duration::from_secs(7));
+        assert_eq!(cfg.clickhouse.flush_interval, Duration::from_secs(2));
+        assert_eq!(cfg.clickhouse.index_granularity, 4096);
+        assert_eq!(cfg.clickhouse.max_memtable, 128 * 1024 * 1024);
+        assert_eq!(cfg.clickhouse.max_memtable_blocks, 32);
+        assert_eq!(cfg.clickhouse.sort_max_bytes, 48 * 1024 * 1024);
+        assert_eq!(cfg.clickhouse.read_result_max_bytes, 24 * 1024 * 1024);
+        assert_eq!(cfg.clickhouse.durability, ClickhouseDurability::PerStatement);
+        assert_eq!(
+            cfg.clickhouse.read_consistency,
+            ClickhouseReadConsistency::Quorum
+        );
+    }
 }

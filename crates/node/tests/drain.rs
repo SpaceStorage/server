@@ -28,6 +28,8 @@ fn config_with_echo(
         admin_token_file: Some(token_path.into()),
         disable_admin: true,
         disable_admin_http: false,
+        // `025` added the `clickhouse { }` block with defaults.
+        clickhouse: Default::default(),
         entrypoints: vec![
             EntrypointDecl {
                 name: "admin-http".into(),

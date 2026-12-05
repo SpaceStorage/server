@@ -8,6 +8,7 @@ pub mod canonical;
 pub mod cassandra_inventory;
 pub mod catalog;
 pub mod cdc;
+pub mod columnar_inventory;
 pub mod composition;
 pub mod cql;
 pub mod definition;
@@ -101,6 +102,9 @@ pub enum L3Model {
     /// Complete-product Cassandra CQL table. The container carries the CQL
     /// schema in [`cql`]; partition data lives in the engine's SSTables.
     CassandraTable,
+    /// Complete-product ClickHouse-compatible analytical table (`025`). Parts
+    /// live in the columnar engine; not first-binary.
+    ColumnarTable,
 }
 
 impl L3Model {
@@ -114,6 +118,7 @@ impl L3Model {
             Self::TimeSeries => "timeseries",
             Self::SearchIndex => "search_index",
             Self::CassandraTable => "cassandra_table",
+            Self::ColumnarTable => "columnar_table",
         }
     }
 
@@ -127,11 +132,18 @@ impl L3Model {
             Self::TimeSeries => "Time Series",
             Self::SearchIndex => "Search Index",
             Self::CassandraTable => "CQL Table",
+            Self::ColumnarTable => "Columnar Table",
         }
     }
 
     pub fn schema_required(self) -> bool {
-        matches!(self, Self::RelationalTable | Self::TimeSeries | Self::CassandraTable)
+        matches!(
+            self,
+            Self::RelationalTable
+                | Self::TimeSeries
+                | Self::CassandraTable
+                | Self::ColumnarTable
+        )
     }
 
     /// FR-006: Relational Table / Document Store true; K/V Store false.
@@ -143,6 +155,7 @@ impl L3Model {
                 | Self::TimeSeries
                 | Self::SearchIndex
                 | Self::CassandraTable
+                | Self::ColumnarTable
         )
     }
 
@@ -165,6 +178,7 @@ impl L3Model {
             }
             "search_index" | "Search Index" => Some(Self::SearchIndex),
             "cassandra_table" | "CQL Table" => Some(Self::CassandraTable),
+            "columnar_table" | "Columnar Table" => Some(Self::ColumnarTable),
             _ => None,
         }
     }
@@ -325,5 +339,24 @@ mod tests {
             ),
             Err(TypeError::SchemaRequired)
         ));
+    }
+
+    /// T025: the additive L3 model round-trips through both spellings and stays
+    /// out of the first-binary creatable set.
+    #[test]
+    fn columnar_l3_model_names_round_trip_and_is_not_first_binary() {
+        let model = L3Model::ColumnarTable;
+        assert_eq!(model.machine_name(), "columnar_table");
+        assert_eq!(model.display_name(), "Columnar Table");
+        assert_eq!(L3Model::parse("columnar_table"), Some(model));
+        assert_eq!(L3Model::parse("Columnar Table"), Some(model));
+        assert!(model.schema_required());
+        assert!(model.snapshot_capable());
+        assert!(!L3Model::first_binary_creatable().contains(&model));
+        // Existing names still round-trip.
+        assert_eq!(
+            L3Model::parse(L3Model::RelationalTable.machine_name()),
+            Some(L3Model::RelationalTable)
+        );
     }
 }

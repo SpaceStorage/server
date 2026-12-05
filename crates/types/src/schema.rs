@@ -30,6 +30,50 @@ pub enum ValueDomain {
         /// Idempotent per-named-vector `cosine` preprocessing (FR-032).
         cosine_preprocessing: bool,
     },
+    /// Additive columnar domains (`025`). `UInt64`, `Int32`, `Int64`, `Float64`
+    /// and `Bytes`/`Utf8` already exist above; these are the ClickHouse widths
+    /// and time types the analytical engine adds.
+    Int8,
+    Int16,
+    Uint8,
+    Uint16,
+    Uint32,
+    /// Days since 1970-01-01.
+    Date,
+    /// Seconds since the Unix epoch, UTC.
+    DateTime,
+    /// Fixed-width byte string, already zero-padded on write.
+    FixedString { len: u32 },
+}
+
+impl ValueDomain {
+    /// Stable report spelling used by refusal messages and the columnar matrix.
+    pub fn report_name(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Int32 => "int32",
+            Self::Int64 => "int64",
+            Self::Uint64 => "uint64",
+            Self::Float32 => "float32",
+            Self::Float64 => "float64",
+            Self::Utf8 => "utf8",
+            Self::Bytes => "bytes",
+            Self::Uuid => "uuid",
+            Self::Timestamp => "timestamp",
+            Self::Jsonb => "jsonb",
+            Self::Null => "null",
+            Self::Histogram => "histogram",
+            Self::Vector { .. } => "vector",
+            Self::Int8 => "int8",
+            Self::Int16 => "int16",
+            Self::Uint8 => "uint8",
+            Self::Uint16 => "uint16",
+            Self::Uint32 => "uint32",
+            Self::Date => "date",
+            Self::DateTime => "datetime",
+            Self::FixedString { .. } => "fixed_string",
+        }
+    }
 }
 
 impl ValueDomain {
@@ -395,5 +439,25 @@ mod tests {
                 cosine_preprocessing: false,
             })
         );
+    }
+
+    /// T024: every additive columnar domain has a stable report spelling. The
+    /// expected names are written out so a rename fails this test.
+    #[test]
+    fn columnar_domains_have_stable_report_names() {
+        assert_eq!(ValueDomain::Int8.report_name(), "int8");
+        assert_eq!(ValueDomain::Int16.report_name(), "int16");
+        assert_eq!(ValueDomain::Uint8.report_name(), "uint8");
+        assert_eq!(ValueDomain::Uint16.report_name(), "uint16");
+        assert_eq!(ValueDomain::Uint32.report_name(), "uint32");
+        assert_eq!(ValueDomain::Date.report_name(), "date");
+        assert_eq!(ValueDomain::DateTime.report_name(), "datetime");
+        assert_eq!(
+            ValueDomain::FixedString { len: 16 }.report_name(),
+            "fixed_string"
+        );
+        // Existing spellings are unchanged.
+        assert_eq!(ValueDomain::Uint64.report_name(), "uint64");
+        assert_eq!(ValueDomain::Utf8.report_name(), "utf8");
     }
 }

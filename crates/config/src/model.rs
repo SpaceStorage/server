@@ -40,6 +40,9 @@ pub struct NodeConfig {
     /// `protocols { s3 { … } }` knobs (019).
     #[serde(default)]
     pub protocols: ProtocolsDecl,
+    /// `clickhouse { … }` (`025`); defaults per quickstart §8.
+    #[serde(default)]
+    pub clickhouse: ClickhouseDecl,
 }
 
 impl NodeConfig {
@@ -631,4 +634,133 @@ pub fn buffer_spec(name: &str) -> Option<(u64, u64, u64)> {
         .iter()
         .find(|(n, ..)| *n == name)
         .map(|(_, d, min, max)| (*d, *min, *max))
+}
+
+// ---------------------------------------------------------------------------
+// `025` ClickHouse analytics block
+// ---------------------------------------------------------------------------
+
+/// `durability` values (`025` quickstart §8). Both ack only after durability;
+/// the choice controls how many blocks share one group-commit flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickhouseDurability {
+    #[default]
+    PerBlock,
+    PerStatement,
+}
+
+/// `read_consistency` values (`025` quickstart §8); the SQL setting
+/// `spacestorage_read_consistency` maps onto the same vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickhouseReadConsistency {
+    #[default]
+    Local,
+    Quorum,
+    CurrentReplica,
+}
+
+/// `clickhouse { … }` (`025` FR-CH-…, quickstart §8). Defaults are the values a
+/// node gets when the block is omitted; `enabled` defaults on only when the
+/// `clickhouse` build feature is on (the parser cannot see that, so the default
+/// here is `true` and the feature gate decides whether the surface is linked).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClickhouseDecl {
+    pub enabled: bool,
+    pub wal_path: Option<String>,
+    pub merge_interval: Duration,
+    pub flush_interval: Duration,
+    pub index_granularity: u32,
+    pub max_memtable: u64,
+    pub max_memtable_blocks: u64,
+    /// Budget for an in-memory `ORDER BY` scan sort (`025` T245).
+    pub sort_max_bytes: u64,
+    /// Budget for one materialized read result (`025` T245).
+    pub read_result_max_bytes: u64,
+    pub durability: ClickhouseDurability,
+    pub read_consistency: ClickhouseReadConsistency,
+}
+
+impl Default for ClickhouseDecl {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            wal_path: None,
+            merge_interval: Duration::from_secs(5),
+            flush_interval: Duration::from_secs(1),
+            index_granularity: 8192,
+            max_memtable: 256 * 1024 * 1024,
+            max_memtable_blocks: 64,
+            sort_max_bytes: 64 * 1024 * 1024,
+            read_result_max_bytes: 64 * 1024 * 1024,
+            durability: ClickhouseDurability::PerBlock,
+            read_consistency: ClickhouseReadConsistency::Local,
+        }
+    }
+}
+
+impl ClickhouseDurability {
+    /// Both W1 settings are durable: the ack waits for the WAL `fdatasync`.
+    /// `per_statement` only batches how many rows share that one sync; it never
+    /// turns the sync off, so no configuration can weaken the ack contract
+    /// (`025` T135, `contracts/manifest-and-recovery.md` §6).
+    pub fn acks_after_fdatasync(self) -> bool {
+        match self {
+            Self::PerBlock | Self::PerStatement => true,
+        }
+    }
+}
+
+impl ClickhouseDecl {
+    /// WAL directory: the declared path or `<storage.data_dir>/columnar_wal`.
+    pub fn effective_wal_path(&self, storage_data_dir: Option<&str>) -> Option<String> {
+        self.wal_path.clone().or_else(|| {
+            storage_data_dir.map(|dir| format!("{}/columnar_wal", dir.trim_end_matches('/')))
+        })
+    }
+}
+
+#[cfg(test)]
+mod clickhouse_tests {
+    use super::*;
+
+    /// T135: `per_statement` still acks only after `fdatasync`; the setting
+    /// batches the ack, it never removes the durability wait.
+    #[test]
+    fn per_statement_durability_still_acks_only_after_fdatasync() {
+        assert!(ClickhouseDurability::PerBlock.acks_after_fdatasync());
+        assert!(ClickhouseDurability::PerStatement.acks_after_fdatasync());
+        let decl = ClickhouseDecl {
+            durability: ClickhouseDurability::PerStatement,
+            ..Default::default()
+        };
+        assert_eq!(decl.durability, ClickhouseDurability::PerStatement);
+        assert!(
+            decl.durability.acks_after_fdatasync(),
+            "per_statement may not weaken the fdatasync ack"
+        );
+    }
+
+    /// T038: the parsed defaults are exactly quickstart §8.
+    #[test]
+    fn clickhouse_defaults_match_quickstart() {
+        let decl = ClickhouseDecl::default();
+        assert!(decl.enabled);
+        assert_eq!(decl.merge_interval, Duration::from_secs(5));
+        assert_eq!(decl.flush_interval, Duration::from_secs(1));
+        assert_eq!(decl.index_granularity, 8192);
+        assert_eq!(decl.max_memtable, 256 * 1024 * 1024);
+        assert_eq!(decl.max_memtable_blocks, 64);
+        // T245: the scan-sort and read-result budgets are declarative keys with
+        // the same 64 MiB defaults the engine hardcoded before.
+        assert_eq!(decl.sort_max_bytes, 64 * 1024 * 1024);
+        assert_eq!(decl.read_result_max_bytes, 64 * 1024 * 1024);
+        assert_eq!(decl.durability, ClickhouseDurability::PerBlock);
+        assert_eq!(decl.read_consistency, ClickhouseReadConsistency::Local);
+        assert_eq!(
+            decl.effective_wal_path(Some("/tmp/data")).as_deref(),
+            Some("/tmp/data/columnar_wal")
+        );
+    }
 }

@@ -191,6 +191,7 @@ mod search_wiring_tests {
             kafka_ingests: Vec::new(),
             namespaces: Vec::new(),
             protocols: Default::default(),
+            clickhouse: spacestorage_config::model::ClickhouseDecl::default(),
         }
     }
 

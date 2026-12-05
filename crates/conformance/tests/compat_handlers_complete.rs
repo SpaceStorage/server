@@ -135,8 +135,15 @@ fn clickhouse_native_and_http_must_and_dictionary_refuse() {
         ClickHouseReply::Ok
     ));
     match ch(&mut http, "DICTIONARY", &[]) {
-        ClickHouseReply::Error { .. } => {}
-        other => panic!("dictionary must refuse: {other:?}"),
+        // T224: dictionary is a MUST surface under the amended `015` ceiling,
+        // but this wave has not built it, so the refusal is the named
+        // ClickHouse `48 NOT_IMPLEMENTED` — not `compat_must_not`.
+        ClickHouseReply::Exception(exception) => {
+            assert_eq!(exception.code, 48);
+            assert_eq!(exception.name, "NOT_IMPLEMENTED");
+            assert!(exception.message.contains("DICTIONARY"), "{exception:?}");
+        }
+        other => panic!("dictionary must refuse, got {other:?}"),
     }
     match ch(&mut http, "GROUP_BY", &["u"]) {
         ClickHouseReply::Error { .. } => {}

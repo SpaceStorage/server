@@ -29,7 +29,7 @@ flowchart TB
 |-------|------|------|
 | Constitution | `.specify/memory/constitution.md` | Non-negotiable principles |
 | Intent | `.specify/intent/` | Speckit input; wins over `start` per domain |
-| Specs | `specs/001`–`023` | Spec, plan, contracts, `tasks.md` (17–23 below) |
+| Specs | `specs/001`–`025` | Spec, plan, contracts, `tasks.md` (17–25 below) |
 | Milestones | `docs/milestones/` | Slice ledger `007-complete-product` (slices 1–11 closed). Product tip `009-full-product` |
 | Code | `crates/` | Implementation |
 | Gate | `cargo test -p spacestorage-conformance` | One-server merge gate |
@@ -92,6 +92,43 @@ Entry points: [`specs/023-opensearch/quickstart.md`](../specs/023-opensearch/qui
 matrix [`specs/023-opensearch/artifacts/capability-matrix.json`](../specs/023-opensearch/artifacts/capability-matrix.json)
 (generate/verify with `cargo run -p spacestorage-search --bin os-capability-matrix -- --check`),
 ledger [`009-full-product`](milestones/009-full-product.md) Track 4.
+
+## ClickHouse analytics (025, W0/W1)
+
+`025` adds a ClickHouse-compatible surface to the same process and the same type
+hierarchy. `handler-clickhouse` keeps only wire framing; the new front end lowers into
+the existing `005` IR and the shared planner executes.
+
+| Node | Crate | Role |
+|------|-------|------|
+| `chsql` | `crates/chsql` | Front end: lexer, parser, AST, semantic/type check, name resolution; emits `005` IR and never stores or executes |
+| `columnar` | `crates/columnar` | Columnar engine: parts, keys, manifest, merge, scans; reached only through the shared planner |
+| `handler-clickhouse` | `crates/handler-clickhouse` | Native + HTTP wire; delegates parsing, no execution path of its own |
+
+```mermaid
+flowchart LR
+  hch["handler-clickhouse"] --> chsql
+  chsql --> query["query (005 planner/IR)"]
+  query --> columnar
+  columnar --> storage["storage + codec + types"]
+  node["node"] -.->|feature clickhouse| hch
+  daemon["spacestoraged"] -.->|feature clickhouse| node
+```
+
+The `clickhouse` feature is a chain: `spacestoraged/clickhouse` →
+`node/clickhouse` → `handler-clickhouse/clickhouse` → optional `chsql` + `columnar`.
+Neither front end nor engine is linked in a default build, so the legacy classifier
+still answers; `ch-core` selects the W0/W1 core and `ch-analytics` the W2+ breadth.
+
+**One planner (invariant for every later wave).** `crates/query` stays the only planner
+and executor. `chsql` emits additive relational IR (`Project`, `Filter`, `Join`,
+`Aggregate`, `Sort`, `Limit`, `Window`, `SetOp`, `Values`, `Scan`, `Insert`, `Ddl`,
+`Explain`) into the same plan tree the vector and time-series engines use. W2–W7 extend
+the front end and `columnar`; they must not add a second executor, a per-dialect
+execution path, or a `system.*`/dictionary bypass (FR-CH-025–037, NFR-CH-011).
+
+W1 gate: `bash scripts/check-w1-gate.sh --full` (the literal §4 command set in
+`specs/025-clickhouse-analytics/contracts/conformance-profiles.md`).
 
 ## First-binary implement waves
 

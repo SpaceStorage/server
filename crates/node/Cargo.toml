@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish = false
 
 [features]
+# 025 W0: forward the ClickHouse front end and fault injection to the handler.
+clickhouse = ["spacestorage-handler-clickhouse/clickhouse", "dep:spacestorage-columnar"]
+ch-failpoints = ["spacestorage-handler-clickhouse/ch-failpoints"]
 tenancy-quotas = [
     "spacestorage-tenancy/tenancy-quotas",
     "spacestorage-config/tenancy-quotas",
@@ -42,6 +45,7 @@ spacestorage-backup = { path = "../backup" }
 spacestorage-admin-ui = { path = "../admin-ui", features = ["ui"] }
 spacestorage-ingest = { path = "../ingest", features = ["ingest"] }
 spacestorage-query = { path = "../query", features = ["query-distributed"] }
+spacestorage-columnar = { path = "../columnar", optional = true }
 spacestorage-controlplane = { path = "../controlplane" }
 spacestorage-placement = { path = "../placement" }
 spacestorage-tenancy = { path = "../tenancy" }

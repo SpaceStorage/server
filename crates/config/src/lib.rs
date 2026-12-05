@@ -10,7 +10,10 @@ pub mod resolve;
 pub mod validate;
 
 pub use error::{ConfigError, ErrorCode};
-pub use model::{BUILTIN_BUFFERS, ExternalKmsDecl, NodeConfig, buffer_spec};
+pub use model::{
+    BUILTIN_BUFFERS, ClickhouseDecl, ClickhouseDurability, ClickhouseReadConsistency, ExternalKmsDecl,
+    NodeConfig, buffer_spec,
+};
 pub use reload_class::{ConfigDiff, ReloadClass};
 pub use validate::{ValidateOptions, parse_validate};
 

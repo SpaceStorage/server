@@ -661,6 +661,17 @@ mod tests {
             }
         });
 
+        // Wait for the reader to observe the full point once before the delete
+        // stress loop. Without this handshake a tight writer loop can starve the
+        // reader for the whole run, which is a scheduling artefact, not a torn
+        // record; the invariant under test is that any observation is complete.
+        let mut spins = 0u32;
+        while !seen.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+            spins += 1;
+            assert!(spins < 1_000_000, "the reader never observed the full point");
+        }
+
         // Re-insert the full point then delete it repeatedly: under the lock a
         // reader sees the complete record or nothing, never a partial write.
         for _ in 0..2_000 {

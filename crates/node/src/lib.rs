@@ -54,6 +54,9 @@ pub struct Node {
     pub search_refusal: Option<String>,
     /// Open storage engine after restore (013); held for runtime I/O.
     pub storage: tokio::sync::RwLock<Option<Arc<StorageEngine>>>,
+    /// The node's one columnar engine (`025` T132/T133). Empty until
+    /// `restore_storage` opens and recovers it, before `NodeState::Ready`.
+    pub columnar: Arc<std::sync::RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
     /// Optional `014` envelope KeyAuthority for WAL decrypt-on-restore (T065).
     key_authority: tokio::sync::RwLock<Option<SharedKeyAuthority>>,
     /// Cluster membership (011); `None` when no cluster bootstrap/join/name configured.
@@ -279,6 +282,7 @@ impl Node {
             search,
             search_refusal,
             storage: tokio::sync::RwLock::new(None),
+            columnar: Arc::new(std::sync::RwLock::new(None)),
             key_authority: tokio::sync::RwLock::new(None),
             membership: Arc::new(tokio::sync::RwLock::new(None)),
             controlplane: Arc::new(tokio::sync::RwLock::new(None)),
@@ -404,24 +408,35 @@ impl Node {
                 ),
             };
             reg.register(Arc::new(elasticsearch)).unwrap();
-            reg.register(Arc::new(
+            // `025` T252/T254: the product `014` store is wired only in the
+            // `clickhouse` build, so a default build keeps the pre-`025`
+            // credential-less `021` Hello unchanged (FR-CH-273 / SC-CH-013 /
+            // `plan.md:78`). Registration stays unconditional either way.
+            #[cfg(feature = "clickhouse")]
+            let clickhouse_auth = crate::handler::clickhouse::bootstrap_clickhouse_auth();
+            let clickhouse_native =
                 crate::handler::clickhouse::ClickHousePortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
                     Arc::clone(&node.controlplane),
                     Arc::clone(&node.tenancy),
-                ),
-            ))
-            .unwrap();
-            reg.register(Arc::new(
+                )
+                .with_columnar_slot(Arc::clone(&node.columnar));
+            #[cfg(feature = "clickhouse")]
+            let clickhouse_native =
+                clickhouse_native.with_auth(Arc::clone(&clickhouse_auth));
+            reg.register(Arc::new(clickhouse_native)).unwrap();
+            let clickhouse_http =
                 crate::handler::clickhouse::ClickHouseHttpPortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
                     Arc::clone(&node.controlplane),
                     Arc::clone(&node.tenancy),
-                ),
-            ))
-            .unwrap();
+                )
+                .with_columnar_slot(Arc::clone(&node.columnar));
+            #[cfg(feature = "clickhouse")]
+            let clickhouse_http = clickhouse_http.with_auth(Arc::clone(&clickhouse_auth));
+            reg.register(Arc::new(clickhouse_http)).unwrap();
             let s3_proto = node.config.load().protocols.s3.clone();
             reg.register(Arc::new(
                 crate::handler::s3::S3PortHandler::with_tenancy_and_protocol(
@@ -488,6 +503,15 @@ impl Node {
         // 013 US2: open per-drive WAL and restore content after Raft definitions (T070).
         if let Err(e) = lifecycle::restore_storage(&self).await {
             tracing::error!(error = %e, "storage restore failed");
+            self.state.set(lifecycle::NodeState::Failed);
+            return Err(e);
+        }
+
+        // 025 T132: columnar recovery finishes here, before `NodeState::Ready`;
+        // a failed open is a named refusal, never a panic.
+        #[cfg(feature = "clickhouse")]
+        if let Err(e) = lifecycle::open_columnar(&self).await {
+            tracing::error!(error = %e, "columnar recovery failed");
             self.state.set(lifecycle::NodeState::Failed);
             return Err(e);
         }
@@ -658,4 +682,53 @@ pub const HANDLER_NAMES: &[&str] = &[
 
 pub fn built_handler_names() -> Vec<&'static str> {
     HANDLER_NAMES.to_vec()
+}
+
+#[cfg(all(test, feature = "clickhouse"))]
+mod columnar_wiring_tests {
+    use super::*;
+    use spacestorage_query::capability::{ColumnarOps, SharedColumnarOps};
+
+    /// T133/T134: the node opens one engine and both ClickHouse ports read that
+    /// same handle, so the admission budget and metrics are shared per node.
+    #[tokio::test]
+    async fn handler_receives_the_shared_columnar_ops_and_admission_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = spacestorage_columnar::engine::ColumnarEngine::open(
+            dir.path().to_path_buf(),
+            spacestorage_columnar::engine::ColumnarEngineConfig::default(),
+        )
+        .await
+        .unwrap();
+        let ops: SharedColumnarOps = engine.clone();
+
+        let slot: Arc<std::sync::RwLock<Option<SharedColumnarOps>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let catalog = Arc::new(std::sync::RwLock::new(
+            ContainerCatalog::new(),
+        ));
+        let native = crate::handler::clickhouse::ClickHousePortHandler::new(Arc::clone(&catalog))
+            .with_columnar_slot(Arc::clone(&slot));
+        let http =
+            crate::handler::clickhouse::ClickHouseHttpPortHandler::new(Arc::clone(&catalog))
+                .with_columnar_slot(Arc::clone(&slot));
+
+        assert!(native.wired_columnar().is_none(), "slot starts empty");
+        *slot.write().unwrap() = Some(Arc::clone(&ops));
+
+        let native_ops = native.wired_columnar().expect("native sees the engine");
+        let http_ops = http.wired_columnar().expect("http sees the engine");
+        assert!(std::ptr::eq(
+            native_ops.admission(),
+            ops.admission()
+        ));
+        assert!(std::ptr::eq(
+            http_ops.admission(),
+            ops.admission()
+        ));
+        assert!(std::ptr::eq(
+            native_ops.admission(),
+            http_ops.admission()
+        ));
+    }
 }

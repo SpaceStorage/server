@@ -1,5 +1,8 @@
 //! ClickHouse native + HTTP HandlersComplete (CRUD/WHERE; GROUP BY → not-supported until CP).
 
+#[cfg(feature = "clickhouse")]
+mod chsql_bridge;
+mod auth;
 mod cityhash102;
 mod dispatch;
 mod http;
@@ -10,10 +13,15 @@ mod timeseries;
 mod vector;
 
 pub use cityhash102::{city_hash128, clickhouse_block_checksum};
-pub use dispatch::{ClickHouseReply, SessionState, dispatch};
+pub use auth::ClickHouseAuth;
+pub use dispatch::{ClickHouseReply, SessionState, WireException, dispatch};
 pub use http::ClickHouseHttpHandler;
 pub use native::ClickHouseNativeHandler;
 pub use sql::execute_sql_async;
+/// `025` W0 wiring: the `021` classifier the new front end must defer to, plus
+/// the statement vocabulary it returns, exposed so conformance can prove
+/// `chsql` is never reached by a `starts_with`/`contains` guess.
+pub use sql::{ChStatement, StatementRoute, classify_timeseries, route_statement};
 pub use timeseries::emit_timeseries_type_op;
 pub use vector::emit_vector_type_op;
 

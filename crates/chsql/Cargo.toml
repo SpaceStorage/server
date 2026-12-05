@@ -1,0 +1,21 @@
+[package]
+name = "spacestorage-chsql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ClickHouse-compatible SQL front end (025): lexer, parser, sema, lowering"
+publish = false
+
+[features]
+default = []
+# Gates the conformance-facing helpers; the crate is always built.
+ch-core = []
+
+[dependencies]
+uuid = { workspace = true }
+spacestorage-types = { path = "../types" }
+spacestorage-query = { path = "../query" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

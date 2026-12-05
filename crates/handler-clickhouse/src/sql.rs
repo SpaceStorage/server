@@ -127,10 +127,7 @@ fn refuse(element: impl Into<String>) -> DialectElementRefusal {
 
 /// Whether the statement mentions the `ts` column (the time-series shape).
 fn mentions_ts(upper: &str) -> bool {
-    upper.contains("TS ")
-        || upper.contains(" TS,")
-        || upper.contains("(TS")
-        || upper.contains("TS)")
+    contains_word(upper, "TS")
 }
 
 /// `WORD` as a standalone token in an upper-cased statement.
@@ -142,8 +139,11 @@ fn contains_word(upper: &str, word: &str) -> bool {
 
 /// Refuse a construct with no engine expression (`contracts/clickhouse-mapping.md`
 /// §3). Returns `None` for the statements the `015`/`022` advice matrix owns
-/// (dictionary, materialized view, replicated engine), so their existing
-/// `compat_must_not` behaviour is untouched.
+/// (dictionary, materialized view, replicated engine). T224: the handler refuses
+/// dictionary/materialized view with `48 NOT_IMPLEMENTED`. T228: a
+/// `Replicated*` engine statement is also a MUST surface and is refused the
+/// same way in the W1 path; only the synthetic `REPLICATION` protocol verb
+/// stays `compat_must_not`.
 pub fn refuse_inexpressible(sql: &str) -> Option<DialectElementRefusal> {
     let upper = sql.to_ascii_uppercase();
     if contains_word(&upper, "DICTGET") {
@@ -151,6 +151,15 @@ pub fn refuse_inexpressible(sql: &str) -> Option<DialectElementRefusal> {
             "dictionary lookup (the engine has no dictionary source)",
         ));
     }
+    inexpressible_element(&upper).map(refuse)
+}
+
+/// The ClickHouse `§8` construct or engine a statement asks for, if any. This is
+/// the subset that must answer wire code `48 NOT_IMPLEMENTED` on both transports
+/// (`T231`); the `021` dialect-only refusals (dictionary lookup, `ORDER BY`,
+/// `PARTITION BY`, TTL shape) are deliberately not here and keep
+/// `dialect_unsupported`.
+fn inexpressible_element(upper: &str) -> Option<String> {
     if upper.contains("DICTIONARY")
         || upper.contains("MATERIALIZED VIEW")
         || upper.contains("REPLICATED")
@@ -158,47 +167,48 @@ pub fn refuse_inexpressible(sql: &str) -> Option<DialectElementRefusal> {
         return None;
     }
     if upper.contains("ARRAY JOIN") {
-        return Some(refuse("ARRAY JOIN"));
+        return Some("ARRAY JOIN".into());
     }
-    if contains_word(&upper, "JOIN") {
-        return Some(refuse(
-            "JOIN across containers (the engine has no cross-container join)",
-        ));
+    if contains_word(upper, "JOIN") {
+        return Some("JOIN across containers (the engine has no cross-container join)".into());
     }
     if upper.contains("PREWHERE") {
-        return Some(refuse("PREWHERE (not expressible as a declared filter)"));
+        return Some("PREWHERE (not expressible as a declared filter)".into());
     }
-    if contains_word(&upper, "SAMPLE") {
-        return Some(refuse(
-            "SAMPLE (the engine samples by index, not by SAMPLE clause)",
-        ));
+    if contains_word(upper, "SAMPLE") {
+        return Some("SAMPLE (the engine samples by index, not by SAMPLE clause)".into());
     }
-    if contains_word(&upper, "FINAL") {
-        return Some(refuse(
-            "FINAL (dedup is the container's declared policy, not FINAL)",
-        ));
+    if contains_word(upper, "FINAL") {
+        return Some("FINAL (dedup is the container's declared policy, not FINAL)".into());
     }
     if upper.contains(" OVER (") || upper.contains(" OVER(") {
-        return Some(refuse(
-            "window function (beyond the declared aggregate set)",
-        ));
+        return Some("window function (beyond the declared aggregate set)".into());
     }
     let trimmed = upper.trim_start();
     if trimmed.starts_with("ALTER")
-        && (contains_word(&upper, "UPDATE") || contains_word(&upper, "DELETE"))
+        && (contains_word(upper, "UPDATE") || contains_word(upper, "DELETE"))
     {
-        return Some(refuse(
-            "ALTER … UPDATE/DELETE mutation (use the admin tombstone path)",
-        ));
+        return Some("ALTER … UPDATE/DELETE mutation (use the admin tombstone path)".into());
     }
-    if let Some(engine) = declared_engine(&upper) {
+    if let Some(engine) = declared_engine(upper) {
         if engine != "MERGETREE" {
-            return Some(refuse(format!(
-                "engine {engine} (only plain MergeTree() is mapped)"
-            )));
+            return Some(format!("engine {engine} (only plain MergeTree() is mapped)"));
         }
     }
     None
+}
+
+/// The ClickHouse `§8` refusal as the wire `48 NOT_IMPLEMENTED` (`T231`). The
+/// message names the construct/engine and never the whole statement.
+pub fn clickhouse_wire_refusal(sql: &str) -> Option<crate::dispatch::WireException> {
+    let upper = sql.to_ascii_uppercase();
+    inexpressible_element(&upper).map(|element| {
+        crate::dispatch::WireException::new(
+            48,
+            "NOT_IMPLEMENTED",
+            format!("{element} is not implemented in W1"),
+        )
+    })
 }
 
 /// The engine name after `ENGINE =`, upper-cased.
@@ -785,28 +795,120 @@ fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     parts
 }
 
-/// One SQL entry point for the handlers (`021` T176): the time-series subset is
-/// parsed and lowered, every other statement keeps the historical path.
-pub async fn execute_sql_async(session: &mut SessionState, sql: &str) -> ClickHouseReply {
+/// Where a statement belongs. The route is decided by the front ends, never by
+/// a `starts_with`/`contains` guess (`025` T126 / C4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementRoute {
+    /// The `021` time-series subset owns it (`classify_timeseries` returned a
+    /// statement or its own refusal).
+    Timeseries,
+    /// `chsql` owns it and the columnar engine executes it.
+    Columnar,
+    /// The historical `022`/`015` path owns it, byte-identical to before `025`.
+    Legacy,
+}
+
+/// Decide a statement's owner. `classify_timeseries` is always consulted first,
+/// so a `021` `MergeTree` statement keeps its precedence; only a statement it
+/// declines is parsed by `chsql`, and only when a columnar engine is wired.
+pub fn route_statement(
+    sql: &str,
+    columnar_available: bool,
+) -> StatementRoute {
     match classify_timeseries(sql) {
-        Err(refusal) => crate::timeseries::refusal_reply(refusal),
-        Ok(Some(statement)) => {
+        Ok(Some(_)) | Err(_) => StatementRoute::Timeseries,
+        Ok(None) => {
+            #[cfg(feature = "clickhouse")]
+            {
+                if columnar_available {
+                    match spacestorage_chsql::parse(sql) {
+                        // A statement the W1 grammar accepts belongs to `chsql`.
+                        Ok(_) => return StatementRoute::Columnar,
+                        // A documented refusal (`46`/`48`/`53`/`36` …) is also a
+                        // ClickHouse answer: the client must see that code, not
+                        // the legacy dialect's error. `62` alone means the text
+                        // did not even look like a CH statement, so the legacy
+                        // path keeps its own grammar (`CREATE DATABASE`, `USE`).
+                        Err(error) if error.code != spacestorage_chsql::refusal::SYNTAX_ERROR => {
+                            return StatementRoute::Columnar
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            let _ = columnar_available;
+            StatementRoute::Legacy
+        }
+    }
+}
+
+/// One SQL entry point for the handlers (`021` T176): the time-series subset is
+/// parsed and lowered, `chsql` owns the rest once a columnar engine is wired,
+/// and every other statement keeps the historical path.
+pub async fn execute_sql_async(session: &mut SessionState, sql: &str) -> ClickHouseReply {
+    execute_sql_with_format(session, sql, None).await
+}
+
+/// The same entry point with the transport's default output format (`025`
+/// T124/T125; HTTP `default_format`, native always `Native`).
+pub async fn execute_sql_with_format(
+    session: &mut SessionState,
+    sql: &str,
+    default_format: Option<spacestorage_query::columnar_ir::OutputFormat>,
+) -> ClickHouseReply {
+    match route_statement(sql, session.columnar.is_some()) {
+        StatementRoute::Timeseries => match classify_timeseries(sql) {
+            // `T231`: a ClickHouse `§8` construct answers `48 NOT_IMPLEMENTED`
+            // on both transports; the `021` dialect-only refusals keep
+            // `dialect_unsupported` (`1000`).
+            Err(refusal) => match clickhouse_wire_refusal(sql) {
+                Some(exception) => ClickHouseReply::Exception(exception),
+                None => crate::timeseries::refusal_reply(refusal),
+            },
+            Ok(Some(statement)) => {
+                if let Err(e) = session
+                    .limit_services
+                    .limits()
+                    .check_query_text(sql.len() as u64)
+                {
+                    return ClickHouseReply::Error {
+                        code: "limit_exceeded".into(),
+                        message: e.to_string(),
+                    };
+                }
+                if let Some(reply) = session.refuse_data_without_registry_accept() {
+                    return reply;
+                }
+                crate::timeseries::execute_statement(session, &statement).await
+            }
+            Ok(None) => execute_sql(session, sql),
+        },
+        StatementRoute::Columnar => {
             if let Err(e) = session
                 .limit_services
                 .limits()
                 .check_query_text(sql.len() as u64)
             {
-                return ClickHouseReply::Error {
-                    code: "limit_exceeded".into(),
-                    message: e.to_string(),
-                };
+                return ClickHouseReply::Exception(crate::dispatch::WireException::new(
+                    241,
+                    "MEMORY_LIMIT_EXCEEDED",
+                    e.to_string(),
+                ));
             }
             if let Some(reply) = session.refuse_data_without_registry_accept() {
                 return reply;
             }
-            crate::timeseries::execute_statement(session, &statement).await
+            #[cfg(feature = "clickhouse")]
+            {
+                crate::chsql_bridge::execute(session, sql, default_format).await
+            }
+            #[cfg(not(feature = "clickhouse"))]
+            {
+                let _ = default_format;
+                execute_sql(session, sql)
+            }
         }
-        Ok(None) => execute_sql(session, sql),
+        StatementRoute::Legacy => execute_sql(session, sql),
     }
 }
 
@@ -880,7 +982,18 @@ pub fn execute_sql(session: &mut SessionState, sql: &str) -> ClickHouseReply {
         return dispatch(session, "MATERIALIZED_VIEW", &[]);
     }
     if upper.contains("REPLICATED") {
-        return dispatch(session, "REPLICATION", &[]);
+        // T228: `ReplicatedMergeTree` (and the `Replicated*` family) is an
+        // engine *statement*, not the ClickHouse-native/Keeper replication
+        // protocol. The `015` ceiling amendment makes product-native
+        // replicated engines MUST (`spec.md:62`, FR-CH-104), so a MUST verb
+        // may not answer `compat_must_not`. W4 `T183` owns path/replica
+        // mapping; until then the honest answer is the named ClickHouse
+        // refusal. The synthetic `REPLICATION` verb stays `MustNot`.
+        return ClickHouseReply::Exception(crate::dispatch::WireException::new(
+            48,
+            "NOT_IMPLEMENTED",
+            "ReplicatedMergeTree is a MUST surface but this wave has not built it",
+        ));
     }
     if upper.contains("GROUP BY") {
         let parts: Vec<&str> = sql.split_whitespace().collect();
@@ -1124,9 +1237,15 @@ mod tests {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: Some("demo".into()),
+            auth: None,
+            principal_namespace: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
+            columnar: None,
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         };
         match execute_sql(&mut s, "SELECT 1") {
             ClickHouseReply::Error { message, .. } => {
@@ -1186,9 +1305,15 @@ mod tests {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: Some("demo".into()),
+            auth: None,
+            principal_namespace: None,
             registry_accepted: true,
             timeseries: None,
             admin_granted: false,
+            columnar: None,
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         };
         assert!(matches!(
             execute_sql(&mut s, "CREATE TABLE t (id String, v String)"),
@@ -1197,28 +1322,54 @@ mod tests {
     }
 
     #[test]
-    fn materialized_view_and_replicated_must_not() {
+    fn materialized_view_dictionary_and_replicated_engine_are_named_refusals() {
         use spacestorage_types::ContainerCatalog;
         use std::sync::{Arc, RwLock};
 
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo_native(cat);
-        match execute_sql(
-            &mut s,
-            "CREATE MATERIALIZED VIEW mv ENGINE = MergeTree() AS SELECT 1",
-        ) {
-            ClickHouseReply::Error { message, .. } => {
-                assert!(
-                    message.contains("compat_must_not") || message.contains("CompatMustNot"),
-                    "{message}"
-                );
+        for (sql, construct) in [
+            (
+                "CREATE MATERIALIZED VIEW mv ENGINE = MergeTree() AS SELECT 1",
+                "MATERIALIZED VIEW",
+            ),
+            (
+                "CREATE DICTIONARY d (id String) PRIMARY KEY id SOURCE(CLICKHOUSE()) LAYOUT(FLAT()) LIFETIME(0)",
+                "DICTIONARY",
+            ),
+            (
+                "CREATE TABLE r (id String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/r', '1') ORDER BY id",
+                "ReplicatedMergeTree",
+            ),
+        ] {
+            match execute_sql(&mut s, sql) {
+                ClickHouseReply::Exception(exception) => {
+                    assert_eq!(exception.code, 48, "{sql}");
+                    assert_eq!(exception.name, "NOT_IMPLEMENTED", "{sql}");
+                    assert!(
+                        exception.message.contains(construct),
+                        "{sql}: {exception:?}"
+                    );
+                    assert!(
+                        !exception.message.contains("compat_must_not"),
+                        "{sql}: a MUST verb must not answer compat_must_not"
+                    );
+                }
+                other => panic!("{sql}: {other:?}"),
             }
-            other => panic!("{other:?}"),
         }
-        match execute_sql(
-            &mut s,
-            "CREATE TABLE r (id String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/r', '1') ORDER BY id",
-        ) {
+    }
+
+    #[test]
+    fn synthetic_replication_protocol_verb_stays_must_not() {
+        use spacestorage_types::ContainerCatalog;
+        use std::sync::{Arc, RwLock};
+
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo_native(cat);
+        // T228: excluding the ClickHouse-native/Keeper *protocol* is deliberate
+        // — the engine statement above is no longer routed through this verb.
+        match crate::dispatch::dispatch(&mut s, "REPLICATION", &[]) {
             ClickHouseReply::Error { message, .. } => {
                 assert!(
                     message.contains("compat_must_not") || message.contains("CompatMustNot"),
@@ -1262,7 +1413,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // The advice matrix still owns these two.
+        // The advice matrix still owns these: none of them is time-series,
+        // and the W1 path answers each with its own named `48` refusal.
         assert!(
             classify_timeseries("CREATE MATERIALIZED VIEW mv ENGINE = MergeTree() AS SELECT 1")
                 .unwrap()
@@ -1273,5 +1425,77 @@ mod tests {
         )
         .unwrap()
         .is_none());
+        assert!(classify_timeseries(
+            "CREATE TABLE r (id String) ENGINE = ReplicatedReplacingMergeTree('/clickhouse/tables/r', '1') ORDER BY id"
+        )
+        .unwrap()
+        .is_none());
+    }
+}
+
+#[cfg(all(test, feature = "clickhouse"))]
+mod w1_routing_tests {
+    use super::*;
+
+    const W1: &[&str] = &[
+        "CREATE TABLE t (id UInt64, s String) ENGINE = MergeTree() ORDER BY id",
+        "CREATE TABLE IF NOT EXISTS t (id UInt64) ENGINE = MergeTree() ORDER BY id",
+        "INSERT INTO t VALUES (1, 'a')",
+        "SELECT * FROM t",
+        "SELECT id, s FROM t WHERE id = 1 ORDER BY id LIMIT 1",
+        "DROP TABLE t",
+        "DROP TABLE IF EXISTS t",
+        "EXPLAIN SELECT * FROM t",
+    ];
+
+    /// T126 / C4: the W1 grammar is routed by `chsql::parse`, never by a
+    /// `starts_with`/`contains` guess, and `classify_timeseries` declines every
+    /// one of them (so `021` has first refusal).
+    #[test]
+    fn clickhouse_statements_never_reach_the_starts_with_classifier() {
+        for sql in W1 {
+            assert!(
+                matches!(classify_timeseries(sql), Ok(None)),
+                "{sql} was claimed by the 021 classifier"
+            );
+            assert_eq!(
+                route_statement(sql, true),
+                StatementRoute::Columnar,
+                "{sql} did not route to chsql"
+            );
+        }
+
+        // Refusal rows are still routed to the CH path (parse refuses with the
+        // documented code), never the legacy `starts_with` fallback.
+        for sql in [
+            "SELECT count(*) FROM t",
+            "SELECT * FROM t GROUP BY id",
+            "CREATE TABLE t (u UUID) ENGINE = MergeTree ORDER BY u",
+            "ALTER TABLE t DELETE WHERE id = 1",
+        ] {
+            assert_ne!(
+                route_statement(sql, true),
+                StatementRoute::Legacy,
+                "{sql} fell through to the legacy classifier"
+            );
+        }
+
+        // Without a columnar engine the legacy path is unchanged.
+        assert_eq!(
+            route_statement("SELECT * FROM t", false),
+            StatementRoute::Legacy
+        );
+    }
+
+    /// T126: a `021` time-series `MergeTree` statement keeps its precedence even
+    /// when a columnar engine is attached, and a `ts_*` statement never enters
+    /// the ClickHouse path.
+    #[test]
+    fn timeseries_statements_keep_precedence_over_chsql() {
+        let ts = "CREATE TABLE ts_metrics (series String, ts DateTime64(3), value Float64) \
+                  ENGINE = MergeTree() PARTITION BY toYYYYMMDD(ts) ORDER BY (series, ts)";
+        assert!(matches!(classify_timeseries(ts), Ok(Some(_))));
+        assert_eq!(route_statement(ts, true), StatementRoute::Timeseries);
+        assert_eq!(route_statement(ts, false), StatementRoute::Timeseries);
     }
 }

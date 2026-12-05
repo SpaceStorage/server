@@ -127,3 +127,6 @@ pub mod os_live;
 /// every differential-capable row at `differential: unverified`.
 #[cfg(feature = "opensearch")]
 pub mod os_differential;
+
+/// `025` W0: shared descriptor and bind helper for the refusal matrix.
+pub mod ch;

@@ -39,7 +39,7 @@ Every type in the inventory remains **visible** through every **complete-product
 | Cassandra | CQL DML/DDL for mapped types; consistency level; prepared statements; keyspace as namespace | Cassandra LWT as a second transaction model (use SpaceStorage transactions `05`); native Cassandra materialized views; Cassandra CDC |
 | Redis | GET/SET/DEL/EXISTS/SCAN/PING/AUTH/SELECT-as-no-op-inside-bound-namespace; TTL commands mapped to container TTL; documented commands for type-specific ops | Redis Cluster hash slots, Redis modules, Lua, Redis Streams as a separate product (Log Stream is an L3 type) |
 | Elasticsearch | Index/get/delete document; create index with mappings; search (query_string / documented subset); cat/list | ILM, ingest pipelines, ML, CCR, full aggregations beyond what `05` implements |
-| ClickHouse | CREATE TABLE / INSERT / SELECT with WHERE and GROUP BY mapped to the execution layer | Dictionaries, ClickHouse-native replication, ClickHouse materialized views (use L4) |
+| ClickHouse | Full documented ClickHouse SQL surface — DDL, `INSERT … VALUES`/`INSERT … SELECT`, `SELECT` with `WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`/`LIMIT`/`DISTINCT`, joins, windows, the documented type/function/format set, product-native dictionaries and product-native materialized views — planned through the one execution IR | ClickHouse-native replication/Keeper/ZooKeeper, a second storage-engine product, and file/URL/table-function escape hatches (each refused by name with `48 NOT_IMPLEMENTED`) |
 | S3 | Bucket and object CRUD, multipart | Bucket versioning, object lock, S3 replication, S3 Select, ACLs beyond SpaceStorage authz |
 | WebDAV | Collection and file CRUD, MOVE/COPY | LOCK/UNLOCK as a distributed lock product; CalDAV/CardDAV |
 

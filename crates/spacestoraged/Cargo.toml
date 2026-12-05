@@ -10,6 +10,11 @@ publish = false
 name = "spacestoraged"
 path = "src/main.rs"
 
+[features]
+default = []
+clickhouse = ["spacestorage-node/clickhouse"]
+ch-failpoints = ["spacestorage-node/ch-failpoints"]
+
 [dependencies]
 spacestorage-config = { path = "../config" }
 spacestorage-node = { path = "../node", features = ["tenancy-quotas"] }

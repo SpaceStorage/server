@@ -820,6 +820,7 @@ pub fn validate(
         ));
     }
     validate_rollup_jobs(cfg, file, &mut errors);
+    validate_clickhouse(cfg, file, &mut errors);
     if opts.reject_slice11_ui_ingest {
         let has_syslog = cfg.entrypoints.iter().any(|e| e.handler == "syslog");
         let has_kafka = !cfg.kafka_ingests.is_empty();
@@ -934,6 +935,69 @@ fn rollup_function_supported(name: &str) -> bool {
                 .unwrap_or(false),
             None => false,
         },
+    }
+}
+
+
+/// Validate `clickhouse { … }` (`025` T135). The block has no way to turn off
+/// `fdatasync`; an out-of-range value would silently disable a trigger, so it is
+/// refused here instead.
+fn validate_clickhouse(cfg: &NodeConfig, file: &str, errors: &mut Vec<ConfigError>) {
+    let decl = &cfg.clickhouse;
+    if !decl.enabled {
+        return;
+    }
+    let mut fail = |field: &str, message: String| {
+        errors.push(ConfigError::new(
+            file,
+            0,
+            0,
+            field,
+            ErrorCode::ClickhouseDeclInvalid,
+            message,
+        ));
+    };
+    if decl.index_granularity == 0 {
+        fail(
+            "clickhouse.index_granularity",
+            "index_granularity must be >= 1".into(),
+        );
+    }
+    if decl.max_memtable == 0 {
+        fail(
+            "clickhouse.max_memtable",
+            "max_memtable must be > 0".into(),
+        );
+    }
+    if decl.max_memtable_blocks == 0 {
+        fail(
+            "clickhouse.max_memtable_blocks",
+            "max_memtable_blocks must be > 0".into(),
+        );
+    }
+    if decl.sort_max_bytes == 0 {
+        fail(
+            "clickhouse.sort_max_bytes",
+            "sort_max_bytes must be > 0".into(),
+        );
+    }
+    if decl.read_result_max_bytes == 0 {
+        fail(
+            "clickhouse.read_result_max_bytes",
+            "read_result_max_bytes must be > 0".into(),
+        );
+    }
+    if decl.flush_interval.is_zero() {
+        fail(
+            "clickhouse.flush_interval",
+            "flush_interval must be > 0".into(),
+        );
+    }
+    if decl.merge_interval.is_zero() {
+        fail(
+            "clickhouse.merge_interval",
+            "merge_interval must be > 0".into(),
+        );
     }
 }
 
@@ -1060,6 +1124,7 @@ mod tests {
             kafka_ingests: Vec::new(),
             namespaces: Vec::new(),
             protocols: crate::model::ProtocolsDecl::default(),
+            clickhouse: crate::model::ClickhouseDecl::default(),
         }
     }
 
@@ -1119,5 +1184,38 @@ mod tests {
             "{errors:?}"
         );
         assert!(!path.exists());
+    }
+
+    /// T245: the scan-sort and read-result budgets are validated like every
+    /// other `clickhouse` budget: a zero would silently disable the refusal, so
+    /// it is named at startup.
+    #[test]
+    fn zero_clickhouse_read_budgets_are_refused_by_name() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("master.key");
+        let mut cfg = bare_cfg(path.to_str().unwrap(), true);
+        cfg.clickhouse.sort_max_bytes = 0;
+        cfg.clickhouse.read_result_max_bytes = 0;
+        let opts = ValidateOptions {
+            check_secrets_readable: true,
+            require_transport: false,
+            require_cluster_ports: false,
+            require_master_key: true,
+            reject_slice9_observability: false,
+            reject_slice10_jobs: false,
+            reject_slice11_ui_ingest: false,
+        };
+        let errors = validate(&cfg, "test.conf", &[], &opts);
+        for field in [
+            "clickhouse.sort_max_bytes",
+            "clickhouse.read_result_max_bytes",
+        ] {
+            assert!(
+                errors.iter().any(|e| {
+                    e.code == ErrorCode::ClickhouseDeclInvalid.as_str() && e.setting == field
+                }),
+                "`{field}` was not refused: {errors:?}"
+            );
+        }
     }
 }

@@ -2,7 +2,9 @@
 
 use crate::admission::{AdmissionController, AdmissionLimits};
 use crate::cancel::{CancelToken, check_deadline};
-use crate::capability::{SharedTimeseriesCapability, SharedVectorCapability};
+use crate::capability::{
+    ColumnarOp, SharedColumnarOps, SharedTimeseriesCapability, SharedVectorCapability,
+};
 use crate::catalog_exec::{
     QueryResult, SharedCatalog, copy_in, copy_out, ensure_container, execute_adhoc_sql, key_delete,
     key_get, key_scan, object_delete, object_get, object_put, object_scan,
@@ -84,6 +86,23 @@ pub struct PlannerEngine {
     /// baseline engine, so a registered time-series op with no capability wired
     /// still refuses explicitly.
     timeseries: Option<SharedTimeseriesCapability>,
+    /// Optional wired columnar engine (`025`). `None` keeps the baseline
+    /// behavior and makes a relational request an honest
+    /// [`ExecError::NotSupportedByType`].
+    columnar: Option<SharedColumnarOps>,
+}
+
+/// State a statement accumulates between [`PlannerEngine::prepare`] and
+/// [`PlannerEngine::finish`]: the record, the one physical plan, the admission
+/// token and spill guard (both RAII) and any quota hold to release on failure.
+struct Prepared {
+    rec: ExecutionRecord,
+    plan: planner::PhysicalPlan,
+    _token: crate::admission::AdmissionToken,
+    _spill_dir: Option<crate::spill::SpillDir>,
+    quota_hold: Option<(Uuid, Vec<(spacestorage_tenancy::QuotaSpec, u64)>)>,
+    started: Instant,
+    partial_ok: bool,
 }
 
 impl PlannerEngine {
@@ -115,6 +134,7 @@ impl PlannerEngine {
             tenancy: None,
             vector: None,
             timeseries: None,
+            columnar: None,
         }
     }
 
@@ -264,16 +284,20 @@ impl PlannerEngine {
         options: QueryOptions,
         cancel: CancelToken,
     ) -> Result<QueryResult, ExecError> {
+        // A relational request is async-only: its durability contract needs the
+        // columnar engine, never the sync planner path.
+        if matches!(request, LogicalRequest::Relational(_)) {
+            return Err(ExecError::NotSupported("relational:execute_async".into()));
+        }
+
         let start = Instant::now();
         let deadline = *options.timeout.value();
-        let mut rec = ExecutionRecord::new(namespace, &self.coordinator);
-        rec.isolation_applied = Some(*options.isolation.value());
-        rec.concurrency_applied = *options.concurrency.value();
-
-        cancel.check()?;
-        rec.set_stage(ExecutionStage::Bound);
 
         if let LogicalRequest::Explain { inner } = &request {
+            let mut rec = ExecutionRecord::new(namespace, &self.coordinator);
+            rec.isolation_applied = Some(*options.isolation.value());
+            rec.concurrency_applied = *options.concurrency.value();
+            rec.set_stage(ExecutionStage::Bound);
             let (lp, pp) = planner::plan((**inner).clone(), options.clone())?;
             rec.plan_id = Some(lp.id);
             rec.set_stage(ExecutionStage::Planned);
@@ -289,6 +313,42 @@ impl PlannerEngine {
             });
         }
 
+        let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
+
+        let result = self.dispatch(
+            namespace,
+            session,
+            protocol,
+            request,
+            options.clone(),
+            &cancel,
+        );
+
+        self.finish(prepared, result.as_ref().err());
+        result
+    }
+
+    /// Plan → datatype/authz → quota → schedule → deadline, once per statement.
+    ///
+    /// Both the sync path and [`Self::execute_relational_typed`] call this, so a
+    /// relational statement is planned exactly once and shares the admission
+    /// controller with every other request.
+    fn prepare(
+        &self,
+        namespace: &str,
+        request: &LogicalRequest,
+        options: &QueryOptions,
+        start: Instant,
+        deadline: std::time::Duration,
+        cancel: &CancelToken,
+    ) -> Result<Prepared, ExecError> {
+        let mut rec = ExecutionRecord::new(namespace, &self.coordinator);
+        rec.isolation_applied = Some(*options.isolation.value());
+        rec.concurrency_applied = *options.concurrency.value();
+
+        cancel.check()?;
+        rec.set_stage(ExecutionStage::Bound);
+
         let (lp, pp) = planner::plan(request.clone(), options.clone())?;
         rec.plan_id = Some(lp.id);
         rec.set_stage(ExecutionStage::Planned);
@@ -300,14 +360,14 @@ impl PlannerEngine {
         if let Some(tenancy) = &self.tenancy {
             let namespace_record = tenancy.registry.lock().get_by_name(namespace).cloned();
             if let Some(namespace_record) = namespace_record {
-                let datatype = request_datatype(&self.catalog, namespace, &request);
+                let datatype = request_datatype(&self.catalog, namespace, request);
                 if let Some(login) = options.principal.as_deref() {
                     let roles = tenancy.roles.lock();
                     let role = roles
                         .get(login)
                         .or_else(|| roles.get("admin").filter(|_| login == "admin"));
                     if let Some(role) = role {
-                        let (bytes, objects) = request_usage(&request);
+                        let (bytes, objects) = request_usage(request);
                         let verb = if bytes > 0 || objects > 0 {
                             spacestorage_authz::Verb::WRITE.bits()
                         } else {
@@ -323,7 +383,7 @@ impl PlannerEngine {
                         .map_err(|error| ExecError::Msg(error.to_string()))?;
                     }
                 }
-                let (bytes, objects) = request_usage(&request);
+                let (bytes, objects) = request_usage(request);
                 let consuming: Vec<_> = namespace_record
                     .quotas
                     .iter()
@@ -333,7 +393,7 @@ impl PlannerEngine {
                             spacestorage_tenancy::QuotaUnit::Bytes if bytes > 0 => bytes,
                             spacestorage_tenancy::QuotaUnit::Objects if objects > 0 => objects,
                             spacestorage_tenancy::QuotaUnit::OpsPerSec
-                                if consumes_ops(&request) =>
+                                if consumes_ops(request) =>
                             {
                                 1
                             }
@@ -364,7 +424,7 @@ impl PlannerEngine {
             mem,
             vec![],
         )?;
-        let _spill_guard = if sched.token.spilled {
+        let spill_dir = if sched.token.spilled {
             if let Some(dir) = &self.data_dir {
                 Some(crate::spill::SpillDir::create(dir, rec.id)?)
             } else {
@@ -376,8 +436,7 @@ impl PlannerEngine {
         } else {
             None
         };
-        let _token = sched.token;
-        if _spill_guard.is_some() {
+        if spill_dir.is_some() {
             rec.spill_bytes = mem;
         }
         rec.set_stage(ExecutionStage::Scheduled);
@@ -386,43 +445,148 @@ impl PlannerEngine {
             rec.set_stage(ExecutionStage::Running { task: task.id });
         }
 
-        check_deadline(start, deadline, &cancel)?;
+        check_deadline(start, deadline, cancel)?;
 
-        let result = self.dispatch(
-            namespace,
-            session,
-            protocol,
-            request,
-            options.clone(),
-            &cancel,
-        );
+        Ok(Prepared {
+            rec,
+            plan: pp,
+            _token: sched.token,
+            _spill_dir: spill_dir,
+            quota_hold,
+            started: start,
+            partial_ok: *options.partial_ok.value(),
+        })
+    }
 
-        rec.set_stage(ExecutionStage::Finalizing);
-        match &result {
-            Ok(_) => {
-                rec.partial = *options.partial_ok.value();
-                rec.set_stage(ExecutionStage::Done);
+    /// Record the outcome and release a quota hold on failure.
+    fn finish(&self, mut prepared: Prepared, error: Option<&ExecError>) {
+        prepared.rec.set_stage(ExecutionStage::Finalizing);
+        match error {
+            None => {
+                prepared.rec.partial = prepared.partial_ok;
+                prepared.rec.set_stage(ExecutionStage::Done);
             }
-            Err(ExecError::Cancelled) => rec.set_stage(ExecutionStage::Cancelled),
-            Err(ExecError::Timeout) => {
-                rec.set_stage(ExecutionStage::Failed);
-                rec.error = Some("timeout".into());
+            Some(ExecError::Cancelled) => prepared.rec.set_stage(ExecutionStage::Cancelled),
+            Some(ExecError::Timeout) => {
+                prepared.rec.set_stage(ExecutionStage::Failed);
+                prepared.rec.error = Some("timeout".into());
             }
-            Err(e) => {
-                rec.set_stage(ExecutionStage::Failed);
-                rec.error = Some(e.to_string());
+            Some(error) => {
+                prepared.rec.set_stage(ExecutionStage::Failed);
+                prepared.rec.error = Some(error.to_string());
             }
         }
-        rec.elapsed = start.elapsed();
+        prepared.rec.elapsed = prepared.started.elapsed();
         if let Some(dir) = &self.data_dir {
-            let _ = crate::spill::SpillDir::create(dir, rec.id);
+            let _ = crate::spill::SpillDir::create(dir, prepared.rec.id);
         }
-        self.push_record(rec);
-        if result.is_err() {
-            if let (Some(tenancy), Some((ns_id, specs))) = (&self.tenancy, quota_hold) {
+        self.push_record(prepared.rec);
+        if let (Some(tenancy), Some((ns_id, specs))) = (&self.tenancy, prepared.quota_hold) {
+            if error.is_some() {
                 spacestorage_tenancy::admit::release(&tenancy.usage, ns_id, &specs);
             }
         }
+    }
+
+    /// The wired columnar engine, when the `clickhouse` feature is on.
+    pub fn columnar(&self) -> Option<SharedColumnarOps> {
+        self.columnar.clone()
+    }
+
+    /// Wire the shared columnar engine (`025`). Without it, a relational request
+    /// is refused as [`ExecError::NotSupportedByType`].
+    pub fn with_columnar_capability(mut self, columnar: SharedColumnarOps) -> Self {
+        self.columnar = Some(columnar);
+        self
+    }
+
+    /// Share one admission controller between the planner engine, the columnar
+    /// engine and the merge scheduler on this node.
+    pub fn with_shared_admission(mut self, admission: AdmissionController) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// Execute a relational plan on the async path, returning the legacy row
+    /// shape. The typed [`Self::execute_relational_typed`] is what format paths
+    /// consume; this wrapper exists for handlers that still speak `QueryResult`.
+    pub async fn execute_relational(
+        &self,
+        namespace: &str,
+        session: &str,
+        protocol: &str,
+        plan: crate::relational::RelationalPlan,
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> Result<QueryResult, ExecError> {
+        let typed = self
+            .execute_relational_typed(
+                namespace, session, protocol, plan, options, cancel, None,
+            )
+            .await?;
+        Ok(QueryResult {
+            tag: typed.tag,
+            columns: typed.schema.into_iter().map(|meta| meta.name).collect(),
+            rows: Vec::new(),
+            blob: None,
+        })
+    }
+
+    /// Plan once, then hand the plan and its prune to the columnar engine. The
+    /// same `prepare`/`finish` sequence serves the sync path, so quota, authz,
+    /// scheduling and the deadline run exactly once.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_relational_typed(
+        &self,
+        namespace: &str,
+        session: &str,
+        protocol: &str,
+        plan: crate::relational::RelationalPlan,
+        options: QueryOptions,
+        cancel: CancelToken,
+        format: Option<crate::columnar_ir::OutputFormat>,
+    ) -> Result<crate::capability::ColumnarResult, ExecError> {
+        let op = match &plan.root {
+            crate::relational::RelationalNode::Insert(_) => crate::capability::ColumnarOp::Insert,
+            crate::relational::RelationalNode::Ddl(_) => crate::capability::ColumnarOp::Ddl,
+            crate::relational::RelationalNode::Scan(_) => crate::capability::ColumnarOp::Scan,
+            _ => crate::capability::ColumnarOp::System,
+        };
+
+        let start = Instant::now();
+        let deadline = *options.timeout.value();
+        let request = LogicalRequest::Relational(Box::new(plan.clone()));
+        let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
+
+        let Some(capability) = self.columnar.as_ref() else {
+            let error = ExecError::NotSupportedByType {
+                ty: "columnar_table".into(),
+                op: columnar_op_name(op).into(),
+            };
+            self.finish(prepared, Some(&error));
+            return Err(error);
+        };
+        if !capability.supports(op) {
+            let error = ExecError::NotSupportedByType {
+                ty: "columnar_table".into(),
+                op: columnar_op_name(op).into(),
+            };
+            self.finish(prepared, Some(&error));
+            return Err(error);
+        }
+
+        let ctx = crate::capability::ColumnarExec {
+            namespace,
+            session,
+            protocol,
+            plan: &plan,
+            prune: prepared.plan.columnar.as_ref(),
+            options: &options,
+            cancel: &cancel,
+            protocol_format: format,
+        };
+        let result = capability.execute(ctx).await;
+        self.finish(prepared, result.as_ref().err());
         result
     }
 
@@ -469,6 +633,9 @@ impl PlannerEngine {
                     return snap;
                 }
                 execute_adhoc_sql(&self.catalog, namespace, &sql)
+            }
+            LogicalRequest::Relational(_) => {
+                Err(ExecError::NotSupported("relational:execute_async".into()))
             }
             LogicalRequest::TxnBegin { isolation } => {
                 self.require_distributed("BEGIN")?;
@@ -877,6 +1044,15 @@ impl PlannerEngine {
 
 /// Whether `op` is one the typed `TimeSeriesQuery` IR may carry: the six
 /// declared engine ops plus the executor form `eval` (`021` T086).
+fn columnar_op_name(op: ColumnarOp) -> &'static str {
+    match op {
+        ColumnarOp::Scan => "scan",
+        ColumnarOp::Insert => "insert",
+        ColumnarOp::Ddl => "ddl",
+        ColumnarOp::System => "system",
+    }
+}
+
 fn timeseries_op_declared(op: &str) -> bool {
     [
         "append",
@@ -891,7 +1067,7 @@ fn timeseries_op_declared(op: &str) -> bool {
     .any(|declared| declared.eq_ignore_ascii_case(op))
 }
 
-fn consumes_ops(request: &LogicalRequest) -> bool {
+pub(crate) fn consumes_ops(request: &LogicalRequest) -> bool {
     !matches!(
         request,
         LogicalRequest::Explain { .. }
@@ -900,11 +1076,14 @@ fn consumes_ops(request: &LogicalRequest) -> bool {
     )
 }
 
-fn request_datatype(
+pub(crate) fn request_datatype(
     catalog: &SharedCatalog,
     namespace: &str,
     request: &LogicalRequest,
 ) -> Option<String> {
+    if matches!(request, LogicalRequest::Relational(_)) {
+        return Some("columnar_table".into());
+    }
     let container = match request {
         LogicalRequest::Object { container, .. } => container.as_str(),
         LogicalRequest::Mutate { container, .. } => container.as_str(),
@@ -919,7 +1098,7 @@ fn request_datatype(
         .map(|d| d.model.machine_name().to_string())
 }
 
-fn request_usage(request: &LogicalRequest) -> (u64, u64) {
+pub(crate) fn request_usage(request: &LogicalRequest) -> (u64, u64) {
     match request {
         LogicalRequest::Object { bytes, .. } => (bytes.len() as u64, 1),
         LogicalRequest::Mutate { op, .. } if op.eq_ignore_ascii_case("delete") => (0, 0),
@@ -933,6 +1112,7 @@ fn request_usage(request: &LogicalRequest) -> (u64, u64) {
             (bytes, rows.len() as u64)
         }
         LogicalRequest::AdHocSql { sql } => crate::catalog_exec::adhoc_sql_usage(sql),
+        LogicalRequest::Relational(plan) => relational_usage(plan),
         LogicalRequest::Batch { requests } => requests
             .iter()
             .map(request_usage)
@@ -941,6 +1121,79 @@ fn request_usage(request: &LogicalRequest) -> (u64, u64) {
             }),
         _ => (0, 0),
     }
+}
+
+/// Tenancy estimate for a relational plan: literal bytes for an insert, the
+/// projected row estimate for a read (the `LIMIT` bound when present).
+fn relational_usage(plan: &crate::relational::RelationalPlan) -> (u64, u64) {
+    use crate::relational::{LiteralValue, RelationalNode};
+
+    fn literal_bytes(value: &LiteralValue) -> u64 {
+        match value {
+            LiteralValue::String(value) => value.len() as u64,
+            LiteralValue::FixedString(value) => value.len() as u64,
+            _ => 8,
+        }
+    }
+
+    fn walk(node: &RelationalNode, bytes: &mut u64, rows: &mut u64) {
+        match node {
+            RelationalNode::Values(values) => {
+                *rows = rows.saturating_add(values.rows.len() as u64);
+                for row in &values.rows {
+                    for expr in row {
+                        collect_bytes(expr, bytes);
+                    }
+                }
+            }
+            RelationalNode::Limit(limit) => {
+                *rows = limit.limit.saturating_add(limit.offset);
+                walk(&limit.input, bytes, rows);
+            }
+            RelationalNode::Scan(_) => *rows = (*rows).max(1),
+            RelationalNode::Filter(filter) => walk(&filter.input, bytes, rows),
+            RelationalNode::Project(project) => walk(&project.input, bytes, rows),
+            RelationalNode::Sort(sort) => walk(&sort.input, bytes, rows),
+            RelationalNode::Insert(insert) => walk(&insert.input, bytes, rows),
+            RelationalNode::Explain(explain) => walk(&explain.input, bytes, rows),
+            RelationalNode::Ddl(_) => {}
+            RelationalNode::Join(_)
+            | RelationalNode::Aggregate(_)
+            | RelationalNode::Window(_)
+            | RelationalNode::SetOp(_) => {}
+        }
+    }
+
+    fn collect_bytes(expr: &crate::relational::Expr, bytes: &mut u64) {
+        use crate::relational::Expr;
+        match expr {
+            Expr::Literal(value) => *bytes = bytes.saturating_add(literal_bytes(value)),
+            Expr::Column(_) => {}
+            Expr::Unary { expr, .. } => collect_bytes(expr, bytes),
+            Expr::Binary { left, right, .. } => {
+                collect_bytes(left, bytes);
+                collect_bytes(right, bytes);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                collect_bytes(expr, bytes);
+                collect_bytes(low, bytes);
+                collect_bytes(high, bytes);
+            }
+            Expr::InList { expr, list, .. } => {
+                collect_bytes(expr, bytes);
+                for item in list {
+                    collect_bytes(item, bytes);
+                }
+            }
+        }
+    }
+
+    let mut bytes = 0;
+    let mut rows = 0;
+    walk(&plan.root, &mut bytes, &mut rows);
+    (bytes, rows)
 }
 
 #[async_trait::async_trait]
@@ -1383,7 +1636,7 @@ mod tests {
         let eng = PlannerEngine::with_distributed(cat.clone(), true);
         eng.execute(
             "ns",
-            "s",
+            "commit-dist",
             "postgresql",
             LogicalRequest::TxnBegin {
                 isolation: IsolationLevel::ReadCommitted,
@@ -1395,7 +1648,7 @@ mod tests {
         .unwrap();
         eng.execute(
             "ns",
-            "s",
+            "commit-dist",
             "postgresql",
             LogicalRequest::AdHocSql {
                 sql: "CREATE TABLE t (id text, v text)".into(),
@@ -1407,7 +1660,7 @@ mod tests {
         .unwrap();
         eng.execute(
             "ns",
-            "s",
+            "commit-dist",
             "postgresql",
             LogicalRequest::AdHocSql {
                 sql: "INSERT INTO t VALUES ('1', 'a')".into(),
@@ -1419,7 +1672,7 @@ mod tests {
         .unwrap();
         eng.execute(
             "ns",
-            "s",
+            "commit-dist",
             "postgresql",
             LogicalRequest::TxnCommit,
             QueryOptions::default(),
@@ -1430,7 +1683,7 @@ mod tests {
         let sel = eng
             .execute(
                 "ns",
-                "s2",
+                "commit-dist-reader",
                 "postgresql",
                 LogicalRequest::AdHocSql {
                     sql: "SELECT * FROM t".into(),

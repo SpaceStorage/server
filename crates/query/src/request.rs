@@ -385,6 +385,9 @@ pub enum LogicalRequest {
         op: String,
         args: String,
     },
+    /// One ClickHouse-compatible relational plan (`025` W1). The plan is pure
+    /// data; execution is async and goes through `ColumnarOps`.
+    Relational(Box<crate::relational::RelationalPlan>),
 }
 
 #[cfg(test)]
@@ -528,5 +531,73 @@ mod tests {
             };
             assert_eq!(carried, op);
         }
+    }
+
+    /// T019: a relational request reports the columnar datatype, counts as an
+    /// op, and estimates usage from the plan itself — literal bytes for an
+    /// insert, the limit-bounded row estimate for a read.
+    #[test]
+    fn relational_request_reports_columnar_datatype_and_usage() {
+        use crate::columnar_ir::ReadConsistency;
+        use crate::engine::{consumes_ops, request_datatype, request_usage};
+        use crate::relational::{
+            ColumnRef, Expr, InsertNode, LiteralValue, RelationalNode, RelationalPlan, ScanNode,
+            TableTarget, ValuesNode,
+        };
+        use crate::{columnar_ir::TableSource, request::LogicalRequest};
+        use spacestorage_types::ContainerCatalog;
+        use std::sync::RwLock;
+        use std::sync::Arc;
+
+        fn plan(root: RelationalNode) -> RelationalPlan {
+            RelationalPlan {
+                ir_version: crate::relational::IR_VERSION,
+                namespace: "ns".into(),
+                database: Some("default".into()),
+                table: "t".into(),
+                root,
+                read_consistency: ReadConsistency::Local,
+                settings: Default::default(),
+            }
+        }
+
+        let catalog: crate::catalog_exec::SharedCatalog =
+            Arc::new(RwLock::new(ContainerCatalog::new()));
+        let read = LogicalRequest::Relational(Box::new(plan(RelationalNode::Scan(ScanNode {
+            source: TableSource::User {
+                database: "default".into(),
+                table: "t".into(),
+            },
+            projection: Vec::new(),
+            alias: None,
+        }))));
+
+        assert_eq!(
+            request_datatype(&catalog, "ns", &read).as_deref(),
+            Some("columnar_table")
+        );
+        assert!(consumes_ops(&read));
+        // A bare scan still reports a row estimate, never zero bytes/objects.
+        assert_eq!(request_usage(&read), (0, 1));
+
+        let insert = LogicalRequest::Relational(Box::new(plan(RelationalNode::Insert(
+            InsertNode {
+                target: TableTarget {
+                    database: "default".into(),
+                    table: "t".into(),
+                },
+                columns: vec![ColumnRef {
+                    relation: None,
+                    name: "s".into(),
+                    ordinal: 0,
+                }],
+                input: Box::new(RelationalNode::Values(ValuesNode {
+                    rows: vec![vec![Expr::Literal(LiteralValue::String("abcd".into()))]],
+                    width: 1,
+                })),
+            },
+        ))));
+        // 4 literal bytes for one inserted row.
+        assert_eq!(request_usage(&insert), (4, 1));
     }
 }

@@ -1765,9 +1765,14 @@ fn classify_clickhouse(profile: DialectProfile, v: &str) -> ClassifyOutcome {
                 ClassifyOutcome::MustNot(generic_must_not(ProtocolId::ClickHouse, v))
             }
         }
-        "DICTIONARY" | "MATERIALIZED_VIEW" | "REPLICATION" => {
-            ClassifyOutcome::MustNot(generic_must_not(ProtocolId::ClickHouse, v))
-        }
+        // `015` ceiling amendment (`025` T224): dictionaries and materialized
+        // views are MUST surfaces (product-native), and the wave that has not
+        // built one yet refuses it with `48 NOT_IMPLEMENTED` naming the
+        // construct at the handler, not with `compat_must_not` here.
+        // `REPLICATION` is the ClickHouse-native/Keeper shape, which the
+        // amendment keeps as MUST NOT (`spec.md` §Compatibility ceiling).
+        "DICTIONARY" | "MATERIALIZED_VIEW" => ClassifyOutcome::Must,
+        "REPLICATION" => ClassifyOutcome::MustNot(generic_must_not(ProtocolId::ClickHouse, v)),
         _ => ClassifyOutcome::MustNot(generic_must_not(ProtocolId::ClickHouse, v)),
     }
 }
@@ -1952,6 +1957,41 @@ mod tests {
                 }
                 other => panic!("{v} must be MustNot, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn hc_clickhouse_ceiling_amendment_is_must_for_dictionary_and_view() {
+        // T224: the `015` ceiling amendment moves dictionaries and materialized
+        // views out of MUST-NOT for every profile that ships a ClickHouse
+        // handler. `REPLICATION` stays the ClickHouse-native/Keeper shape, so
+        // it remains MUST-NOT. The first binary has no handler, so all three
+        // remain MUST-NOT there.
+        for profile in [
+            DialectProfile::HandlersComplete,
+            DialectProfile::CompleteProduct,
+        ] {
+            for protocol in [ProtocolId::ClickHouse, ProtocolId::ClickHouseHttp] {
+                for v in ["DICTIONARY", "MATERIALIZED_VIEW"] {
+                    assert_eq!(
+                        classify(profile, protocol, v),
+                        VerbClass::Must,
+                        "{profile:?} {protocol:?} {v}"
+                    );
+                }
+                assert_eq!(
+                    classify(profile, protocol, "REPLICATION"),
+                    VerbClass::MustNot,
+                    "{profile:?} {protocol:?} REPLICATION is the native/Keeper shape"
+                );
+            }
+        }
+        for v in ["DICTIONARY", "MATERIALIZED_VIEW", "REPLICATION"] {
+            assert_eq!(
+                classify(DialectProfile::FirstBinary, ProtocolId::ClickHouse, v),
+                VerbClass::MustNot,
+                "first binary has no ClickHouse handler: {v}"
+            );
         }
     }
 

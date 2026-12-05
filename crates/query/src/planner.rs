@@ -28,9 +28,15 @@ pub enum EngineKind {
     /// Index-backed time-series read (`range` / `last`) with `ByTime` ordering
     /// (`021` T086; FR-006/FR-064).
     TsRange,
-    /// Time-series aggregate read (`aggregate_window` / a lowered expression
-    /// plan) with `ByTime` ordering (`021` T086).
+    /// Index-backed time-series aggregate read (`aggregate_window` / a lowered
+    /// expression plan) with `ByTime` ordering (`021` T086).
     TsAggregate,
+    /// Relational scan/filter/sort/project (`025` W0).
+    ColumnarScan,
+    /// Relational `INSERT` (`025` W0).
+    ColumnarInsert,
+    /// Relational `CREATE` / `DROP` (`025` W0).
+    ColumnarDdl,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +70,11 @@ pub struct PhysicalPlan {
     /// [`LogicalRequest::TimeSeriesQuery`] (`021` T086).
     #[serde(default)]
     pub timeseries: Option<TimeSeriesPrune>,
+    /// The descriptor-free part of the columnar prune decision (`025` W0). The
+    /// descriptor-dependent ranges are filled by `columnar_ir::analyze` once
+    /// `ColumnarOps` resolves the table, without a second `plan()` call.
+    #[serde(default)]
+    pub columnar: Option<crate::columnar_ir::ColumnarPrune>,
 }
 
 /// The planner's time-series decision, taken from the request's `from`/`to` and
@@ -167,6 +178,7 @@ pub fn plan(
     let id = Uuid::now_v7();
     let (containers, ops, tasks) = analyze(&request)?;
     let timeseries = timeseries_prune(&request);
+    let columnar = columnar_prune(&request);
     let logical = LogicalPlan {
         id,
         root: request,
@@ -181,8 +193,71 @@ pub fn plan(
         tasks,
         edges: vec![],
         timeseries,
+        columnar,
     };
     Ok((logical, physical))
+}
+
+/// Descriptor-free part of the columnar prune (`contracts/ir-lowering.md` §1.4).
+///
+/// `plan()` calls this exactly once. It can name the table, source, projected
+/// ordinals and limit hint from the plan alone; the partition/key ranges need the
+/// descriptor and are filled by `columnar_ir::analyze` inside the capability,
+/// which is why `PhysicalPlan.columnar` is carried forward instead of re-planning.
+pub fn columnar_prune(request: &LogicalRequest) -> Option<crate::columnar_ir::ColumnarPrune> {
+    use crate::columnar_ir::{ColumnarPrune, TableSource};
+    use crate::relational::RelationalNode;
+
+    let LogicalRequest::Relational(plan) = request else {
+        return None;
+    };
+
+    fn walk(
+        node: &RelationalNode,
+        projection: &mut Option<Vec<u16>>,
+        limit: &mut Option<u64>,
+    ) {
+        match node {
+            RelationalNode::Scan(scan) => {
+                if projection.is_none() {
+                    *projection = Some(scan.projection.iter().map(|column| column.ordinal).collect());
+                }
+            }
+            RelationalNode::Filter(filter) => walk(&filter.input, projection, limit),
+            RelationalNode::Project(project) => walk(&project.input, projection, limit),
+            RelationalNode::Sort(sort) => walk(&sort.input, projection, limit),
+            RelationalNode::Limit(limit_node) => {
+                *limit = Some(limit_node.limit.saturating_add(limit_node.offset));
+                walk(&limit_node.input, projection, limit);
+            }
+            RelationalNode::Insert(insert) => walk(&insert.input, projection, limit),
+            RelationalNode::Explain(explain) => walk(&explain.input, projection, limit),
+            RelationalNode::Values(_)
+            | RelationalNode::Ddl(_)
+            | RelationalNode::Join(_)
+            | RelationalNode::Aggregate(_)
+            | RelationalNode::Window(_)
+            | RelationalNode::SetOp(_) => {}
+        }
+    }
+
+    let mut projection = None;
+    let mut limit = None;
+    walk(&plan.root, &mut projection, &mut limit);
+    let projected_columns = projection.unwrap_or_default();
+    Some(ColumnarPrune {
+        table: plan.table.clone(),
+        partitions: Vec::new(),
+        partition_pruned: false,
+        key_ranges: Vec::new(),
+        read_columns: u16::try_from(projected_columns.len()).unwrap_or(u16::MAX),
+        projected_columns,
+        limit_hint: limit,
+        source: TableSource::User {
+            database: plan.database.clone().unwrap_or_default(),
+            table: plan.table.clone(),
+        },
+    })
 }
 
 /// The planner kind for one time-series engine op (`021` T086).
@@ -381,6 +456,15 @@ fn analyze(req: &LogicalRequest) -> Result<(Vec<String>, Vec<String>, Vec<Task>)
                 EngineKind::TsRange => tasks.push(simple(engine)),
                 _ => tasks.push(spillable_task(engine, 4 * 1024 * 1024)),
             }
+        }
+        LogicalRequest::Relational(plan) => {
+            ops.push("relational".into());
+            let engine = match &plan.root {
+                crate::relational::RelationalNode::Insert(_) => EngineKind::ColumnarInsert,
+                crate::relational::RelationalNode::Ddl(_) => EngineKind::ColumnarDdl,
+                _ => EngineKind::ColumnarScan,
+            };
+            tasks.push(simple(engine));
         }
     }
     Ok((containers, ops, tasks))
@@ -609,5 +693,87 @@ mod tests {
         )
         .unwrap();
         assert!(pp.timeseries.is_none());
+    }
+
+
+    /// T020: the task engine follows the relational root, and a scan never
+    /// becomes a spill candidate just because it carries a prune.
+    #[test]
+    fn columnar_task_selection_follows_the_root_node() {
+        use crate::columnar_ir::{ReadConsistency, TableSource};
+        use crate::relational::{
+            DdlNode, DdlOp, InsertNode, RelationalNode, RelationalPlan, ScanNode, TableTarget,
+            ValuesNode,
+        };
+
+        fn plan(root: RelationalNode) -> LogicalRequest {
+            LogicalRequest::Relational(Box::new(RelationalPlan {
+                ir_version: crate::relational::IR_VERSION,
+                namespace: "ns".into(),
+                database: None,
+                table: "t".into(),
+                root,
+                read_consistency: ReadConsistency::Local,
+                settings: Default::default(),
+            }))
+        }
+
+        let scan = plan(RelationalNode::Scan(ScanNode {
+            source: TableSource::User {
+                database: "default".into(),
+                table: "t".into(),
+            },
+            projection: Vec::new(),
+            alias: None,
+        }));
+        let (_, physical) = plan_request(scan);
+        assert_eq!(physical.tasks[0].engine, EngineKind::ColumnarScan);
+        assert!(!plan_is_spillable(&physical));
+
+        let insert = plan(RelationalNode::Insert(InsertNode {
+            target: TableTarget {
+                database: "default".into(),
+                table: "t".into(),
+            },
+            columns: Vec::new(),
+            input: Box::new(RelationalNode::Values(ValuesNode {
+                rows: Vec::new(),
+                width: 0,
+            })),
+        }));
+        let (_, physical) = plan_request(insert);
+        assert_eq!(physical.tasks[0].engine, EngineKind::ColumnarInsert);
+
+        let ddl = plan(RelationalNode::Ddl(DdlNode {
+            op: DdlOp::Drop {
+                database: None,
+                table: "t".into(),
+                if_exists: false,
+            },
+        }));
+        let (_, physical) = plan_request(ddl);
+        assert_eq!(physical.tasks[0].engine, EngineKind::ColumnarDdl);
+    }
+
+    fn plan_request(request: LogicalRequest) -> (LogicalPlan, PhysicalPlan) {
+        plan(request, QueryOptions::default()).unwrap()
+    }
+
+    /// T020: a `PhysicalPlan` serialized before `columnar` existed still parses,
+    /// because the new field is `#[serde(default)]`.
+    #[test]
+    fn old_serialized_physical_plan_without_columnar_field_parses() {
+        let (_, physical) = plan(
+            LogicalRequest::Scan {
+                container: "t".into(),
+                filter: None,
+            },
+            QueryOptions::default(),
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&physical).unwrap();
+        value.as_object_mut().unwrap().remove("columnar");
+        let parsed: PhysicalPlan = serde_json::from_value(value).unwrap();
+        assert!(parsed.columnar.is_none());
     }
 }

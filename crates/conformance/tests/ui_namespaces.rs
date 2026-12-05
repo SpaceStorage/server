@@ -313,7 +313,22 @@ async fn quota_replace_refused_without_feature_leaves_summary() {
         }),
     )
     .await;
-    if !cfg!(feature = "tenancy-quotas") {
+    // T226: `tenancy-quotas` is unified on across the workspace by the
+    // handler dev-dependency, so the conformance crate's own `cfg!(feature)`
+    // does not describe the server under test. `TENANCY_QUOTAS` is compiled
+    // into `spacestorage-tenancy` itself and is therefore the honest check.
+    if spacestorage_tenancy::TENANCY_QUOTAS {
+        assert_eq!(st, 200);
+        let (st2, after) = http_get(port, &host, &cookie, "/v1/ui/namespaces/acme").await;
+        assert_eq!(st2, 200);
+        assert_eq!(
+            after
+                .get("quota")
+                .and_then(|q| q.get("bytes"))
+                .and_then(|v| v.as_u64()),
+            Some(1)
+        );
+    } else {
         assert_eq!(st, 400);
         assert!(err.get("message").is_some());
         let (st2, after) = http_get(port, &host, &cookie, "/v1/ui/namespaces/acme").await;

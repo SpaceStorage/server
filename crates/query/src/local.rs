@@ -42,7 +42,59 @@ impl QueryEngine for LocalEngine {
                 };
                 execute_adhoc_sql(&self.catalog, namespace, &sql)
             }
+            LogicalRequest::Relational(_) => {
+                Err(ExecError::NotSupported("relational:execute_async".into()))
+            }
             other => Err(ExecError::NotSupported(format!("local:{other:?}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::columnar_ir::ReadConsistency;
+    use crate::engine::QueryEngine;
+    use crate::relational::{RelationalNode, RelationalPlan, ScanNode, TableSource};
+    use std::sync::{Arc, RwLock};
+
+    /// T023: the sync executor never grows a second columnar path; a relational
+    /// request routed here is a wiring bug and says so.
+    #[tokio::test]
+    async fn relational_on_the_sync_executor_is_a_wiring_bug() {
+        let catalog: SharedCatalog =
+            Arc::new(RwLock::new(spacestorage_types::ContainerCatalog::new()));
+        let engine = LocalEngine::new(catalog);
+        let plan = RelationalPlan {
+            ir_version: crate::relational::IR_VERSION,
+            namespace: "ns".into(),
+            database: None,
+            table: "t".into(),
+            root: RelationalNode::Scan(ScanNode {
+                source: TableSource::User {
+                    database: "default".into(),
+                    table: "t".into(),
+                },
+                projection: Vec::new(),
+                alias: None,
+            }),
+            read_consistency: ReadConsistency::Local,
+            settings: Default::default(),
+        };
+        let error = engine
+            .execute(
+                "ns",
+                "s",
+                "http",
+                LogicalRequest::Relational(Box::new(plan)),
+                QueryOptions::default(),
+                CancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("relational:execute_async"),
+            "{error}"
+        );
     }
 }

@@ -20,6 +20,15 @@ complete-product = [
     "migration-backup",
     "spacestorage-config/complete-product",
 ]
+# 025 W0: one feature per analytics wave. Each implies the previous, so a
+# profile that selects `ch-complete` also builds every earlier surface.
+ch-core = ["spacestorage-config/ch-core"]
+ch-analytics = ["ch-core", "spacestorage-config/ch-analytics"]
+ch-types = ["ch-analytics", "spacestorage-config/ch-types"]
+ch-cluster = ["ch-types", "spacestorage-config/ch-cluster"]
+ch-surface = ["ch-cluster", "spacestorage-config/ch-surface"]
+ch-ui = ["ch-surface", "spacestorage-config/ch-ui"]
+ch-complete = ["ch-ui", "spacestorage-config/ch-complete"]
 # Slice-7 crate features consumed by dependents when this profile is selected.
 controlplane-ops = ["spacestorage-config/controlplane-ops"]
 tenancy-quotas = []

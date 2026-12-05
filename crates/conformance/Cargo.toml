@@ -44,6 +44,27 @@ migration-backup = [
     "spacestorage-release-profile/migration-backup",
     "spacestorage-migrate/migrate",
 ]
+# 025 W0: forward each analytics wave to the release profile, the handler and the
+# node. One deliberate deviation from "test binaries only" (plan Complexity
+# Tracking): a test binary cannot drive a handler compiled without the front end.
+ch-core = [
+    "spacestorage-release-profile/ch-core",
+    "spacestorage-handler-clickhouse/clickhouse",
+    "spacestorage-node/clickhouse"
+]
+ch-analytics = ["ch-core", "spacestorage-release-profile/ch-analytics"]
+ch-types = ["ch-analytics", "spacestorage-release-profile/ch-types"]
+ch-cluster = ["ch-types", "spacestorage-release-profile/ch-cluster"]
+ch-surface = ["ch-cluster", "spacestorage-release-profile/ch-surface"]
+ch-ui = ["ch-surface", "spacestorage-release-profile/ch-ui"]
+# `025` T227: the lead wave implies the pre-existing gate (`spec.md` Capability
+# Profile), so `ch-complete` must carry `complete-product`; otherwise the
+# `020`/`021`/`023` binaries compile to zero tests instead of running.
+ch-complete = ["ch-ui", "complete-product", "spacestorage-release-profile/ch-complete"]
+ch-failpoints = [
+    "spacestorage-node/ch-failpoints",
+    "spacestorage-columnar/ch-failpoints"
+]
 [dependencies]
 spacestorage-release-profile = { path = "../release-profile" }
 spacestorage-admin-proto = { path = "../admin-proto" }
@@ -94,6 +115,10 @@ spacestorage-search = { path = "../search" }
 # dependency, pure-Rust `rust_backend`; not a new external crate).
 flate2 = { workspace = true }
 spacestorage-handler-clickhouse = { path = "../handler-clickhouse" }
+# 025 W0: non-optional dev-deps, like `spacestorage-timeseries`/`vector`. The
+# default node graph does not link them; `--features ch-core` does.
+spacestorage-chsql = { path = "../chsql" }
+spacestorage-columnar = { path = "../columnar" }
 spacestorage-handler-s3 = { path = "../handler-s3", features = ["suite-a-demo-auth"] }
 spacestorage-handler-webdav = { path = "../handler-webdav", features = ["suite-a-demo-auth"] }
 spacestorage-protocol-core = { path = "../protocol-core" }
@@ -111,6 +136,8 @@ openraft = { version = "=0.10.0-alpha.35", default-features = false, features = 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tempfile = { workspace = true }
 uuid = { workspace = true }
+# `T250`: the conformance seam implements the async `ColumnarOps` trait.
+async-trait = "0.1"
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
 sha2 = { workspace = true }

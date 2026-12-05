@@ -10,19 +10,33 @@ publish = false
 [features]
 default = []
 query-distributed = ["spacestorage-query/query-distributed"]
+# 025 W0: the ClickHouse front end and columnar engine. Both stay `optional`,
+# so a default build links neither and the legacy classifier still answers.
+clickhouse = ["dep:spacestorage-chsql", "dep:spacestorage-columnar"]
+ch-failpoints = ["spacestorage-columnar/ch-failpoints"]
 
 [dependencies]
 spacestorage-types = { path = "../types" }
 spacestorage-compat = { path = "../compat" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
+spacestorage-chsql = { path = "../chsql", optional = true }
+spacestorage-columnar = { path = "../columnar", optional = true }
+spacestorage-storage = { path = "../storage" }
 spacestorage-tenancy = { path = "../tenancy" }
+# `025` T249: ClickHouse credentials resolve through the shared `014` store.
+spacestorage-authz = { path = "../authz" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }
 tokio-util = { workspace = true }
+async-trait = "0.1"
+# `025` T120: the bridge builds a placeholder descriptor for `CREATE`/`DROP`
+# (the statement itself supplies every column), so it needs the same `Uuid`
+# table-id type the catalog uses.
+uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util"] }

@@ -12,12 +12,16 @@ use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+use spacestorage_storage::blocking::SeamLog;
 use spacestorage_tenancy::NamespaceControl;
 
-use crate::dispatch::{ClickHouseReply, SessionState};
-use crate::namespace_admin::try_namespace_admin_sql;
-use crate::sql::execute_sql_async;
+use spacestorage_query::columnar_ir::{OutputFormat, ReadConsistency};
 
+use crate::dispatch::{ClickHouseReply, SessionState, WireException, legacy_error};
+use crate::namespace_admin::try_namespace_admin_sql;
+use crate::sql::execute_sql_with_format;
+
+#[derive(Clone)]
 pub struct ClickHouseHttpHandler {
     pub catalog: Arc<RwLock<ContainerCatalog>>,
     pub profile: DialectProfile,
@@ -29,6 +33,12 @@ pub struct ClickHouseHttpHandler {
     pub timeseries: Option<spacestorage_query::SharedTimeseriesOps>,
     /// Whether sessions of this handler hold the `014` `container_admin` right.
     pub admin_granted: bool,
+    /// The node's one columnar engine (`025` T133), when the feature is on.
+    pub columnar: Arc<std::sync::RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
+    /// Blocking-seam log for the format encoders (`T230`).
+    pub seam: SeamLog,
+    /// `T249`: the product `014` credential store. `None` keeps the demo pair.
+    pub auth: Option<Arc<crate::auth::ClickHouseAuth>>,
 }
 
 impl ClickHouseHttpHandler {
@@ -49,6 +59,9 @@ impl ClickHouseHttpHandler {
             namespace_control: None,
             timeseries: None,
             admin_granted: false,
+            columnar: Arc::new(std::sync::RwLock::new(None)),
+            seam: SeamLog::new(),
+            auth: None,
         }
     }
 
@@ -58,9 +71,35 @@ impl ClickHouseHttpHandler {
         self
     }
 
+    /// Inject the node's one columnar engine (`025` T133).
+    pub fn with_columnar(
+        mut self,
+        columnar: spacestorage_query::capability::SharedColumnarOps,
+    ) -> Self {
+        *self.columnar.write().expect("columnar slot") = Some(columnar);
+        self
+    }
+
+    /// Share the node's columnar slot so the engine opened during restore is
+    /// visible to every connection without re-registering the handler (`025` T133).
+    pub fn with_columnar_slot(
+        mut self,
+        columnar: Arc<std::sync::RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
+    ) -> Self {
+        self.columnar = columnar;
+        self
+    }
+
     /// Grant (or withhold) the `014` `container_admin` right.
     pub fn with_admin_granted(mut self, granted: bool) -> Self {
         self.admin_granted = granted;
+        self
+    }
+
+    /// `T249`: authenticate every session through the product `014` store and
+    /// confine each login to its bound namespace.
+    pub fn with_auth(mut self, auth: Arc<crate::auth::ClickHouseAuth>) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -105,37 +144,98 @@ impl ClickHouseHttpHandler {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: None,
+            auth: self.auth.clone(),
+            principal_namespace: None,
             registry_accepted: false,
             timeseries: self.timeseries.clone(),
             admin_granted: self.admin_granted,
+            columnar: self.columnar.read().expect("columnar slot").clone(),
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         };
 
         let mut buf = BytesMut::from(peeked.as_slice());
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                _ = cancel.cancelled() => {
+                    session.cancel.cancel();
+                    break;
+                }
                 req = read_http(&mut stream, &mut buf) => {
                     match req {
                         Ok(None) => break,
                         Ok(Some(req)) => {
-                            let principal = match authenticate(&req.headers) {
+                            // `T232`: consume the query string exactly once and
+                            // refuse an unaccepted key by name instead of
+                            // dropping it. `T234`: the sequential-consistency
+                            // parameter maps onto the plan's consistency.
+                            let http_query = match parse_http_query(req.query.as_deref()) {
+                                Ok(query) => query,
+                                Err(exception) => {
+                                    let response =
+                                        render(&ClickHouseReply::Exception(exception));
+                                    if write_response(&mut stream, &response).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+                            // `T249`: the product `014` credential store decides
+                            // the principal; absent it, the documented demo pair
+                            // keeps working.
+                            let principal = match authenticate(
+                                self.auth.as_deref(),
+                                &req.headers,
+                                http_query.user.as_deref(),
+                                http_query.password.as_deref(),
+                            ) {
                                 Ok(p) => p,
                                 Err(status) => {
-                                    if write_http(&mut stream, status, "Code: 516. AUTHENTICATION_FAILED\n")
-                                        .await
-                                        .is_err()
+                                    let body =
+                                        b"Code: 516. AUTHENTICATION_FAILED\n".to_vec();
+                                    if write_http(
+                                        &mut stream,
+                                        status,
+                                        "text/plain; charset=UTF-8",
+                                        &body,
+                                        Some(516),
+                                        None,
+                                    )
+                                    .await
+                                    .is_err()
                                     {
                                         break;
                                     }
                                     continue;
                                 }
                             };
-                            if let Some(db) = database_from_http_query(req.query.as_deref()) {
+                            // `T249`: bind the principal to its namespace before
+                            // any registry/database work. A foreign database is
+                            // `497`, never a silent namespace switch.
+                            if let Err(exception) = session
+                                .bind_product_principal(&principal, http_query.database.as_deref())
+                            {
+                                let response = render(&ClickHouseReply::Exception(exception));
+                                if write_response(&mut stream, &response).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some(db) = http_query.database.as_deref() {
                                 if let Err(err) =
-                                    session.try_registry_accept_presented_database(&db)
+                                    session.try_registry_accept_presented_database(db)
                                 {
-                                    let body = format!("Code: 516. {err}\n");
-                                    let _ = write_http(&mut stream, 403, &body).await;
+                                    let body = format!("Code: 81. UNKNOWN_DATABASE: {err}\n");
+                                    let _ = write_http(
+                                        &mut stream,
+                                        403,
+                                        "text/plain; charset=UTF-8",
+                                        body.as_bytes(),
+                                        Some(81),
+                                        None,
+                                    )
+                                    .await;
                                     break;
                                 }
                             }
@@ -143,24 +243,67 @@ impl ClickHouseHttpHandler {
                                 match session.limit_services.try_hold_principal(&principal) {
                                     Ok(hold) => session.principal_hold = Some(hold),
                                     Err(e) => {
-                                        let body = format!("Code: 241. {e}\n");
-                                        let _ = write_http(&mut stream, 429, &body).await;
+                                        let body =
+                                            format!("Code: 201. QUOTA_EXCEEDED: {e}\n");
+                                        let _ = write_http(
+                                            &mut stream,
+                                            429,
+                                            "text/plain; charset=UTF-8",
+                                            body.as_bytes(),
+                                            Some(201),
+                                            None,
+                                        )
+                                        .await;
                                         break;
                                     }
                                 }
                             }
-                            session.principal = Some(principal);
-                            let sql = resolve_sql(&req);
+                            session.read_consistency = http_query.read_consistency;
+                            // T240 (§5.1): a `query=` parameter and a non-empty
+                            // body are two statements; silently dropping one is a
+                            // defect, so refuse `36` before execution.
+                            let sql = match http_query.sql {
+                                Some(sql) if !req.body.is_empty() => {
+                                    let exception = WireException::new(
+                                        36,
+                                        "BAD_ARGUMENTS",
+                                        "both the `query` parameter and the request body carry SQL; send exactly one",
+                                    );
+                                    let response =
+                                        render(&ClickHouseReply::Exception(exception));
+                                    if write_response(&mut stream, &response).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Some(sql) => sql,
+                                None => String::from_utf8_lossy(&req.body).into_owned(),
+                            };
+                            // HTTP defaults to TSV; `default_format`/`format`
+                            // and the statement `FORMAT` both override it
+                            // (`025` T124).
+                            let default_format =
+                                Some(http_query.default_format.unwrap_or(OutputFormat::Tsv));
                             let reply = if let Some(r) =
                                 try_namespace_admin_sql(&mut session, &sql).await
                             {
                                 r
                             } else {
-                                execute_sql_async(&mut session, &sql).await
+                                execute_sql_with_format(&mut session, &sql, default_format).await
                             };
-                            let (status, body) = render(&reply);
-                            if write_http(&mut stream, status, &body).await.is_err() {
-                                break;
+                            match write_reply(
+                                &mut stream,
+                                &reply,
+                                &session.cancel,
+                                &self.seam,
+                            )
+                            .await
+                            {
+                                // A streamed columnar body has no Content-Length,
+                                // so it ends this keep-alive connection.
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(_) => break,
                             }
                         }
                         Err(_) => break,
@@ -168,6 +311,7 @@ impl ClickHouseHttpHandler {
                 }
             }
         }
+        session.cancel.cancel();
     }
 }
 
@@ -179,13 +323,31 @@ struct HttpReq {
     body: Vec<u8>,
 }
 
-/// Returns principal id for connection accounting.
-fn authenticate(headers: &HashMap<String, String>) -> Result<String, u16> {
-    // Optional Basic; also accept query user/password via resolve path.
-    // Missing auth is allowed for smoke if X-ClickHouse-User is absent — require Basic when present.
+/// Returns the authenticated principal id for connection accounting.
+///
+/// `T249`: when the product store is wired, credentials come from HTTP Basic,
+/// `X-ClickHouse-User`/`X-ClickHouse-Key` or `?user=&password=`, and a wrong or
+/// missing pair is `403`/`516`. Without the store the historical `demo`/`demo`
+/// compatibility path is preserved.
+fn authenticate(
+    auth: Option<&crate::auth::ClickHouseAuth>,
+    headers: &HashMap<String, String>,
+    query_user: Option<&str>,
+    query_password: Option<&str>,
+) -> Result<String, u16> {
+    if let Some(auth) = auth {
+        let credentials = crate::auth::credentials_from_headers(headers)
+            .or_else(|| crate::auth::credentials_from_query(query_user, query_password))
+            .ok_or(403u16)?;
+        if !auth.verify(&credentials.login, &credentials.password) {
+            return Err(403);
+        }
+        return Ok(credentials.login);
+    }
+    // No Authorization → allow demo smoke (CH HTTP often uses ?user=&password=).
     if let Some(auth) = headers.get("authorization") {
         if let Some(rest) = auth.strip_prefix("Basic ") {
-            let decoded = decode_basic(rest.trim()).ok_or(403u16)?;
+            let decoded = crate::auth::decode_basic(rest.trim()).ok_or(403u16)?;
             let mut parts = decoded.splitn(2, ':');
             let u = parts.next().unwrap_or("");
             let p = parts.next().unwrap_or("");
@@ -195,78 +357,117 @@ fn authenticate(headers: &HashMap<String, String>) -> Result<String, u16> {
             return Err(403);
         }
     }
-    // No Authorization → allow demo smoke (CH HTTP often uses ?user=&password=).
     Ok("demo".into())
 }
 
-fn decode_basic(b64: &str) -> Option<String> {
-    // Minimal base64 decode for smoke.
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes = b64.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 3 < bytes.len() || (i < bytes.len() && bytes[i] != b'=') {
-        if i + 3 >= bytes.len() {
-            break;
-        }
-        let a = val(bytes[i])?;
-        let b = val(bytes[i + 1])?;
-        let c = if bytes[i + 2] == b'=' {
-            0
-        } else {
-            val(bytes[i + 2])?
-        };
-        let d = if bytes[i + 3] == b'=' {
-            0
-        } else {
-            val(bytes[i + 3])?
-        };
-        out.push((a << 2) | (b >> 4));
-        if bytes[i + 2] != b'=' {
-            out.push((b << 4) | (c >> 2));
-        }
-        if bytes[i + 3] != b'=' {
-            out.push((c << 6) | d);
-        }
-        i += 4;
-        if i >= bytes.len() {
-            break;
-        }
-    }
-    String::from_utf8(out).ok()
+/// One parsed HTTP query string (`T232`). Every accepted key appears at most
+/// once; an unaccepted key is refused by name, never ignored.
+#[derive(Debug)]
+struct HttpQuery {
+    sql: Option<String>,
+    database: Option<String>,
+    default_format: Option<OutputFormat>,
+    read_consistency: Option<ReadConsistency>,
+    /// `T249`: ClickHouse's `?user=&password=` credential pair.
+    user: Option<String>,
+    password: Option<String>,
 }
 
-fn database_from_http_query(query: Option<&str>) -> Option<String> {
-    query.and_then(|q| {
-        q.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            if k == "database" {
-                Some(urlencoding_decode(v))
-            } else {
-                None
-            }
-        })
-    })
-}
+/// ClickHouse settings a client may name that W1 does not implement. They are
+/// refused `48 NOT_IMPLEMENTED` rather than silently dropped (`wire-refusals`
+/// §5.1); an unknown key is `36` (§5.4).
+const UNSUPPORTED_CLICKHOUSE_SETTINGS: &[&str] = &[
+    "max_result_rows",
+    "max_result_bytes",
+    "result_overflow_mode",
+    "max_execution_time",
+    "timeout_overflow_mode",
+    "max_memory_usage",
+    "max_threads",
+    "readonly",
+    "wait_end_of_query",
+    "send_progress_in_http_headers",
+    "session_id",
+    "session_timeout",
+];
 
-fn resolve_sql(req: &HttpReq) -> String {
-    if let Some(q) = &req.query {
-        for pair in q.split('&') {
-            if let Some(v) = pair.strip_prefix("query=") {
-                return urlencoding_decode(v);
+fn parse_http_query(query: Option<&str>) -> Result<HttpQuery, WireException> {
+    let mut parsed = HttpQuery {
+        sql: None,
+        database: None,
+        default_format: None,
+        read_consistency: None,
+        user: None,
+        password: None,
+    };
+    let Some(query) = query else {
+        return Ok(parsed);
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = urlencoding_decode(value);
+        match key {
+            "query" => parsed.sql = Some(value),
+            "database" => parsed.database = Some(value),
+            "user" => parsed.user = Some(value),
+            "password" => parsed.password = Some(value),
+            "default_format" | "format" => {
+                parsed.default_format = Some(parse_output_format(&value)?);
+            }
+            "select_sequential_consistency" => {
+                parsed.read_consistency = Some(parse_sequential_consistency(&value)?);
+            }
+            other if UNSUPPORTED_CLICKHOUSE_SETTINGS.contains(&other) => {
+                return Err(WireException::new(
+                    48,
+                    "NOT_IMPLEMENTED",
+                    format!("HTTP setting {other} is not implemented in W1"),
+                ))
+            }
+            other => {
+                return Err(WireException::new(
+                    36,
+                    "BAD_ARGUMENTS",
+                    format!("unknown HTTP setting {other}"),
+                ))
             }
         }
     }
-    String::from_utf8_lossy(&req.body).into_owned()
+    Ok(parsed)
+}
+
+fn parse_output_format(name: &str) -> Result<OutputFormat, WireException> {
+    match name.to_ascii_lowercase().as_str() {
+        "native" => Ok(OutputFormat::Native),
+        "rowbinary" => Ok(OutputFormat::RowBinary),
+        "csv" => Ok(OutputFormat::Csv),
+        "tsv" | "tabseparated" => Ok(OutputFormat::Tsv),
+        "jsoneachrow" => Ok(OutputFormat::JsonEachRow),
+        other => Err(WireException::new(
+            48,
+            "NOT_IMPLEMENTED",
+            format!("format {other} is not implemented in W1"),
+        )),
+    }
+}
+
+/// `T234`: `select_sequential_consistency` accepts numeric/boolean and string
+/// forms and maps onto the product consistency vocabulary. An unknown value is
+/// `36`; an unmeetable level is `159` downstream, never a silent downgrade.
+fn parse_sequential_consistency(value: &str) -> Result<ReadConsistency, WireException> {
+    match value.trim().trim_matches('\'').to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "quorum" => Ok(ReadConsistency::Quorum),
+        "0" | "false" | "off" | "no" | "local" => Ok(ReadConsistency::Local),
+        "current_replica" => Ok(ReadConsistency::CurrentReplica),
+        other => Err(WireException::new(
+            36,
+            "BAD_ARGUMENTS",
+            format!("unknown select_sequential_consistency value {other}"),
+        )),
+    }
 }
 
 fn urlencoding_decode(s: &str) -> String {
@@ -298,35 +499,265 @@ fn urlencoding_decode(s: &str) -> String {
     out
 }
 
-fn render(reply: &ClickHouseReply) -> (u16, String) {
-    match reply {
-        ClickHouseReply::Ok => (200, "Ok.\n".into()),
-        ClickHouseReply::Rows(rows) => {
-            let mut s = String::new();
-            for (k, v) in rows {
-                s.push_str(k);
-                s.push('\t');
-                s.push_str(v);
-                s.push('\n');
-            }
-            (200, s)
+/// One HTTP response, bytes and headers (`contracts/wire-refusals.md` §5.2).
+struct HttpResponse {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    exception_code: Option<u32>,
+    summary: Option<String>,
+}
+
+impl HttpResponse {
+    fn ok(content_type: &'static str, body: Vec<u8>, read_rows: u64) -> Self {
+        Self {
+            status: 200,
+            content_type,
+            summary: Some(summary(read_rows, body.len() as u64, 0)),
+            body,
+            exception_code: None,
         }
-        ClickHouseReply::Payload(payload) => (200, format!("payload\t{payload}\n")),
-        ClickHouseReply::Error { code, message } => (400, format!("Code: {code}. {message}\n")),
     }
+
+    fn exception(exception: &WireException) -> Self {
+        let body = format!(
+            "Code: {}. {}: {}\n",
+            exception.code, exception.name, exception.message
+        )
+        .into_bytes();
+        Self {
+            status: 500,
+            content_type: "text/plain; charset=UTF-8",
+            body,
+            exception_code: Some(exception.code),
+            summary: Some(summary(0, 0, 0)),
+        }
+    }
+}
+
+fn summary(read_rows: u64, read_bytes: u64, written_rows: u64) -> String {
+    format!(
+        "{{\"read_rows\":\"{read_rows}\",\"read_bytes\":\"{read_bytes}\",\"written_rows\":\"{written_rows}\",\"written_bytes\":\"0\"}}"
+    )
+}
+
+fn render(reply: &ClickHouseReply) -> HttpResponse {
+    match reply {
+        ClickHouseReply::Ok => HttpResponse::ok(
+            "text/tab-separated-values; charset=UTF-8",
+            Vec::new(),
+            0,
+        ),
+        ClickHouseReply::Rows(rows) => {
+            let mut body = String::new();
+            for (k, v) in rows {
+                body.push_str(k);
+                body.push('\t');
+                body.push_str(v);
+                body.push('\n');
+            }
+            let rows = rows.len() as u64;
+            HttpResponse::ok(
+                "text/tab-separated-values; charset=UTF-8",
+                body.into_bytes(),
+                rows,
+            )
+        }
+        ClickHouseReply::Payload(payload) => HttpResponse::ok(
+            "text/tab-separated-values; charset=UTF-8",
+            format!("payload\t{payload}\n").into_bytes(),
+            1,
+        ),
+        ClickHouseReply::Columnar { result, format } => {
+            match encode_columnar(result, *format) {
+                Ok(body) => HttpResponse::ok(content_type(*format), body, result.rows),
+                Err(exception) => HttpResponse::exception(&exception),
+            }
+        }
+        ClickHouseReply::Error { code, message } => {
+            HttpResponse::exception(&legacy_error(code, message))
+        }
+        ClickHouseReply::Exception(exception) => HttpResponse::exception(exception),
+    }
+}
+
+#[cfg(feature = "clickhouse")]
+fn format_kind(format: OutputFormat) -> spacestorage_columnar::format::FormatKind {
+    spacestorage_columnar::format::FormatKind::from_output(format)
+}
+
+fn content_type(format: OutputFormat) -> &'static str {
+    content_type_for(format)
+}
+
+#[cfg(feature = "clickhouse")]
+fn content_type_for(format: OutputFormat) -> &'static str {
+    format_kind(format).content_type()
+}
+
+#[cfg(not(feature = "clickhouse"))]
+fn content_type_for(_format: OutputFormat) -> &'static str {
+    "application/octet-stream"
+}
+
+#[cfg(feature = "clickhouse")]
+fn encode_columnar(
+    result: &spacestorage_query::capability::ColumnarResult,
+    format: OutputFormat,
+) -> Result<Vec<u8>, WireException> {
+    let config = spacestorage_columnar::format::FormatConfig::default();
+    spacestorage_columnar::format::encode_to_vec(
+        result,
+        format_kind(format),
+        &config,
+        &spacestorage_query::CancelToken::new(),
+    )
+    .map_err(|error| WireException::new(error.code() as u32, error.name(), error.to_string()))
+}
+
+#[cfg(not(feature = "clickhouse"))]
+fn encode_columnar(
+    _result: &spacestorage_query::capability::ColumnarResult,
+    _format: OutputFormat,
+) -> Result<Vec<u8>, WireException> {
+    Err(WireException::new(
+        1000,
+        "POCO_EXCEPTION",
+        "columnar encoding is unavailable in this build",
+    ))
+}
+
+#[cfg(feature = "clickhouse")]
+async fn write_reply<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    reply: &ClickHouseReply,
+    cancel: &spacestorage_query::CancelToken,
+    seams: &SeamLog,
+) -> std::io::Result<bool> {
+    if let ClickHouseReply::Columnar { result, format } = reply {
+        write_columnar_response(w, result, *format, cancel, seams).await?;
+        return Ok(true);
+    }
+    let response = render(reply);
+    write_response(w, &response).await?;
+    Ok(false)
+}
+
+#[cfg(not(feature = "clickhouse"))]
+async fn write_reply<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    reply: &ClickHouseReply,
+    _cancel: &spacestorage_query::CancelToken,
+    _seams: &SeamLog,
+) -> std::io::Result<bool> {
+    let response = render(reply);
+    write_response(w, &response).await?;
+    Ok(false)
+}
+
+/// Stream a columnar result through the offloaded format encoder (`T230`).
+/// There is no `Content-Length`: the body ends when the connection closes.
+///
+/// `T238`: the first batch is encoded **before** the `200 OK` head is written, so
+/// a failure on the first block is still a real `500` with
+/// `X-ClickHouse-Exception-Code`. A failure after the head has started appends
+/// the exception text to the body — the only signal HTTP leaves once the status
+/// line is committed.
+///
+/// `T241`: the summary counters come from the execution result, not zeros.
+#[cfg(feature = "clickhouse")]
+async fn write_columnar_response<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    result: &spacestorage_query::capability::ColumnarResult,
+    format: OutputFormat,
+    cancel: &spacestorage_query::CancelToken,
+    seams: &SeamLog,
+) -> std::io::Result<()> {
+    let kind = format_kind(format);
+    let config = spacestorage_columnar::format::FormatConfig::default();
+    let first = spacestorage_columnar::format::encode_first_batch_offloaded(
+        result, kind, &config, cancel, seams,
+    )
+    .await;
+    let first = match first {
+        Ok(chunks) => chunks,
+        Err(error) => {
+            let code = error.code() as u32;
+            let exception = WireException::new(
+                code,
+                crate::dispatch::clickhouse_name(code),
+                error.to_string(),
+            );
+            write_response(w, &render(&ClickHouseReply::Exception(exception))).await?;
+            return Ok(());
+        }
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nConnection: close\r\nX-ClickHouse-Summary: {}\r\n\r\n",
+        kind.content_type(),
+        summary(result.counters.rows_read, result.counters.bytes_read, result.rows)
+    );
+    w.write_all(head.as_bytes()).await?;
+    for chunk in &first {
+        w.write_all(chunk).await?;
+    }
+    if let Err(error) = spacestorage_columnar::format::encode_offloaded_stream_from(
+        result, 1, kind, &config, cancel, seams, w, None,
+    )
+    .await
+    {
+        let code = error.code() as u32;
+        let name = crate::dispatch::clickhouse_name(code);
+        let text = format!("Code: {code}. {name}: {error}\n");
+        w.write_all(text.as_bytes()).await?;
+    }
+    w.flush().await?;
+    w.shutdown().await
+}
+
+async fn write_response<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    response: &HttpResponse,
+) -> std::io::Result<()> {
+    write_http(
+        w,
+        response.status,
+        response.content_type,
+        &response.body,
+        response.exception_code,
+        response.summary.as_deref(),
+    )
+    .await
 }
 
 async fn write_http<W: AsyncWrite + Unpin>(
     w: &mut W,
     status: u16,
-    body: &str,
+    content_type: &str,
+    body: &[u8],
+    exception_code: Option<u32>,
+    summary: Option<&str>,
 ) -> std::io::Result<()> {
-    let reason = if status == 200 { "OK" } else { "Error" };
-    let msg = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/tab-separated-values; charset=UTF-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+    let reason = match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
         body.len()
     );
-    w.write_all(msg.as_bytes()).await?;
+    if let Some(code) = exception_code {
+        head.push_str(&format!("X-ClickHouse-Exception-Code: {code}\r\n"));
+    }
+    if let Some(summary) = summary {
+        head.push_str(&format!("X-ClickHouse-Summary: {summary}\r\n"));
+    }
+    head.push_str("\r\n");
+    w.write_all(head.as_bytes()).await?;
+    w.write_all(body).await?;
     w.flush().await
 }
 
@@ -427,8 +858,308 @@ mod tests {
         .unwrap()
         .unwrap();
         let s = String::from_utf8_lossy(&resp[..n]);
-        assert!(s.contains("200") && s.contains("Ok."), "{s}");
+        assert!(s.contains("200"), "{s}");
+        assert!(!s.contains("X-ClickHouse-Exception-Code"), "{s}");
+        assert!(s.ends_with("\r\n\r\n"), "{s}");
         cancel.cancel();
+    }
+
+    #[cfg(feature = "clickhouse")]
+    fn columnar_result() -> spacestorage_query::capability::ColumnarResult {
+        use spacestorage_query::capability::{ColumnBatch, ColumnMeta, EncodedColumn};
+        use spacestorage_query::relational::LiteralValue;
+        use spacestorage_types::ValueDomain;
+
+        let values = vec![
+            LiteralValue::String("a".into()),
+            LiteralValue::String("b".into()),
+        ];
+        spacestorage_query::capability::ColumnarResult {
+            schema: vec![ColumnMeta {
+                name: "s".into(),
+                domain: ValueDomain::Utf8,
+                nullable: false,
+            }],
+            batches: vec![ColumnBatch {
+                rows: 2,
+                columns: vec![EncodedColumn {
+                    ordinal: 0,
+                    domain: ValueDomain::Utf8,
+                    plain: spacestorage_columnar::plain::encode_column(ValueDomain::Utf8, &values)
+                        .unwrap(),
+                    nulls: None,
+                }],
+            }],
+            tag: "select".into(),
+            rows: 2,
+            counters: Default::default(),
+        }
+    }
+
+    /// T124: success status, content type and body follow the format.
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn http_success_status_headers_and_body_per_format() {
+        let response = render(&ClickHouseReply::Columnar {
+            result: columnar_result(),
+            format: OutputFormat::Tsv,
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.content_type,
+            "text/tab-separated-values; charset=UTF-8"
+        );
+        assert_eq!(String::from_utf8(response.body).unwrap(), "a\nb\n");
+        assert!(response.exception_code.is_none());
+        assert!(response.summary.unwrap().contains("\"read_rows\":\"2\""));
+    }
+
+    /// T124: an error is status 500 with the native code in the header.
+    #[test]
+    fn http_error_sets_status_500_and_the_exception_code_header() {
+        let response = render(&ClickHouseReply::Exception(WireException::new(
+            60,
+            "UNKNOWN_TABLE",
+            "t does not exist",
+        )));
+        assert_eq!(response.status, 500);
+        assert_eq!(response.exception_code, Some(60));
+        assert_eq!(
+            String::from_utf8(response.body).unwrap(),
+            "Code: 60. UNKNOWN_TABLE: t does not exist\n"
+        );
+    }
+
+    /// T124/T232: the default format is TSV; an unknown format is `48`.
+    #[test]
+    fn http_default_format_is_tsv_and_unknown_format_is_48() {
+        assert_eq!(parse_http_query(None).unwrap().default_format, None);
+        assert_eq!(
+            parse_http_query(Some("default_format=tsv"))
+                .unwrap()
+                .default_format,
+            Some(OutputFormat::Tsv)
+        );
+        let error = parse_http_query(Some("default_format=orc")).unwrap_err();
+        assert_eq!(error.code, 48);
+        assert!(error.message.contains("orc"));
+        let response = render(&ClickHouseReply::Exception(error));
+        assert_eq!(response.exception_code, Some(48));
+    }
+
+    /// T232: the accepted query keys are parsed once and map onto the request.
+    #[test]
+    fn http_query_accepts_query_database_and_format() {
+        let parsed = parse_http_query(Some(
+            "query=SELECT%201&database=demo&format=Native",
+        ))
+        .unwrap();
+        assert_eq!(parsed.sql.as_deref(), Some("SELECT 1"));
+        assert_eq!(parsed.database.as_deref(), Some("demo"));
+        assert_eq!(parsed.default_format, Some(OutputFormat::Native));
+    }
+
+    /// T232: a known ClickHouse result-limit setting is `48`, named.
+    #[test]
+    fn http_query_max_result_rows_is_48() {
+        let error = parse_http_query(Some("max_result_rows=10")).unwrap_err();
+        assert_eq!(error.code, 48);
+        assert_eq!(error.name, "NOT_IMPLEMENTED");
+        assert!(error.message.contains("max_result_rows"), "{error:?}");
+    }
+
+    /// T232: a known ClickHouse timeout setting is `48`, named.
+    #[test]
+    fn http_query_max_execution_time_is_48() {
+        let error = parse_http_query(Some("max_execution_time=1")).unwrap_err();
+        assert_eq!(error.code, 48);
+        assert!(error.message.contains("max_execution_time"), "{error:?}");
+    }
+
+    /// T232: an unknown query key is `36 BAD_ARGUMENTS`, named.
+    #[test]
+    fn http_query_unknown_key_is_36() {
+        let error = parse_http_query(Some("not_a_setting=1")).unwrap_err();
+        assert_eq!(error.code, 36);
+        assert_eq!(error.name, "BAD_ARGUMENTS");
+        assert!(error.message.contains("not_a_setting"), "{error:?}");
+    }
+
+    /// T234: the HTTP alias accepts numeric/boolean and string forms; an
+    /// unknown value is `36`.
+    #[test]
+    fn http_query_select_sequential_consistency_maps_to_quorum() {
+        for value in ["1", "true", "on", "%27quorum%27"] {
+            let parsed =
+                parse_http_query(Some(&format!("select_sequential_consistency={value}")))
+                    .unwrap();
+            assert_eq!(
+                parsed.read_consistency,
+                Some(ReadConsistency::Quorum),
+                "{value}"
+            );
+        }
+        for value in ["0", "false", "local"] {
+            let parsed =
+                parse_http_query(Some(&format!("select_sequential_consistency={value}")))
+                    .unwrap();
+            assert_eq!(
+                parsed.read_consistency,
+                Some(ReadConsistency::Local),
+                "{value}"
+            );
+        }
+        let error =
+            parse_http_query(Some("select_sequential_consistency=eventual")).unwrap_err();
+        assert_eq!(error.code, 36);
+        assert!(error.message.contains("eventual"), "{error:?}");
+    }
+
+    /// T124: Native and RowBinary bodies are byte-identical to the encoder.
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn http_native_and_rowbinary_bodies_are_byte_identical_to_the_encoder() {
+        for format in [OutputFormat::Native, OutputFormat::RowBinary] {
+            let result = columnar_result();
+            let response = render(&ClickHouseReply::Columnar {
+                result: result.clone(),
+                format,
+            });
+            let direct = spacestorage_columnar::format::encode_to_vec(
+                &result,
+                format_kind(format),
+                &spacestorage_columnar::format::FormatConfig::default(),
+                &spacestorage_query::CancelToken::new(),
+            )
+            .unwrap();
+            assert_eq!(response.body, direct, "{format:?}");
+            assert_eq!(response.content_type, "application/octet-stream");
+        }
+    }
+
+    #[cfg(feature = "clickhouse")]
+    mod read_consistency {
+        use super::*;
+        use async_trait::async_trait;
+        use spacestorage_query::admission::{AdmissionController, AdmissionLimits};
+        use spacestorage_query::capability::{
+            ColumnarCapability, ColumnarCatalog, ColumnarExec, ColumnarOp, ColumnarResult,
+        };
+        use spacestorage_query::columnar_ir::{
+            ColumnarTableInfo, PartitionSpec, TableSource,
+        };
+        use spacestorage_query::ExecError;
+
+        struct Fake {
+            admission: AdmissionController,
+        }
+
+        impl ColumnarCatalog for Fake {
+            fn table_info(
+                &self,
+                namespace: &str,
+                database: Option<&str>,
+                table: &str,
+            ) -> Result<ColumnarTableInfo, ExecError> {
+                Ok(ColumnarTableInfo {
+                    table_id: uuid::Uuid::nil(),
+                    namespace: namespace.into(),
+                    database: database.unwrap_or(namespace).into(),
+                    name: table.into(),
+                    engine: "MergeTree".into(),
+                    columns: vec![spacestorage_query::columnar_ir::ColumnDef {
+                        name: "id".into(),
+                        ordinal: 0,
+                        domain: spacestorage_types::ValueDomain::Uint64,
+                        nullable: false,
+                        default: None,
+                        comment: None,
+                    }],
+                    order_by: vec!["id".into()],
+                    primary_key: Vec::new(),
+                    partition_by: PartitionSpec::None,
+                    schema_version: 1,
+                    index_granularity: 8192,
+                    settings: Default::default(),
+                    create_query: String::new(),
+                    source: TableSource::User {
+                        database: database.unwrap_or(namespace).into(),
+                        table: table.into(),
+                    },
+                })
+            }
+
+            fn list_tables(&self, _ns: &str) -> Result<Vec<ColumnarTableInfo>, ExecError> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl ColumnarCapability for Fake {
+            fn supports(&self, _op: ColumnarOp) -> bool {
+                true
+            }
+        }
+
+        #[async_trait]
+        impl spacestorage_query::capability::ColumnarOps for Fake {
+            async fn execute(
+                &self,
+                _ctx: ColumnarExec<'_>,
+            ) -> Result<ColumnarResult, ExecError> {
+                Ok(ColumnarResult::default())
+            }
+
+            fn admission(&self) -> &AdmissionController {
+                &self.admission
+            }
+        }
+
+        /// T128/T234: `quorum` on the single W1 replica is satisfied and the
+        /// response is a normal 200, never a silent downgrade or an error. The
+        /// ClickHouse alias is accepted in numeric/boolean and string forms; an
+        /// unknown value is `36`.
+        #[tokio::test]
+        async fn read_consistency_setting_is_validated_and_quorum_on_one_replica_succeeds() {
+            let ops = std::sync::Arc::new(Fake {
+                admission: AdmissionController::new(AdmissionLimits::default()),
+            });
+            let catalog = std::sync::Arc::new(std::sync::RwLock::new(
+                spacestorage_types::ContainerCatalog::new(),
+            ));
+            let mut session = SessionState::demo_http(catalog).with_columnar(ops);
+            for setting in [
+                "spacestorage_read_consistency = 'quorum'".to_string(),
+                "select_sequential_consistency = 1".to_string(),
+                "select_sequential_consistency = true".to_string(),
+                "select_sequential_consistency = 'quorum'".to_string(),
+                "select_sequential_consistency = 0".to_string(),
+            ] {
+                let reply = execute_sql_with_format(
+                    &mut session,
+                    &format!("SELECT id FROM t SETTINGS {setting}"),
+                    Some(OutputFormat::Tsv),
+                )
+                .await;
+                let response = render(&reply);
+                assert_eq!(
+                    response.status,
+                    200,
+                    "`{setting}`: {:?}",
+                    String::from_utf8_lossy(&response.body)
+                );
+            }
+
+            let reply = execute_sql_with_format(
+                &mut session,
+                "SELECT id FROM t SETTINGS select_sequential_consistency = 'eventual'",
+                Some(OutputFormat::Tsv),
+            )
+            .await;
+            match reply {
+                ClickHouseReply::Exception(exception) => assert_eq!(exception.code, 36),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -455,8 +1186,145 @@ mod tests {
         .unwrap()
         .unwrap();
         let s = String::from_utf8_lossy(&resp[..n]);
-        assert!(s.contains("200") && s.contains("Ok."), "{s}");
+        assert!(s.contains("200"), "{s}");
+        assert!(!s.contains("X-ClickHouse-Exception-Code"), "{s}");
         cancel.cancel();
+    }
+
+    /// T238: a first-block encoder failure is still a real `500` with the
+    /// exception code, because the head is written only after batch 0 encodes.
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn http_first_block_encode_failure_is_a_500_exception() {
+        let result = stream_result(false);
+        let mut out: Vec<u8> = Vec::new();
+        write_columnar_response(
+            &mut out,
+            &result,
+            OutputFormat::JsonEachRow,
+            &spacestorage_query::CancelToken::new(),
+            &SeamLog::new(),
+        )
+        .await
+        .unwrap();
+        let head_end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&out[..head_end]);
+        assert!(head.starts_with("HTTP/1.1 500"), "{head}");
+        assert!(head.contains("X-ClickHouse-Exception-Code:"), "{head}");
+        let body = String::from_utf8_lossy(&out[head_end + 4..]);
+        assert!(body.contains("Code: 1000."), "{body}");
+    }
+
+    /// T238: a failure after the `200 OK` head is committed appends a real
+    /// exception body instead of truncating the response silently.
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn http_midstream_encode_failure_appends_the_exception_body() {
+        let result = stream_result(true);
+        let mut out: Vec<u8> = Vec::new();
+        write_columnar_response(
+            &mut out,
+            &result,
+            OutputFormat::JsonEachRow,
+            &spacestorage_query::CancelToken::new(),
+            &SeamLog::new(),
+        )
+        .await
+        .unwrap();
+        let head_end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&out[..head_end]);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let body = String::from_utf8_lossy(&out[head_end + 4..]);
+        assert!(body.starts_with("{\"s\":\"a\"}\n"), "first block streamed: {body}");
+        assert!(body.contains("Code: 1000."), "no exception body: {body}");
+        assert!(body.ends_with('\n'), "exception body is terminated: {body}");
+    }
+
+    /// T242: the production streaming writer (`write_columnar_response`, which
+    /// uses `encode_first_batch_offloaded` + `encode_offloaded_stream_from`)
+    /// emits exactly the in-memory encoder bytes for every row format.
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn http_streaming_writer_bytes_match_the_encoder_for_every_row_format() {
+        for format in [
+            OutputFormat::RowBinary,
+            OutputFormat::Csv,
+            OutputFormat::Tsv,
+            OutputFormat::JsonEachRow,
+        ] {
+            let result = columnar_result();
+            let mut out: Vec<u8> = Vec::new();
+            write_columnar_response(
+                &mut out,
+                &result,
+                format,
+                &spacestorage_query::CancelToken::new(),
+                &SeamLog::new(),
+            )
+            .await
+            .unwrap();
+            let head_end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&out[..head_end]);
+            assert!(head.starts_with("HTTP/1.1 200"), "{format:?}: {head}");
+            let direct = spacestorage_columnar::format::encode_to_vec(
+                &result,
+                format_kind(format),
+                &spacestorage_columnar::format::FormatConfig::default(),
+                &spacestorage_query::CancelToken::new(),
+            )
+            .unwrap();
+            assert_eq!(&out[head_end + 4..], direct.as_slice(), "{format:?}");
+        }
+    }
+
+    /// Two batches: `valid` keeps the harmless one; `false` makes the first
+    /// batch's Utf8 plain column invalid, so the encoder fails before any byte.
+    #[cfg(feature = "clickhouse")]
+    fn stream_result(valid_first: bool) -> spacestorage_query::capability::ColumnarResult {
+        use spacestorage_query::capability::{ColumnBatch, ColumnMeta, EncodedColumn};
+        use spacestorage_query::relational::LiteralValue;
+        use spacestorage_types::ValueDomain;
+
+        let schema = vec![ColumnMeta {
+            name: "s".into(),
+            domain: ValueDomain::Utf8,
+            nullable: false,
+        }];
+        let good = ColumnBatch {
+            rows: 1,
+            columns: vec![EncodedColumn {
+                ordinal: 0,
+                domain: ValueDomain::Utf8,
+                plain: spacestorage_columnar::plain::encode_column(
+                    ValueDomain::Utf8,
+                    &[LiteralValue::String("a".into())],
+                )
+                .unwrap(),
+                nulls: None,
+            }],
+        };
+        let bad = ColumnBatch {
+            rows: 1,
+            columns: vec![EncodedColumn {
+                ordinal: 0,
+                domain: ValueDomain::Utf8,
+                // length 1, byte 0xFF: not valid UTF-8 for any decoder.
+                plain: vec![1, 0, 0, 0, 0xff],
+                nulls: None,
+            }],
+        };
+        let batches = if valid_first {
+            vec![good, bad]
+        } else {
+            vec![bad]
+        };
+        spacestorage_query::capability::ColumnarResult {
+            schema,
+            batches,
+            tag: "select".into(),
+            rows: 0,
+            counters: Default::default(),
+        }
     }
 
     #[tokio::test]

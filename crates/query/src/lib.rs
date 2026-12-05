@@ -10,6 +10,7 @@ pub mod admission;
 pub mod cancel;
 pub mod capability;
 pub mod catalog_exec;
+pub mod columnar_ir;
 pub mod engine;
 pub mod error;
 pub mod local;
@@ -17,6 +18,7 @@ pub mod options;
 pub mod planner;
 pub mod rank;
 pub mod record;
+pub mod relational;
 pub mod request;
 pub mod schedule;
 pub mod spill;
@@ -29,8 +31,10 @@ pub mod engines;
 pub use admission::{AdmissionController, AdmissionLimits, AdmissionToken};
 pub use cancel::CancelToken;
 pub use capability::{
-    SharedTimeseriesCapability, SharedTimeseriesOps, SharedVectorCapability, TimeseriesCapability,
-    TimeseriesOps, VectorCapability,
+    ColumnarCapability, ColumnarCatalog, ColumnarExec, ColumnarOp, ColumnarOps, ColumnarResult,
+    ColumnBatch, ColumnMeta, ColumnarReadCounters, EncodedColumn, SharedColumnarOps, SharedTimeseriesCapability,
+    SharedTimeseriesOps, SharedVectorCapability, TimeseriesCapability, TimeseriesOps,
+    VectorCapability,
 };
 pub use catalog_exec::{QueryResult, SharedCatalog, ensure_container, object_put, object_scan};
 pub use engine::{PlannerEngine, QueryEngine, lower_sql};

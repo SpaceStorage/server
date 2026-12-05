@@ -46,8 +46,9 @@ See [elasticsearch-search.md](elasticsearch-search.md). No handler in FB.
 
 | Verb | FB | HC | CP |
 |------|----|----|-----|
-| CREATE TABLE, INSERT, SELECT WHERE, GROUP BY (GROUP BY needs slice 8 spill/agg) | — | MUST (CRUD/WHERE); GROUP BY not-supported until CP | MUST |
-| Dictionaries, ClickHouse-native replication, ClickHouse MVs | — | MUST NOT | MUST NOT |
+| Full documented ClickHouse SQL surface (DDL, INSERT VALUES/SELECT, SELECT WHERE/GROUP BY/HAVING/ORDER BY/LIMIT/DISTINCT, joins, windows, documented types/functions/formats) planned through the one IR | — | MUST (W1: single-table CRUD/WHERE/ORDER BY/LIMIT; broader surface by wave gate) | MUST |
+| Product-native dictionaries and product-native materialized views (`025`) | — | MUST | MUST |
+| ClickHouse-native replication/Keeper/ZooKeeper, a second storage-engine product, file/URL/table-function escape hatches (refused `48 NOT_IMPLEMENTED`) | — | MUST NOT | MUST NOT |
 
 ## S3 (SigV4)
 

@@ -2862,7 +2862,7 @@ impl TimeSeriesEngine {
                     context: recorded.context,
                 })
             }
-            Ok(Err(error)) | Err(EngineError::Timeseries(error)) => {
+            Ok(Err(error)) => {
                 artifact.mark_failed(error.to_string());
                 *self.snapshot.lock() = Some(artifact);
                 Err(EngineError::Timeseries(error))
@@ -2870,7 +2870,7 @@ impl TimeSeriesEngine {
             Err(error) => {
                 artifact.mark_failed(error.to_string());
                 *self.snapshot.lock() = Some(artifact);
-                Err(error)
+                Err(EngineError::from(error))
             }
         }
     }

@@ -2572,6 +2572,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spacestorage-chsql"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "spacestorage-query",
+ "spacestorage-types",
+ "uuid",
+]
+
+[[package]]
 name = "spacestorage-clocks"
 version = "0.1.0"
 dependencies = [
@@ -2595,6 +2605,28 @@ dependencies = [
  "snap",
  "structured-zstd",
  "thiserror",
+]
+
+[[package]]
+name = "spacestorage-columnar"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "crc32fast",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "spacestorage-codec",
+ "spacestorage-observability",
+ "spacestorage-query",
+ "spacestorage-storage",
+ "spacestorage-types",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -2624,6 +2656,7 @@ dependencies = [
 name = "spacestorage-conformance"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "flate2",
  "futures",
@@ -2639,7 +2672,9 @@ dependencies = [
  "spacestorage-admin-ui",
  "spacestorage-authz",
  "spacestorage-backup",
+ "spacestorage-chsql",
  "spacestorage-codec",
+ "spacestorage-columnar",
  "spacestorage-compat",
  "spacestorage-config",
  "spacestorage-conformance",
@@ -2753,18 +2788,23 @@ dependencies = [
 name = "spacestorage-handler-clickhouse"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "serde_json",
  "spacestorage-authz",
+ "spacestorage-chsql",
+ "spacestorage-columnar",
  "spacestorage-compat",
  "spacestorage-protocol-core",
  "spacestorage-query",
+ "spacestorage-storage",
  "spacestorage-tenancy",
  "spacestorage-types",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3002,6 +3042,7 @@ dependencies = [
  "spacestorage-admin-ui",
  "spacestorage-authz",
  "spacestorage-backup",
+ "spacestorage-columnar",
  "spacestorage-compat",
  "spacestorage-config",
  "spacestorage-controlplane",
@@ -3176,6 +3217,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "crc32fast",
+ "parking_lot",
  "rand 0.8.8",
  "serde",
  "serde_json",

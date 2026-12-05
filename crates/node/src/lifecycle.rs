@@ -262,6 +262,69 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
     Ok(())
 }
 
+/// `025` T132: open the columnar drive and finish recovery before `Ready`.
+///
+/// The engine root comes from `clickhouse.wal_path` or
+/// `<storage.data_dir>/columnar_wal`. A failed open is returned as a named
+/// refusal (`clickhouse_code=N name=...`), never a panic; the caller marks the
+/// node `Failed` before any listener becomes ready.
+#[cfg(feature = "clickhouse")]
+pub async fn open_columnar(node: &Node) -> Result<(), String> {
+    let cfg = node.config.load();
+    if !cfg.clickhouse.enabled {
+        info!("clickhouse disabled; no columnar engine opened");
+        return Ok(());
+    }
+    let Some(root) = cfg
+        .clickhouse
+        .effective_wal_path(cfg.storage_data_dir.as_deref())
+    else {
+        info!("no storage.data_dir / clickhouse.wal_path; skipping columnar recovery");
+        return Ok(());
+    };
+    let engine = open_columnar_at(PathBuf::from(root), &cfg.clickhouse).await?;
+    *node.columnar.write().map_err(|e| e.to_string())? = Some(engine);
+    Ok(())
+}
+
+/// Open one columnar engine at `root`. Exposed for the in-file recovery tests.
+#[cfg(feature = "clickhouse")]
+pub async fn open_columnar_at(
+    root: PathBuf,
+    decl: &spacestorage_config::ClickhouseDecl,
+) -> Result<spacestorage_query::capability::SharedColumnarOps, String> {
+    let config = columnar_engine_config(decl);
+    let engine = spacestorage_columnar::engine::ColumnarEngine::open(root, config)
+        .await
+        .map_err(|error| {
+            format!(
+                "columnar_recovery_failed{{clickhouse_code={} name={}}}: {error}",
+                error.code(),
+                error.name()
+            )
+        })?;
+    info!(
+        tables = engine.catalog().list("").len(),
+        "columnar recovery complete"
+    );
+    Ok(engine)
+}
+
+#[cfg(feature = "clickhouse")]
+fn columnar_engine_config(
+    decl: &spacestorage_config::ClickhouseDecl,
+) -> spacestorage_columnar::engine::ColumnarEngineConfig {
+    let mut config = spacestorage_columnar::engine::ColumnarEngineConfig::default();
+    config.memtable.max_memtable_bytes = decl.max_memtable;
+    config.memtable.max_memtable_blocks = decl.max_memtable_blocks as usize;
+    config.memtable.flush_interval = decl.flush_interval;
+    config.index_granularity = decl.index_granularity;
+    config.admission.max_memory = decl.max_memtable;
+    config.sort_max_bytes = decl.sort_max_bytes;
+    config.read_result_max_bytes = decl.read_result_max_bytes;
+    config
+}
+
 /// 006: mount `RaftClusterStore` when membership/internodes is live (T061 / T070).
 ///
 /// - Existing `{data_dir}/raft/` → `ControlPlane::open_existing` (no bootstrap).
@@ -385,6 +448,13 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
                 .map_err(|error| format!("bootstrap role replication: {error}"))?;
         }
     }
+    // `025` T252: the ClickHouse bootstrap principal is bound to a namespace
+    // and holds a namespace-scoped read/write role, so the shipped daemon
+    // authenticates through `014` and still applies `authorize_consuming`
+    // instead of bypassing it. Gated on the feature so a build without
+    // ClickHouse is unchanged.
+    #[cfg(feature = "clickhouse")]
+    bootstrap_clickhouse_tenant(&cp, is_cluster_leader).await?;
     node.tenancy
         .registry
         .lock()
@@ -700,6 +770,54 @@ pub async fn watch_os_signals(node: Arc<Node>) {
     }
 }
 
+/// `025` T252: create-if-absent the namespace-scoped role the ClickHouse
+/// bootstrap principal is bound to, **when the operator declared the `demo`
+/// namespace** (`starter_namespace demo;` in quickstart §2). It never creates a
+/// namespace on its own, so a lab that declares none still lists none.
+/// Leader-only, idempotent across restarts, and compiled only with the
+/// `clickhouse` feature; the default build's tenancy state is unchanged.
+#[cfg(feature = "clickhouse")]
+async fn bootstrap_clickhouse_tenant(
+    cp: &spacestorage_controlplane::ControlPlane,
+    is_cluster_leader: bool,
+) -> Result<(), String> {
+    if !is_cluster_leader {
+        return Ok(());
+    }
+    let login = crate::handler::clickhouse::BOOTSTRAP_LOGIN;
+    let namespace = crate::handler::clickhouse::BOOTSTRAP_NAMESPACE;
+    let snapshot = cp.cluster_snapshot();
+    if !snapshot
+        .namespaces
+        .values()
+        .any(|record| record.name == namespace)
+    {
+        return Ok(());
+    }
+    #[cfg(feature = "tenancy-quotas")]
+    {
+        let snapshot = cp.cluster_snapshot();
+        if !snapshot.tenancy_roles.contains_key(login) {
+            let role = spacestorage_tenancy::Role {
+                name: login.to_string(),
+                scope_kind: spacestorage_tenancy::roles::ScopeKind::Namespace,
+                verbs: spacestorage_authz::Verb::READ.bits()
+                    | spacestorage_authz::Verb::WRITE.bits(),
+                container_ids: Vec::new(),
+            };
+            let role = spacestorage_tenancy::roles::prepare_role_put(
+                spacestorage_authz::Verb::CLUSTER_ADMIN.bits(),
+                role,
+            )
+            .map_err(|error| format!("bootstrap clickhouse role {login}: {error}"))?;
+            cp.append_tenancy(spacestorage_tenancy::TenancyOp::RolePut { role })
+                .await
+                .map_err(|error| format!("bootstrap clickhouse role {login}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_tenancy_usage_from_catalog(node: &Node) {
     let registry = node.tenancy.registry.lock();
     let cat = match node.catalog.read() {
@@ -781,4 +899,186 @@ fn quota_delta_peer_addrs(node: &Node) -> Vec<String> {
         addrs.remove(&self_addr);
     }
     addrs.into_iter().collect()
+}
+
+#[cfg(all(test, feature = "clickhouse"))]
+mod columnar_recovery_tests {
+    use super::*;
+    use spacestorage_query::columnar_ir::{
+        ColumnDef, ColumnarTableInfo, PartitionSpec, ReadConsistency, TableSource,
+    };
+    use spacestorage_query::relational::{
+        DdlNode, DdlOp, RelationalNode, RelationalPlan, IR_VERSION,
+    };
+    use spacestorage_query::CancelToken;
+    use spacestorage_types::ValueDomain;
+
+    fn descriptor() -> ColumnarTableInfo {
+        ColumnarTableInfo {
+            table_id: uuid::Uuid::from_u128(0x1234),
+            namespace: "n".into(),
+            database: "default".into(),
+            name: "t".into(),
+            engine: "MergeTree".into(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    ordinal: 0,
+                    domain: ValueDomain::Uint64,
+                    nullable: false,
+                    default: None,
+                    comment: None,
+                },
+                ColumnDef {
+                    name: "s".into(),
+                    ordinal: 1,
+                    domain: ValueDomain::Utf8,
+                    nullable: false,
+                    default: None,
+                    comment: None,
+                },
+            ],
+            order_by: vec!["id".into()],
+            primary_key: vec!["id".into()],
+            partition_by: PartitionSpec::None,
+            schema_version: 1,
+            index_granularity: 8192,
+            settings: Default::default(),
+            create_query: String::new(),
+            source: TableSource::User {
+                database: "default".into(),
+                table: "t".into(),
+            },
+        }
+    }
+
+    fn plan(root: RelationalNode) -> RelationalPlan {
+        RelationalPlan {
+            ir_version: IR_VERSION,
+            namespace: "n".into(),
+            database: None,
+            table: "t".into(),
+            root,
+            read_consistency: ReadConsistency::Local,
+            settings: Default::default(),
+        }
+    }
+
+    /// T131: the engine is opened and replayed inside `restore_storage`; the
+    /// state machine only becomes `Ready` after that returns, so a request on a
+    /// recovered table cannot race the replay.
+    #[tokio::test]
+    async fn columnar_recovery_completes_before_node_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("columnar_wal");
+        let decl = spacestorage_config::ClickhouseDecl {
+            wal_path: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        // First process: CREATE one table and let it become durable.
+        {
+            let first = open_columnar_at(root.clone(), &decl).await.unwrap();
+            let info = descriptor();
+            first
+                .execute(
+                    spacestorage_query::capability::ColumnarExec {
+                        namespace: "n",
+                        session: "local",
+                        protocol: "native",
+                        plan: &plan(RelationalNode::Ddl(DdlNode {
+                            op: DdlOp::Create {
+                                info: info.clone(),
+                                if_not_exists: false,
+                            },
+                        })),
+                        prune: None,
+                        options: &spacestorage_query::QueryOptions::default(),
+                        cancel: &CancelToken::new(),
+                        protocol_format: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // Boot: recovery happens before the state machine may become ready.
+        let state = NodeStateMachine::new();
+        assert_eq!(state.get(), NodeState::Starting);
+        let recovered = open_columnar_at(root.clone(), &decl).await.unwrap();
+        assert_eq!(state.get(), NodeState::Starting);
+        let info = recovered
+            .table_info("n", Some("default"), "t")
+            .expect("the recovered table is served");
+        assert_eq!(info.name, "t");
+        assert!(state.try_ready());
+        assert_eq!(state.get(), NodeState::Ready);
+    }
+
+    /// T131: a table that is not in the recovered catalog is refused by name
+    /// (`60 UNKNOWN_TABLE`), never served from a stale manifest or part.
+    #[tokio::test]
+    async fn a_degraded_table_is_not_served_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("columnar_wal");
+        let decl = spacestorage_config::ClickhouseDecl {
+            wal_path: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        {
+            let first = open_columnar_at(root.clone(), &decl).await.unwrap();
+            let info = descriptor();
+            first
+                .execute(spacestorage_query::capability::ColumnarExec {
+                    namespace: "n",
+                    session: "local",
+                    protocol: "native",
+                    plan: &plan(RelationalNode::Ddl(DdlNode {
+                        op: DdlOp::Create {
+                            info,
+                            if_not_exists: false,
+                        },
+                    })),
+                    prune: None,
+                    options: &spacestorage_query::QueryOptions::default(),
+                    cancel: &CancelToken::new(),
+                    protocol_format: None,
+                })
+                .await
+                .unwrap();
+        }
+        // A table directory that survives without a WAL `CreateTable` record is
+        // not trusted: recovery cannot prove what it contains.
+        let orphan = root.join("tables").join(uuid::Uuid::from_u128(0xdead).to_string());
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("manifest"), b"not a manifest").unwrap();
+
+        let recovered = open_columnar_at(root, &decl).await.unwrap();
+        let error = recovered
+            .table_info("n", Some("default"), "ghost")
+            .expect_err("an unrecovered table is not served");
+        assert!(
+            error.to_string().contains("clickhouse_code=60"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("UNKNOWN_TABLE") || error.to_string().contains("unknown_table"),
+            "{error}"
+        );
+    }
+
+    /// T245: the declarative budgets reach the engine config, so an operator's
+    /// `sort_max_bytes`/`read_result_max_bytes` are what the engine enforces.
+    #[test]
+    fn clickhouse_read_budgets_reach_the_engine_config() {
+        let decl = spacestorage_config::ClickhouseDecl {
+            sort_max_bytes: 11 * 1024 * 1024,
+            read_result_max_bytes: 12 * 1024 * 1024,
+            ..Default::default()
+        };
+        let config = columnar_engine_config(&decl);
+        assert_eq!(config.sort_max_bytes, 11 * 1024 * 1024);
+        assert_eq!(config.read_result_max_bytes, 12 * 1024 * 1024);
+    }
 }

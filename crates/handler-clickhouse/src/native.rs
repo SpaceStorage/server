@@ -1,6 +1,7 @@
 //! ClickHouse native protocol serve (Hello / Query smoke).
 
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
@@ -10,11 +11,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use spacestorage_tenancy::NamespaceControl;
+use spacestorage_storage::blocking::SeamLog;
 
-use crate::dispatch::{ClickHouseReply, SessionState};
+use spacestorage_query::columnar_ir::OutputFormat;
+
+use crate::dispatch::{ClickHouseReply, SessionState, WireException};
 use crate::namespace_admin::try_namespace_admin_sql;
-use crate::sql::execute_sql_async;
+use crate::sql::execute_sql_with_format;
 
+#[derive(Clone)]
 pub struct ClickHouseNativeHandler {
     pub catalog: Arc<RwLock<ContainerCatalog>>,
     pub profile: DialectProfile,
@@ -26,6 +31,12 @@ pub struct ClickHouseNativeHandler {
     pub timeseries: Option<spacestorage_query::SharedTimeseriesOps>,
     /// Whether sessions of this handler hold the `014` `container_admin` right.
     pub admin_granted: bool,
+    /// The node's one columnar engine (`025` T133), when the feature is on.
+    pub columnar: Arc<std::sync::RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
+    /// Blocking-seam log for the format encoders (`T230`).
+    pub seam: SeamLog,
+    /// `T249`: the product `014` credential store. `None` keeps the demo pair.
+    pub auth: Option<Arc<crate::auth::ClickHouseAuth>>,
 }
 
 impl ClickHouseNativeHandler {
@@ -46,12 +57,34 @@ impl ClickHouseNativeHandler {
             namespace_control: None,
             timeseries: None,
             admin_granted: false,
+            columnar: Arc::new(std::sync::RwLock::new(None)),
+            seam: SeamLog::new(),
+            auth: None,
         }
     }
 
     /// Inject the node's one time-series engine handle (`021` T180; FR-116).
     pub fn with_timeseries(mut self, timeseries: spacestorage_query::SharedTimeseriesOps) -> Self {
         self.timeseries = Some(timeseries);
+        self
+    }
+
+    /// Inject the node's one columnar engine (`025` T133).
+    pub fn with_columnar(
+        mut self,
+        columnar: spacestorage_query::capability::SharedColumnarOps,
+    ) -> Self {
+        *self.columnar.write().expect("columnar slot") = Some(columnar);
+        self
+    }
+
+    /// Share the node's columnar slot so the engine opened during restore is
+    /// visible to every connection without re-registering the handler (`025` T133).
+    pub fn with_columnar_slot(
+        mut self,
+        columnar: Arc<std::sync::RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
+    ) -> Self {
+        self.columnar = columnar;
         self
     }
 
@@ -68,6 +101,13 @@ impl ClickHouseNativeHandler {
 
     pub fn with_namespace_control(mut self, control: Arc<dyn NamespaceControl>) -> Self {
         self.namespace_control = Some(control);
+        self
+    }
+
+    /// `T249`: authenticate every Hello through the product `014` store and
+    /// confine each login to its bound namespace.
+    pub fn with_auth(mut self, auth: Arc<crate::auth::ClickHouseAuth>) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -103,13 +143,20 @@ impl ClickHouseNativeHandler {
             connection_quota: None,
             connection_charged_namespace: None,
             principal: None,
+            auth: self.auth.clone(),
+            principal_namespace: None,
             registry_accepted: false,
             timeseries: self.timeseries.clone(),
             admin_granted: self.admin_granted,
+            columnar: self.columnar.read().expect("columnar slot").clone(),
+            planner: None,
+            cancel: spacestorage_query::CancelToken::new(),
+            read_consistency: None,
         };
 
         // Finish Hello if incomplete, then reply.
         let mut hello_database = None;
+        let mut hello_credentials = None;
         loop {
             match consume_client_hello(&mut buf) {
                 HelloParse::Incomplete => {
@@ -119,31 +166,93 @@ impl ClickHouseNativeHandler {
                         Ok(n) => buf.extend_from_slice(&tmp[..n]),
                     }
                 }
-                HelloParse::Complete { database } => {
+                HelloParse::Complete {
+                    database,
+                    user,
+                    password,
+                } => {
                     hello_database = database;
+                    hello_credentials = user.map(|user| (user, password.unwrap_or_default()));
                     break;
                 }
             }
         }
-        // Native Hello completes handshake; count as authenticated demo principal.
-        if let Some(db) = hello_database {
-            if let Err(err) = session.try_registry_accept_presented_database(&db) {
-                let msg = format!("auth_failed: {err}");
-                let _ = stream.write_all(msg.as_bytes()).await;
+        // `T249`: the product `014` store decides the principal before any
+        // namespace or registry work. A Hello without credentials is `516`.
+        let principal = if let Some(auth) = self.auth.as_deref() {
+            let Some((user, password)) = hello_credentials.as_ref() else {
+                let _ = stream
+                    .write_all(&encode_exception_frame(
+                        516,
+                        "AUTHENTICATION_FAILED",
+                        "the native Hello carries no user/password",
+                    ))
+                    .await;
+                let _ = stream.shutdown().await;
+                return;
+            };
+            if !auth.verify(user, password) {
+                let _ = stream
+                    .write_all(&encode_exception_frame(
+                        516,
+                        "AUTHENTICATION_FAILED",
+                        "the supplied credentials are not valid",
+                    ))
+                    .await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+            user.clone()
+        } else {
+            "demo".to_string()
+        };
+        // `T249`: bind the principal to its namespace. A foreign Hello database
+        // is `497` before the registry is consulted, so no table/schema leaks.
+        if let Err(exception) =
+            session.bind_product_principal(&principal, hello_database.as_deref())
+        {
+            let _ = stream
+                .write_all(&encode_exception_frame(
+                    exception.code as i32,
+                    &exception.name,
+                    &exception.message,
+                ))
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        // Native Hello completes handshake; an error here is a ClickHouse
+        // Exception packet, not a plain-text line (`025` T119/T123).
+        if let Some(db) = hello_database.as_deref() {
+            if let Err(err) = session.try_registry_accept_presented_database(db) {
+                let code = match &err {
+                    spacestorage_tenancy::TenancyError::NamespaceNotFound { .. } => 81,
+                    _ => 516,
+                };
+                let name = if code == 81 {
+                    "UNKNOWN_DATABASE"
+                } else {
+                    "AUTHENTICATION_FAILED"
+                };
+                let _ = stream
+                    .write_all(&encode_exception_frame(code, name, &err.to_string()))
+                    .await;
+                let _ = stream.shutdown().await;
                 return;
             }
         }
         if session.principal_hold.is_none() {
-            match session.limit_services.try_hold_principal("demo") {
+            match session.limit_services.try_hold_principal(&principal) {
                 Ok(hold) => session.principal_hold = Some(hold),
                 Err(e) => {
-                    let msg = format!("limit_exceeded: {e}");
-                    let _ = stream.write_all(msg.as_bytes()).await;
+                    let _ = stream
+                        .write_all(&encode_exception_frame(201, "QUOTA_EXCEEDED", &e.to_string()))
+                        .await;
+                    let _ = stream.shutdown().await;
                     return;
                 }
             }
         }
-        session.principal = Some("demo".into());
         if stream.write_all(&encode_server_hello()).await.is_err() {
             return;
         }
@@ -151,22 +260,55 @@ impl ClickHouseNativeHandler {
         let mut tmp = [0u8; 4096];
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                _ = cancel.cancelled() => {
+                    session.cancel.cancel();
+                    break;
+                }
                 n = stream.read(&mut tmp) => {
                     match n {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&tmp[..n]);
-                            while let Some(sql) = try_take_query(&mut buf) {
-                                let reply = if let Some(r) =
-                                    try_namespace_admin_sql(&mut session, &sql).await
-                                {
-                                    r
-                                } else {
-                                    execute_sql_async(&mut session, &sql).await
-                                };
-                                if stream.write_all(&encode_query_result(&reply)).await.is_err() {
-                                    return;
+                            while let Some(packet) = try_take_packet(&mut buf) {
+                                match packet {
+                                    ClientPacket::Ping => {
+                                        if stream.write_all(&encode_pong()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    ClientPacket::Cancel => {
+                                        // W1 cancels before execution: the server has
+                                        // no long-running query state on this frame.
+                                        if stream.write_all(&encode_end_of_stream()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    ClientPacket::Query(sql) => {
+                                        let reply = if let Some(r) =
+                                            try_namespace_admin_sql(&mut session, &sql).await
+                                        {
+                                            r
+                                        } else {
+                                            // The native transport is always columnar.
+                                            execute_sql_with_format(
+                                                &mut session,
+                                                &sql,
+                                                Some(OutputFormat::Native),
+                                            )
+                                            .await
+                                        };
+                                        if write_query_result(
+                                            &mut stream,
+                                            &reply,
+                                            &session.cancel,
+                                            &self.seam,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -174,6 +316,7 @@ impl ClickHouseNativeHandler {
                 }
             }
         }
+        session.cancel.cancel();
     }
 }
 
@@ -227,10 +370,15 @@ fn read_string(buf: &mut BytesMut) -> Option<String> {
 
 enum HelloParse {
     Incomplete,
-    Complete { database: Option<String> },
+    Complete {
+        database: Option<String>,
+        user: Option<String>,
+        password: Option<String>,
+    },
 }
 
-/// Client Hello starts with packet type 0 and a length-prefixed name.
+/// Client Hello starts with packet type 0, a length-prefixed name, four version
+/// fields, then the optional database, user and password strings (`T249`).
 fn consume_client_hello(buf: &mut BytesMut) -> HelloParse {
     let snapshot = buf.clone();
     let Some(packet) = read_var_uint(buf) else {
@@ -253,86 +401,337 @@ fn consume_client_hello(buf: &mut BytesMut) -> HelloParse {
             break;
         }
     }
-    let snap = buf.clone();
-    match read_string(buf) {
-        Some(db) if !db.is_empty() => HelloParse::Complete { database: Some(db) },
-        Some(_) => HelloParse::Complete { database: None },
-        None => {
-            *buf = snap;
-            HelloParse::Complete { database: None }
+    // The database is optional in the simplified W1 Hello; the user and
+    // password fields follow it when the client sends them.
+    let database = if buf.is_empty() {
+        None
+    } else {
+        match read_string(buf) {
+            Some(db) => Some(db),
+            None => {
+                *buf = snapshot;
+                return HelloParse::Incomplete;
+            }
         }
+    };
+    let user = if buf.is_empty() {
+        None
+    } else {
+        match read_string(buf) {
+            Some(user) => Some(user),
+            None => {
+                *buf = snapshot;
+                return HelloParse::Incomplete;
+            }
+        }
+    };
+    let password = if user.is_none() || buf.is_empty() {
+        None
+    } else {
+        match read_string(buf) {
+            Some(password) => Some(password),
+            None => {
+                *buf = snapshot;
+                return HelloParse::Incomplete;
+            }
+        }
+    };
+    HelloParse::Complete {
+        database: database.filter(|db| !db.is_empty()),
+        user: user.filter(|user| !user.is_empty()),
+        password,
     }
 }
 
-fn encode_server_hello() -> Vec<u8> {
+/// The server Hello from `contracts/wire-refusals.md` §3.2: no extra varint,
+/// and the display name precedes `version_patch`.
+pub fn encode_server_hello() -> Vec<u8> {
     let mut out = Vec::new();
-    write_var_uint(&mut out, 0);
+    out.push(0); // Hello
     write_string(&mut out, "SpaceStorage");
     write_var_uint(&mut out, 24);
     write_var_uint(&mut out, 8);
-    write_var_uint(&mut out, 1);
     write_var_uint(&mut out, 54460);
     write_string(&mut out, "UTC");
+    write_string(&mut out, "SpaceStorage");
+    write_var_uint(&mut out, 1);
     out
 }
 
-/// Simplified Query: packet type 1 + length-prefixed SQL string.
-fn try_take_query(buf: &mut BytesMut) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClientPacket {
+    Query(String),
+    Ping,
+    Cancel,
+}
+
+/// The W1 simplified Query frame (`packet 1 | len-prefixed SQL`), plus the
+/// `Ping`/`Cancel` control packets. Anything else drops one byte so a garbage
+/// stream cannot stall the connection.
+fn try_take_packet(buf: &mut BytesMut) -> Option<ClientPacket> {
     let snapshot = buf.clone();
-    let packet = read_var_uint(buf)?;
-    if packet != 1 {
+    let Some(packet) = read_var_uint(buf) else {
         *buf = snapshot;
-        // Drop one byte to avoid infinite stall on garbage.
-        if !buf.is_empty() {
-            let _ = buf.split_to(1);
-        }
         return None;
-    }
-    match read_string(buf) {
-        Some(sql) => Some(sql),
-        None => {
+    };
+    match packet {
+        1 => match read_string(buf) {
+            Some(sql) => Some(ClientPacket::Query(sql)),
+            None => {
+                *buf = snapshot;
+                None
+            }
+        },
+        3 => Some(ClientPacket::Cancel),
+        4 => Some(ClientPacket::Ping),
+        _ => {
             *buf = snapshot;
+            if !buf.is_empty() {
+                let _ = buf.split_to(1);
+            }
             None
         }
     }
 }
 
-fn encode_query_result(reply: &ClickHouseReply) -> Vec<u8> {
-    match reply {
-        ClickHouseReply::Ok => {
-            let mut out = Vec::new();
-            write_var_uint(&mut out, 5); // EndOfStream
-            out
+/// W1 refuses non-zero native compression by name (`contracts/wire-refusals.md`
+/// §1.1/§3.1). `None` is unconditional success for the uncompressed frame.
+pub fn compression_refusal(compression: u64) -> Option<ClickHouseReply> {
+    (compression != 0).then(|| {
+        ClickHouseReply::Exception(WireException::new(
+            48,
+            "NOT_IMPLEMENTED",
+            "native block compression is not implemented (uncompressed Native only)",
+        ))
+    })
+}
+
+pub fn encode_end_of_stream() -> Vec<u8> {
+    vec![5]
+}
+
+pub fn encode_pong() -> Vec<u8> {
+    vec![4]
+}
+
+/// The counters of one `Progress` packet (`wire-refusals` §3.1). Revision 54460
+/// carries six varints after the packet id: rows/bytes read, total rows, rows
+/// written, bytes written and elapsed nanoseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProgressCounters {
+    pub read_rows: u64,
+    pub read_bytes: u64,
+    pub total_rows: u64,
+    pub written_rows: u64,
+    pub written_bytes: u64,
+    pub elapsed_ns: u64,
+}
+
+/// Encode one `Progress` packet (id `3`) from real counters (`T244`).
+pub fn encode_progress(counters: ProgressCounters) -> Vec<u8> {
+    let mut out = vec![3u8];
+    write_var_uint(&mut out, counters.read_rows);
+    write_var_uint(&mut out, counters.read_bytes);
+    write_var_uint(&mut out, counters.total_rows);
+    write_var_uint(&mut out, counters.written_rows);
+    write_var_uint(&mut out, counters.written_bytes);
+    write_var_uint(&mut out, counters.elapsed_ns);
+    out
+}
+
+/// One `Exception` packet (§3.4): no `EndOfStream`, nested flag always `0`.
+pub fn encode_exception_frame(code: i32, name: &str, message: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(2);
+    out.extend_from_slice(&code.to_le_bytes());
+    write_string(&mut out, name);
+    write_string(&mut out, message);
+    write_string(&mut out, ""); // stack_trace: never a real backtrace
+    out.push(0); // has_nested
+    out
+}
+
+fn encode_exception(exception: &WireException) -> Vec<u8> {
+    encode_exception_frame(
+        i32::try_from(exception.code).unwrap_or(1000),
+        &exception.name,
+        &exception.message,
+    )
+}
+
+/// Build a one-Data-packet body from a typed string table. Used for the legacy
+/// `Rows`/`Payload` shapes and for the `021` canonical payload; the CH path uses
+/// the real columnar encoders.
+fn encode_string_block(names: &[&str], rows: &[Vec<String>]) -> Vec<u8> {
+    let mut block = Vec::new();
+    write_string(&mut block, "");
+    // BlockInfo: is_overflows=0, bucket_num=-1, num_fields=0.
+    write_var_uint(&mut block, 1);
+    block.push(0);
+    write_var_uint(&mut block, 2);
+    block.extend_from_slice(&(-1i32).to_le_bytes());
+    write_var_uint(&mut block, 0);
+    write_var_uint(&mut block, names.len() as u64);
+    write_var_uint(&mut block, rows.len() as u64);
+    for (position, name) in names.iter().enumerate() {
+        write_string(&mut block, name);
+        write_string(&mut block, "String");
+        block.push(0); // custom_serialization
+        for row in rows {
+            write_string(&mut block, row.get(position).map(String::as_str).unwrap_or(""));
         }
+    }
+    block
+}
+
+fn data_packet(block: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(block.len() + 1);
+    out.push(1); // Data
+    out.extend_from_slice(block);
+    out
+}
+
+#[cfg(feature = "clickhouse")]
+fn encode_columnar(
+    result: &spacestorage_query::capability::ColumnarResult,
+    _format: OutputFormat,
+) -> Vec<u8> {
+    use spacestorage_query::CancelToken;
+    // A native transport is always columnar: whatever the statement asked for,
+    // the bytes are `Native` blocks (§7 rule 6).
+    let config = spacestorage_columnar::format::FormatConfig::default();
+    match spacestorage_columnar::format::encode_to_vec(
+        result,
+        spacestorage_columnar::format::FormatKind::Native,
+        &config,
+        &CancelToken::new(),
+    ) {
+        Ok(bytes) => data_packet(&bytes),
+        Err(error) => {
+            encode_exception(&WireException::new(error.code() as u32, error.name(), error.to_string()))
+        }
+    }
+}
+
+#[cfg(not(feature = "clickhouse"))]
+fn encode_columnar(
+    _result: &spacestorage_query::capability::ColumnarResult,
+    _format: OutputFormat,
+) -> Vec<u8> {
+    encode_exception(&WireException::new(
+        1000,
+        "POCO_EXCEPTION",
+        "columnar encoding is unavailable in this build",
+    ))
+}
+
+pub fn encode_query_result(reply: &ClickHouseReply) -> Vec<u8> {
+    match reply {
+        ClickHouseReply::Ok => encode_end_of_stream(),
         ClickHouseReply::Rows(rows) => {
-            let mut tsv = String::new();
-            for (k, v) in rows {
-                tsv.push_str(k);
-                tsv.push('\t');
-                tsv.push_str(v);
-                tsv.push('\n');
-            }
-            let mut out = Vec::new();
-            write_var_uint(&mut out, 2); // Data
-            write_string(&mut out, &tsv);
-            write_var_uint(&mut out, 5);
+            let rows = rows
+                .iter()
+                .map(|(k, v)| vec![k.clone(), v.clone()])
+                .collect::<Vec<_>>();
+            let mut out = data_packet(&encode_string_block(&["key", "value"], &rows));
+            out.extend_from_slice(&encode_end_of_stream());
             out
         }
         ClickHouseReply::Payload(payload) => {
-            let mut out = Vec::new();
-            write_var_uint(&mut out, 2); // Data
-            write_string(&mut out, &format!("payload\t{payload}\n"));
-            write_var_uint(&mut out, 5);
+            let mut out = data_packet(&encode_string_block(
+                &["payload"],
+                &[vec![payload.clone()]],
+            ));
+            out.extend_from_slice(&encode_end_of_stream());
+            out
+        }
+        ClickHouseReply::Columnar { result, format } => {
+            // A SELECT returns Data then EndOfStream; DDL/INSERT arrive as `Ok`.
+            let mut out = encode_columnar(result, *format);
+            if out.first() == Some(&1) {
+                out.extend_from_slice(&encode_end_of_stream());
+            }
             out
         }
         ClickHouseReply::Error { code, message } => {
-            let mut out = Vec::new();
-            write_var_uint(&mut out, 2);
-            write_string(&mut out, &format!("Code: {code}. {message}\n"));
-            write_var_uint(&mut out, 5);
-            out
+            let exception = crate::dispatch::legacy_error(code, message);
+            encode_exception(&exception)
         }
+        ClickHouseReply::Exception(exception) => encode_exception(exception),
     }
+}
+
+/// Write one reply to the client, streaming a columnar body through the
+/// offloaded encoder (`T230`). Only the columnar `SELECT` path is large enough
+/// to need streaming; control and error packets stay small and framed.
+pub async fn write_query_result<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    reply: &ClickHouseReply,
+    cancel: &spacestorage_query::CancelToken,
+    seams: &SeamLog,
+) -> std::io::Result<()> {
+    #[cfg(feature = "clickhouse")]
+    if let ClickHouseReply::Columnar { result, .. } = reply {
+        // A native transport is always columnar: one Data packet per block, then
+        // EndOfStream (`wire-refusals` §3.3 / §5.3).
+        // T244: `Progress` brackets the body with the real counters. The first
+        // packet reports what the scan read before anything is written.
+        w.write_all(&encode_progress(ProgressCounters {
+            read_rows: result.counters.rows_read,
+            read_bytes: result.counters.bytes_read,
+            total_rows: result.counters.rows_read,
+            written_rows: 0,
+            written_bytes: 0,
+            elapsed_ns: 0,
+        }))
+        .await?;
+        let started = Instant::now();
+        let config = spacestorage_columnar::format::FormatConfig::default();
+        let outcome = spacestorage_columnar::format::encode_offloaded_stream(
+            result,
+            spacestorage_columnar::format::FormatKind::Native,
+            &config,
+            cancel,
+            seams,
+            w,
+            Some(1),
+        )
+        .await;
+        match outcome {
+            Ok(written_bytes) => {
+                // The final `Progress` reports the rows and bytes the body
+                // actually carried, before `EndOfStream`.
+                w.write_all(&encode_progress(ProgressCounters {
+                    read_rows: result.counters.rows_read,
+                    read_bytes: result.counters.bytes_read,
+                    total_rows: result.counters.rows_read,
+                    written_rows: result.rows,
+                    written_bytes,
+                    elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                }))
+                .await?;
+                w.write_all(&encode_end_of_stream()).await?;
+            }
+            Err(error) => {
+                // T238 / FR-CH-204: a mid-stream encoder failure is a real
+                // Exception packet, never a bare `Err` that closes the transport.
+                // No EndOfStream follows an Exception (§3.4).
+                let code = error.code() as u32;
+                let exception = WireException::new(
+                    code,
+                    crate::dispatch::clickhouse_name(code),
+                    error.to_string(),
+                );
+                w.write_all(&encode_exception(&exception)).await?;
+            }
+        }
+        w.flush().await?;
+        return Ok(());
+    }
+    let _ = (cancel, seams);
+    let bytes = encode_query_result(reply);
+    w.write_all(&bytes).await?;
+    w.flush().await
 }
 
 #[cfg(test)]
@@ -435,6 +834,237 @@ mod tests {
             assert!(n > 0, "empty reply for {sql}");
         }
         cancel.cancel();
+    }
+
+    /// T122: the Hello has no extra varint and the documented field order.
+    #[test]
+    fn hello_has_no_extra_varint_and_the_documented_field_order() {
+        let bytes = encode_server_hello();
+        let mut cursor = 0usize;
+        assert_eq!(bytes[cursor], 0);
+        cursor += 1;
+        let name = read_test_string(&bytes, &mut cursor);
+        assert_eq!(name, "SpaceStorage");
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 24);
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 8);
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 54460);
+        assert_eq!(read_test_string(&bytes, &mut cursor), "UTC");
+        assert_eq!(read_test_string(&bytes, &mut cursor), "SpaceStorage");
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 1);
+        assert_eq!(cursor, bytes.len(), "trailing bytes after the Hello");
+    }
+
+    /// T122: Data is packet id 1, Exception is 2, EndOfStream is 5.
+    #[test]
+    fn data_packet_id_is_1_and_exception_is_2() {
+        let rows = ClickHouseReply::Rows(vec![("k".into(), "v".into())]);
+        let bytes = encode_query_result(&rows);
+        assert_eq!(bytes[0], 1, "Data must be packet id 1");
+        assert_eq!(*bytes.last().unwrap(), 5, "EndOfStream must follow Data");
+
+        let error = ClickHouseReply::Exception(WireException::new(60, "UNKNOWN_TABLE", "t"));
+        let bytes = encode_query_result(&error);
+        assert_eq!(bytes[0], 2, "Exception must be packet id 2");
+        assert_ne!(*bytes.last().unwrap(), 5, "no EndOfStream after Exception");
+    }
+
+    /// T122: the Exception packet carries code, name and an empty stack trace.
+    #[test]
+    fn exception_packet_has_code_name_and_an_empty_stack_trace() {
+        let bytes = encode_query_result(&ClickHouseReply::Exception(WireException::new(
+            48,
+            "NOT_IMPLEMENTED",
+            "compression",
+        )));
+        let mut cursor = 1usize;
+        let code = i32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+        cursor += 4;
+        assert_eq!(code, 48);
+        assert_eq!(read_test_string(&bytes, &mut cursor), "NOT_IMPLEMENTED");
+        assert_eq!(read_test_string(&bytes, &mut cursor), "compression");
+        assert_eq!(read_test_string(&bytes, &mut cursor), "");
+        assert_eq!(bytes[cursor], 0, "has_nested");
+        assert_eq!(cursor + 1, bytes.len());
+    }
+
+    /// T238/FR-CH-204: a mid-stream encoder failure writes a real Exception
+    /// packet, not a bare `Err` that closes the transport.
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn native_midstream_encode_failure_writes_an_exception_packet() {
+        let result = native_stream_result(true);
+        let mut out: Vec<u8> = Vec::new();
+        write_query_result(
+            &mut out,
+            &ClickHouseReply::Columnar {
+                result,
+                format: OutputFormat::Native,
+            },
+            &spacestorage_query::CancelToken::new(),
+            &SeamLog::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut at = 0usize;
+        let progress = read_test_progress(&out, &mut at);
+        assert_eq!(progress.read_rows, 0, "the synthetic result read nothing");
+        assert_eq!(out[at], 1, "the first block is a Data packet after Progress");
+        assert_ne!(out.last(), Some(&5), "an Exception is not followed by EndOfStream");
+        let needle = b"POCO_EXCEPTION";
+        let name_at = out
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("the Exception packet names the failure");
+        // [2][code i32][name len][name]
+        let packet = name_at - 1 - 4 - 1;
+        assert_eq!(out[packet], 2, "Exception packet id is 2");
+        let code = i32::from_le_bytes(out[packet + 1..packet + 5].try_into().unwrap());
+        assert_eq!(code, 1000, "an internal format failure is POCO_EXCEPTION");
+    }
+
+    /// T238: a failure on the first block is also an Exception packet, never a
+    /// silent close.
+    #[cfg(feature = "clickhouse")]
+    #[tokio::test]
+    async fn native_first_block_encode_failure_writes_an_exception_packet() {
+        let result = native_stream_result(false);
+        let mut out: Vec<u8> = Vec::new();
+        write_query_result(
+            &mut out,
+            &ClickHouseReply::Columnar {
+                result,
+                format: OutputFormat::Native,
+            },
+            &spacestorage_query::CancelToken::new(),
+            &SeamLog::new(),
+        )
+        .await
+        .unwrap();
+        let mut at = 0usize;
+        let _ = read_test_progress(&out, &mut at);
+        assert_eq!(out[at], 2, "an immediate failure is Exception(2)");
+        assert_ne!(out.last(), Some(&5), "no EndOfStream after Exception");
+    }
+
+    /// T244: `Progress` is packet id 3 with the six revision-54460 varints in
+    /// order: read rows/bytes, total rows, written rows/bytes, elapsed ns.
+    #[test]
+    fn progress_packet_is_id_3_with_read_and_written_counters() {
+        let bytes = encode_progress(ProgressCounters {
+            read_rows: 7,
+            read_bytes: 700,
+            total_rows: 7,
+            written_rows: 3,
+            written_bytes: 30,
+            elapsed_ns: 9,
+        });
+        let mut cursor = 0usize;
+        assert_eq!(bytes[cursor], 3, "Progress is packet id 3");
+        cursor += 1;
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 7, "read rows");
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 700, "read bytes");
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 7, "total rows");
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 3, "written rows");
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 30, "written bytes");
+        assert_eq!(read_test_varint(&bytes, &mut cursor), 9, "elapsed ns");
+        assert_eq!(cursor, bytes.len(), "no trailing bytes in the Progress");
+    }
+
+    fn read_test_progress(bytes: &[u8], cursor: &mut usize) -> ProgressCounters {
+        assert_eq!(bytes[*cursor], 3, "Progress is packet id 3");
+        *cursor += 1;
+        ProgressCounters {
+            read_rows: read_test_varint(bytes, cursor),
+            read_bytes: read_test_varint(bytes, cursor),
+            total_rows: read_test_varint(bytes, cursor),
+            written_rows: read_test_varint(bytes, cursor),
+            written_bytes: read_test_varint(bytes, cursor),
+            elapsed_ns: read_test_varint(bytes, cursor),
+        }
+    }
+
+    /// One valid Native batch followed (or not) by one whose Utf8 plain column is
+    /// invalid, so the encoder fails after the first block when `valid_first`.
+    #[cfg(feature = "clickhouse")]
+    fn native_stream_result(valid_first: bool) -> spacestorage_query::capability::ColumnarResult {
+        use spacestorage_query::capability::{ColumnBatch, ColumnMeta, EncodedColumn};
+        use spacestorage_query::relational::LiteralValue;
+        use spacestorage_types::ValueDomain;
+
+        let schema = vec![ColumnMeta {
+            name: "s".into(),
+            domain: ValueDomain::Utf8,
+            nullable: false,
+        }];
+        let good = ColumnBatch {
+            rows: 1,
+            columns: vec![EncodedColumn {
+                ordinal: 0,
+                domain: ValueDomain::Utf8,
+                plain: spacestorage_columnar::plain::encode_column(
+                    ValueDomain::Utf8,
+                    &[LiteralValue::String("a".into())],
+                )
+                .unwrap(),
+                nulls: None,
+            }],
+        };
+        let bad = ColumnBatch {
+            rows: 1,
+            columns: vec![EncodedColumn {
+                ordinal: 0,
+                domain: ValueDomain::Utf8,
+                plain: vec![1, 0, 0, 0, 0xff],
+                nulls: None,
+            }],
+        };
+        let batches = if valid_first {
+            vec![good, bad]
+        } else {
+            vec![bad]
+        };
+        spacestorage_query::capability::ColumnarResult {
+            schema,
+            batches,
+            tag: "select".into(),
+            rows: 0,
+            counters: Default::default(),
+        }
+    }
+
+    /// T123: non-zero native compression is refused by name `48`.
+    #[test]
+    fn native_compression_is_refused_by_name() {
+        assert!(compression_refusal(0).is_none());
+        match compression_refusal(1).unwrap() {
+            ClickHouseReply::Exception(exception) => {
+                assert_eq!(exception.code, 48);
+                assert!(exception.message.contains("native block compression"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn read_test_varint(bytes: &[u8], cursor: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = bytes[*cursor];
+            *cursor += 1;
+            value |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
+    fn read_test_string(bytes: &[u8], cursor: &mut usize) -> String {
+        let len = read_test_varint(bytes, cursor) as usize;
+        let out = String::from_utf8(bytes[*cursor..*cursor + len].to_vec()).unwrap();
+        *cursor += len;
+        out
     }
 
     #[tokio::test]

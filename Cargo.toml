@@ -44,6 +44,12 @@ members = [
     # `handler-elasticsearch`). Complete-product only — never in
     # `default-members`.
     "crates/search",
+    # 025 ClickHouse-compatible analytical engine. The SQL front end and the
+    # columnar storage core are always-built workspace members (their unit tests
+    # run in `cargo test --workspace`) but never `default-members`; `node` links
+    # them only through the optional `clickhouse` feature.
+    "crates/chsql",
+    "crates/columnar",
 ]
 default-members = [
     "crates/release-profile",

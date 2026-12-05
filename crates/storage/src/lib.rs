@@ -3,6 +3,7 @@
 //! Supersedes provisional `crates/wal` single-file `wal.log`: path is
 //! `{drive.path}/wal/<seq>.wal` (implicit drive `default` = `storage.data_dir`).
 
+pub mod blocking;
 pub mod checkpoint;
 pub mod compaction;
 pub mod content;

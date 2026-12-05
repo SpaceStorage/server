@@ -68,10 +68,62 @@ impl ClickHousePortHandler {
         self
     }
 
+    /// `025` T133/T134: share the node's columnar slot. The engine is opened
+    /// during restore, after registration, so the handler reads the slot per
+    /// connection instead of holding a stale `None`.
+    pub fn with_columnar_slot(
+        mut self,
+        columnar: Arc<RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
+    ) -> Self {
+        self.inner = self.inner.with_columnar_slot(columnar);
+        self
+    }
+
+    /// `025` T249/T252: authenticate through the product `014` store. Both
+    /// node adapters are handed the same [`bootstrap_clickhouse_auth`] handle,
+    /// so the daemon never falls back to the hardcoded `demo`/`demo` path.
+    pub fn with_auth(
+        mut self,
+        auth: Arc<spacestorage_handler_clickhouse::ClickHouseAuth>,
+    ) -> Self {
+        self.inner = self.inner.with_auth(auth);
+        self
+    }
+
+    pub(crate) fn wired_columnar(
+        &self,
+    ) -> Option<spacestorage_query::capability::SharedColumnarOps> {
+        self.inner
+            .columnar
+            .read()
+            .expect("columnar slot")
+            .clone()
+    }
+
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
         self.inner.timeseries.as_ref()
     }
 }
+
+/// `025` T252: the one identity store the shipped daemon wires into both
+/// ClickHouse ports. The bootstrap principal is the product `014` demo login
+/// (`demo`/`demo`) confined to the `demo` namespace — the same first-binary
+/// convention the PostgreSQL adapter uses (`UserStore::demo()`), not a
+/// ClickHouse-specific shadow store.
+pub fn bootstrap_clickhouse_auth() -> Arc<spacestorage_handler_clickhouse::ClickHouseAuth> {
+    Arc::new(spacestorage_handler_clickhouse::ClickHouseAuth::bootstrap(
+        BOOTSTRAP_LOGIN,
+        BOOTSTRAP_PASSWORD,
+        BOOTSTRAP_NAMESPACE,
+    ))
+}
+
+/// The identity the shipped daemon exposes until `014` can provision more.
+pub const BOOTSTRAP_LOGIN: &str = "demo";
+/// The bootstrap password (documented in `quickstart.md` §4/§5).
+pub const BOOTSTRAP_PASSWORD: &str = "demo";
+/// The namespace the bootstrap principal is confined to.
+pub const BOOTSTRAP_NAMESPACE: &str = "demo";
 
 fn speak_native(mut inner: ClickHouseNativeHandler) -> ClickHousePortHandler {
     inner.profile = super::client_dialect();
@@ -151,6 +203,38 @@ impl ClickHouseHttpPortHandler {
     pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
         self.inner = self.inner.with_timeseries(timeseries);
         self
+    }
+
+    /// `025` T133/T134: share the node's columnar slot. The engine is opened
+    /// during restore, after registration, so the handler reads the slot per
+    /// connection instead of holding a stale `None`.
+    pub fn with_columnar_slot(
+        mut self,
+        columnar: Arc<RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
+    ) -> Self {
+        self.inner = self.inner.with_columnar_slot(columnar);
+        self
+    }
+
+    /// `025` T249/T252: authenticate through the product `014` store. Both
+    /// node adapters are handed the same [`bootstrap_clickhouse_auth`] handle,
+    /// so the daemon never falls back to the hardcoded `demo`/`demo` path.
+    pub fn with_auth(
+        mut self,
+        auth: Arc<spacestorage_handler_clickhouse::ClickHouseAuth>,
+    ) -> Self {
+        self.inner = self.inner.with_auth(auth);
+        self
+    }
+
+    pub(crate) fn wired_columnar(
+        &self,
+    ) -> Option<spacestorage_query::capability::SharedColumnarOps> {
+        self.inner
+            .columnar
+            .read()
+            .expect("columnar slot")
+            .clone()
     }
 
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {

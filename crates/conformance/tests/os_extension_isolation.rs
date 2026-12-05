@@ -79,12 +79,14 @@ fn registering_search_additions_leaves_the_baseline_byte_for_byte_unchanged() {
     assert!(baseline.get("search_index").is_none());
     assert!(baseline.get("document_index").is_none());
 
-    // `complete_product()` is base + 2 vector + 3 time-series + 2 search.
+    // `complete_product()` is base + 2 vector + 3 time-series + 2 search
+    // + 2 Cassandra (`025`: `cassandra_keyspace`/`cassandra_table` L3;
+    // `mergetree` already sits in the L0 baseline).
     let complete = TypeCatalog::complete_product();
-    assert_eq!(complete.len(), baseline_count + 7);
+    assert_eq!(complete.len(), baseline_count + 9);
     assert_eq!(
         complete.len(),
-        TypeCatalog::complete_product_base().len() + 7
+        TypeCatalog::complete_product_base().len() + 9
     );
     assert_eq!(dump(&complete).len(), complete.len());
 }

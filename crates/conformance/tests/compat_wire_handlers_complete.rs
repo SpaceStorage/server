@@ -39,6 +39,76 @@ fn assert_must_not_classified(protocol: ProtocolId, verb: &str) {
     );
 }
 
+/// T224: the amended `015` ceiling makes these MUST, so the classifier may not
+/// hand them back as `MustNot`.
+fn assert_must_classified(protocol: ProtocolId, verb: &str) {
+    assert!(
+        classify_outcome(HC, protocol, verb).is_must(),
+        "{protocol:?} {verb} should be Must under the amended ceiling"
+    );
+}
+
+/// T223: real ClickHouse answers a no-data statement (DDL/DML) over HTTP with
+/// `200`, an empty body and the `X-ClickHouse-Summary` header. The old `015`
+/// expectation was the legacy `Ok.` text; `025` T125 aligned the handler with
+/// the real shape, so this asserts the documented shape exactly while still
+/// proving that a MUST verb never answers `compat_must_not` or an exception.
+fn assert_clickhouse_no_data_ok(resp: &str, what: &str) {
+    let (head, body) = resp
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("{what}: no header terminator in {resp:?}"));
+    let head_lower = head.to_ascii_lowercase();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{what}: {resp}");
+    assert!(
+        head_lower.contains("content-length: 0"),
+        "{what}: the no-data reply has no body: {resp}"
+    );
+    assert!(
+        head_lower.contains("x-clickhouse-summary:"),
+        "{what}: missing X-ClickHouse-Summary: {resp}"
+    );
+    assert!(
+        body.is_empty(),
+        "{what}: expected an empty body, got {body:?}"
+    );
+    assert!(
+        !resp.contains("Ok."),
+        "{what}: the legacy `Ok.` text is not the ClickHouse contract: {resp}"
+    );
+    assert!(
+        !resp.contains("compat_must_not") && !resp.contains("CompatMustNot"),
+        "{what} is a MUST verb: {resp}"
+    );
+    assert!(
+        !resp.contains("Exception"),
+        "{what} is a MUST verb and must not raise: {resp}"
+    );
+}
+
+/// T224/T228: dictionary / materialized view / `Replicated*` engine statement
+/// are MUST but unbuilt, so the wire answer is `48 NOT_IMPLEMENTED` naming the
+/// construct — never `compat_must_not`, which would be a downgrade of a MUST.
+fn assert_clickhouse_not_implemented(resp: &str, construct: &str) {
+    let lowered = resp.to_ascii_lowercase();
+    assert!(
+        lowered.contains("code: 48"),
+        "{construct}: expected exception code 48 in {resp:?}"
+    );
+    assert!(
+        lowered.contains("not_implemented"),
+        "{construct}: expected the NOT_IMPLEMENTED name in {resp:?}"
+    );
+    assert!(
+        resp.to_ascii_uppercase()
+            .contains(&construct.to_ascii_uppercase()),
+        "{construct}: the refusal must name the construct: {resp:?}"
+    );
+    assert!(
+        !lowered.contains("compat_must_not"),
+        "{construct}: a MUST verb must not answer compat_must_not: {resp:?}"
+    );
+}
+
 // --- Cassandra native client (v4/v5) ---
 
 fn cass_startup_body() -> Vec<u8> {
@@ -597,6 +667,33 @@ async fn wire_elasticsearch_ingest_must_not() {
     );
 }
 
+/// Native `Exception` packet (id `2`, little-endian `i32` code, then the name
+/// and message strings): the same `48 NOT_IMPLEMENTED` refusal, asserted on the
+/// bytes the client actually receives.
+fn assert_native_clickhouse_not_implemented(resp: &str, construct: &str) {
+    let bytes = resp.as_bytes();
+    assert!(bytes.len() >= 5, "{construct}: short packet {resp:?}");
+    assert_eq!(bytes[0], 2, "{construct}: Exception packet id: {resp:?}");
+    assert_eq!(
+        i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]),
+        48,
+        "{construct}: exception code: {resp:?}"
+    );
+    assert!(
+        resp.contains("NOT_IMPLEMENTED"),
+        "{construct}: expected the NOT_IMPLEMENTED name in {resp:?}"
+    );
+    assert!(
+        resp.to_ascii_uppercase()
+            .contains(&construct.to_ascii_uppercase()),
+        "{construct}: the refusal must name the construct: {resp:?}"
+    );
+    assert!(
+        !resp.contains("compat_must_not"),
+        "{construct}: a MUST verb must not answer compat_must_not: {resp:?}"
+    );
+}
+
 // --- ClickHouse native + HTTP ---
 
 fn ch_write_var_uint(out: &mut Vec<u8>, mut x: u64) {
@@ -639,7 +736,13 @@ async fn ch_native_query(client: &mut tokio::io::DuplexStream, sql: &str) -> Str
 
 #[tokio::test]
 async fn wire_clickhouse_native_must_and_dictionary_must_not() {
-    assert_must_not_classified(ProtocolId::ClickHouse, "DICTIONARY");
+    // T224/T228: dictionaries, materialized views and the `Replicated*`
+    // engine statement are MUST under the amended ceiling and refuse at the
+    // handler with `48 NOT_IMPLEMENTED`; the synthetic `REPLICATION` protocol
+    // verb is the native/Keeper shape and stays MUST NOT.
+    assert_must_classified(ProtocolId::ClickHouse, "DICTIONARY");
+    assert_must_classified(ProtocolId::ClickHouse, "MATERIALIZED_VIEW");
+    assert_must_not_classified(ProtocolId::ClickHouse, "REPLICATION");
 
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
     let handler = ClickHouseNativeHandler::with_demo(cat);
@@ -660,34 +763,31 @@ async fn wire_clickhouse_native_must_and_dictionary_must_not() {
         "CREATE DICTIONARY d (id String) PRIMARY KEY id SOURCE(CLICKHOUSE()) LAYOUT(FLAT()) LIFETIME(0)",
     )
     .await;
-    assert!(
-        s.contains("compat_must_not") || s.contains("CompatMustNot") || s.contains("Code:"),
-        "dictionary must refuse: {s}"
-    );
+    assert_native_clickhouse_not_implemented(&s, "DICTIONARY");
     let s = ch_native_query(
         &mut client,
         "CREATE MATERIALIZED VIEW mv ENGINE = MergeTree() AS SELECT 1",
     )
     .await;
-    assert!(
-        s.contains("compat_must_not") || s.contains("CompatMustNot"),
-        "materialized view must refuse: {s}"
-    );
+    assert_native_clickhouse_not_implemented(&s, "MATERIALIZED VIEW");
     let s = ch_native_query(
         &mut client,
         "CREATE TABLE rep (id String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/rep', '1') ORDER BY id",
     )
     .await;
-    assert!(
-        s.contains("compat_must_not") || s.contains("CompatMustNot"),
-        "replicated engine must refuse: {s}"
-    );
+    assert_native_clickhouse_not_implemented(&s, "ReplicatedMergeTree");
     cancel.cancel();
 }
 
 #[tokio::test]
 async fn wire_clickhouse_http_must_and_dictionary_must_not() {
-    assert_must_not_classified(ProtocolId::ClickHouseHttp, "DICTIONARY");
+    // T224/T228: dictionaries, materialized views and the `Replicated*`
+    // engine statement left MUST-NOT with the `015` ceiling amendment; the
+    // synthetic `REPLICATION` protocol verb is the native/Keeper shape and
+    // stays MUST NOT.
+    assert_must_classified(ProtocolId::ClickHouseHttp, "DICTIONARY");
+    assert_must_classified(ProtocolId::ClickHouseHttp, "MATERIALIZED_VIEW");
+    assert_must_not_classified(ProtocolId::ClickHouseHttp, "REPLICATION");
 
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
     let handler = ClickHouseHttpHandler::with_demo(cat);
@@ -710,7 +810,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert!(resp.contains("200") && resp.contains("Ok."), "{resp}");
+    assert_clickhouse_no_data_ok(&resp, "CREATE TABLE");
 
     let ins = "INSERT INTO u VALUES ('1','y')";
     client
@@ -724,7 +824,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert!(resp.contains("Ok."), "{resp}");
+    assert_clickhouse_no_data_ok(&resp, "INSERT");
 
     let dict = "CREATE DICTIONARY d (id String) PRIMARY KEY id SOURCE(CLICKHOUSE()) LAYOUT(FLAT()) LIFETIME(0)";
     client
@@ -738,13 +838,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert!(
-        resp.contains("compat_must_not")
-            || resp.contains("CompatMustNot")
-            || resp.contains("Exception")
-            || resp.contains("400"),
-        "{resp}"
-    );
+    assert_clickhouse_not_implemented(&resp, "DICTIONARY");
 
     let mv = "CREATE MATERIALIZED VIEW mv ENGINE = MergeTree() AS SELECT 1";
     client
@@ -758,10 +852,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert!(
-        resp.contains("compat_must_not") || resp.contains("CompatMustNot"),
-        "CH HTTP materialized view: {resp}"
-    );
+    assert_clickhouse_not_implemented(&resp, "MATERIALIZED VIEW");
 
     let rep = "CREATE TABLE rep (id String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/rep', '1') ORDER BY id";
     client
@@ -775,10 +866,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert!(
-        resp.contains("compat_must_not") || resp.contains("CompatMustNot"),
-        "CH HTTP replicated: {resp}"
-    );
+    assert_clickhouse_not_implemented(&resp, "ReplicatedMergeTree");
     cancel.cancel();
 }
 

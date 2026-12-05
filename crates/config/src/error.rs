@@ -132,6 +132,9 @@ pub enum ErrorCode {
     RollupJobInvalid,
     /// An unrecognised `protocols.<block>` declaration (`023` FR-OS-009/FR-OS-010).
     UnknownProtocolBlock,
+    /// A `clickhouse { … }` value that would disable the engine or its triggers
+    /// (`025` T135).
+    ClickhouseDeclInvalid,
 }
 
 impl ErrorCode {
@@ -196,6 +199,7 @@ impl ErrorCode {
             Self::PrometheusRoutingIncomplete => "prometheus_routing_incomplete",
             Self::RollupJobInvalid => "rollup_job_invalid",
             Self::UnknownProtocolBlock => "unknown_protocol_block",
+            Self::ClickhouseDeclInvalid => "clickhouse_decl_invalid",
         }
     }
 }

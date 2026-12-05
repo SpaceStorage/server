@@ -290,6 +290,14 @@ pub fn domain_name(domain: ValueDomain) -> &'static str {
         ValueDomain::Null => "null",
         ValueDomain::Histogram => "histogram",
         ValueDomain::Vector { .. } => "vector",
+        ValueDomain::Int8 => "int8",
+        ValueDomain::Int16 => "int16",
+        ValueDomain::Uint8 => "uint8",
+        ValueDomain::Uint16 => "uint16",
+        ValueDomain::Uint32 => "uint32",
+        ValueDomain::Date => "date",
+        ValueDomain::DateTime => "datetime",
+        ValueDomain::FixedString { .. } => "fixed_string",
     }
 }
 
@@ -753,5 +761,23 @@ mod tests {
             .collect();
         assert_eq!(stored.len(), 1);
         assert!(stored[0].is_stale(), "{stored:?}");
+    }
+
+    /// T027: `domain_name` has an explicit arm for every additive columnar
+    /// domain, so a future domain cannot silently reuse a name.
+    #[test]
+    fn domain_name_covers_every_columnar_domain() {
+        assert_eq!(domain_name(ValueDomain::Int8), "int8");
+        assert_eq!(domain_name(ValueDomain::Int16), "int16");
+        assert_eq!(domain_name(ValueDomain::Uint8), "uint8");
+        assert_eq!(domain_name(ValueDomain::Uint16), "uint16");
+        assert_eq!(domain_name(ValueDomain::Uint32), "uint32");
+        assert_eq!(domain_name(ValueDomain::Date), "date");
+        assert_eq!(domain_name(ValueDomain::DateTime), "datetime");
+        assert_eq!(
+            domain_name(ValueDomain::FixedString { len: 8 }),
+            "fixed_string"
+        );
+        assert_eq!(domain_name(ValueDomain::Int64), "int64");
     }
 }

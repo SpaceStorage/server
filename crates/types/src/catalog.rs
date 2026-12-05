@@ -124,6 +124,16 @@ impl TypeCatalog {
         }
     }
 
+    /// Register the `025` columnar extension. Additive: `columnar_table` (L3) is
+    /// inserted and `mergetree` (L0) is reused, so a catalog that already carries
+    /// the time-series extension gains no duplicate and the first-binary
+    /// baseline is unchanged.
+    pub fn register_columnar_extension(&mut self) {
+        for descriptor in crate::columnar_inventory::columnar_descriptors() {
+            self.types.insert(descriptor.name.clone(), descriptor);
+        }
+    }
+
     /// A catalog containing only the 023 search descriptors, for callers that
     /// need the extension surface without the baseline (`023` T008).
     pub fn search_registry() -> Self {
@@ -229,6 +239,12 @@ impl ContainerCatalog {
             durable_create: None,
             write_interceptor: None,
         }
+    }
+
+    /// Register the `025` columnar extension on this catalog's type set.
+    /// Additive: `columnar_table` (L3) is inserted and `mergetree` (L0) reused.
+    pub fn register_columnar_extension(&mut self) {
+        self.types.register_columnar_extension();
     }
 
     /// A complete-product node: the extended type catalog plus the matching

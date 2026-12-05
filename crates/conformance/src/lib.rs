@@ -18,6 +18,10 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+/// `025` feature-matrix validation shared by the `ch-matrix` bin and the
+/// `ch_w0_matrix` conformance test.
+pub mod ch_matrix;
+
 /// Compile-time / status hint for the default build.
 pub const RELEASE_PROFILE: &str = "complete-product";
 

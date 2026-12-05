@@ -27,6 +27,7 @@
     {"id": "016", "kind": "spec", "role": "release-profile / conformance / ledger"},
     {"id": "017-023", "kind": "spec", "specs": ["017", "018", "019", "020", "021", "022", "023"], "role": "post-v1 protocol and engine features; same process, no second handler name"},
     {"id": "023-opensearch", "kind": "spec", "path": "specs/023-opensearch/", "role": "OpenSearch-compatible search: quickstart, capability matrix (143 rows), ledger Track 4"},
+    {"id": "025-clickhouse", "kind": "spec", "path": "specs/025-clickhouse-analytics/", "role": "ClickHouse-compatible analytics: chsql front end + columnar engine behind the one 005 planner; W0/W1 only, W2-W7 not started"},
     {"id": "spacestoraged", "kind": "crate"},
     {"id": "spacestorage", "kind": "crate"},
     {"id": "node", "kind": "crate"},
@@ -46,7 +47,12 @@
     {"id": "compat", "kind": "crate", "defer": true},
     {"id": "observability", "kind": "crate", "defer": false, "note": "slice 9 milestoned"},
     {"id": "search", "kind": "crate", "note": "023 engine: segments, shard store, query DSL, aggs, SQL/PPL, ingest, transforms, vector/TSDS projections"},
-    {"id": "handler-elasticsearch", "kind": "crate", "note": "one handler for the opensearch/elasticsearch alias"}
+    {"id": "handler-elasticsearch", "kind": "crate", "note": "one handler for the opensearch/elasticsearch alias"},
+    {"id": "chsql", "kind": "crate", "note": "025 front end: lexer/parser/sema/lowering to 005 IR; never executes or reads storage"},
+    {"id": "columnar", "kind": "crate", "note": "025 engine: parts, keys, manifest, merge, scans; reached through the 005 planner"},
+    {"id": "handler-clickhouse", "kind": "crate", "note": "ClickHouse native + HTTP wire only; delegates parsing, no execution path"},
+    {"id": "storage", "kind": "crate"},
+    {"id": "codec", "kind": "crate"}
   ],
   "edges": [
     {"from": "slice-1", "to": "slice-2", "kind": "implement-after"},
@@ -68,6 +74,13 @@
     {"from": "node", "to": "spacestoraged", "kind": "depends"},
     {"from": "search", "to": "handler-elasticsearch", "kind": "depends"},
     {"from": "handler-elasticsearch", "to": "node", "kind": "depends"},
+    {"from": "handler-clickhouse", "to": "chsql", "kind": "depends", "feature": "clickhouse"},
+    {"from": "chsql", "to": "query", "kind": "depends"},
+    {"from": "columnar", "to": "query", "kind": "depends"},
+    {"from": "columnar", "to": "storage", "kind": "depends"},
+    {"from": "columnar", "to": "codec", "kind": "depends"},
+    {"from": "columnar", "to": "types", "kind": "depends"},
+    {"from": "node", "to": "handler-clickhouse", "kind": "depends", "feature": "clickhouse"},
     {"from": "release-profile", "to": "conformance", "kind": "depends"},
     {"from": "conformance", "to": "milestones", "kind": "gates"},
     {"from": "constitution", "to": "specs", "kind": "supersedes"},
@@ -79,5 +92,12 @@
     ["002", "015-fb"],
     ["011", "012", "004"]
   ],
-  "gate_first_binary": "cargo test -p spacestorage-conformance"
+  "gate_first_binary": "cargo test -p spacestorage-conformance",
+  "gate_w1_clickhouse": "bash scripts/check-w1-gate.sh --full",
+  "clickhouse_feature_chain": "spacestoraged/clickhouse -> node/clickhouse -> handler-clickhouse/clickhouse -> optional chsql + columnar",
+  "invariants": [
+    "one planner: crates/query is the only planner and executor; chsql emits additive relational IR and never executes or reads storage",
+    "one durability path: columnar parts honour the 013 WAL/quorum contract, no second write path",
+    "no system.*/dictionary bypass: every 025 read is a plan through the shared planner (FR-CH-025-037, NFR-CH-011)"
+  ]
 }

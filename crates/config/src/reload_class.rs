@@ -126,6 +126,7 @@ mod tests {
             kafka_ingests: Vec::new(),
             namespaces: Vec::new(),
             protocols: crate::model::ProtocolsDecl::default(),
+            clickhouse: crate::model::ClickhouseDecl::default(),
         }
     }
 
