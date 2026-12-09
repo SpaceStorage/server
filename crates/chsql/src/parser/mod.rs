@@ -11,7 +11,8 @@ use crate::refusal::{ClickHouseError, NOT_IMPLEMENTED};
 use crate::token::{Keyword, Token, TokenKind};
 
 /// Parse exactly one W1 statement. A second non-empty statement is refused
-/// `48` naming "multi-statement batches" (W2 owns batches).
+/// `48` naming "multi-statement batches" (use [`parse_batch`] or
+/// [`split_statements`] for a script).
 pub fn parse(sql: &str) -> Result<Statement<StatementKind>, ClickHouseError> {
     let tokens = lex(sql)?;
     let mut segments: Vec<Vec<Token>> = split_segments(tokens)
@@ -39,6 +40,64 @@ pub fn parse(sql: &str) -> Result<Statement<StatementKind>, ClickHouseError> {
     let statement = parser.parse_statement()?;
     parser.expect_eof()?;
     Ok(statement)
+}
+
+/// Split a script on top-level `;`, returning each non-empty statement's source
+/// text. Parentheses protect a `;` inside a nested expression; comments are
+/// dropped and a comment-only segment is not a statement. The text is sliced
+/// from the original input by token spans, so it echoes exactly what the client
+/// sent (including quoting) for that statement only.
+pub fn split_statements(sql: &str) -> Result<Vec<String>, ClickHouseError> {
+    let tokens = lex(sql)?;
+    let mut out = Vec::new();
+    let mut current: Vec<Token> = Vec::new();
+    let mut depth = 0i32;
+    for token in tokens {
+        match token.kind {
+            TokenKind::Eof => break,
+            TokenKind::Semicolon if depth == 0 => push_segment(sql, &mut current, &mut out),
+            TokenKind::LParen => {
+                depth += 1;
+                current.push(token);
+            }
+            TokenKind::RParen => {
+                depth -= 1;
+                current.push(token);
+            }
+            _ => current.push(token),
+        }
+    }
+    push_segment(sql, &mut current, &mut out);
+    Ok(out)
+}
+
+fn push_segment(sql: &str, current: &mut Vec<Token>, out: &mut Vec<String>) {
+    let mut start = None;
+    let mut end = None;
+    for token in current.drain(..) {
+        if matches!(token.kind, TokenKind::Comment) {
+            continue;
+        }
+        start.get_or_insert(token.span.start as usize);
+        end = Some(token.span.end as usize);
+    }
+    if let (Some(start), Some(end)) = (start, end) {
+        out.push(sql[start..end].to_string());
+    }
+}
+
+/// Parse every statement of a multi-statement script. All statements are
+/// parsed before the caller executes any of them, so a syntax error in the last
+/// statement never leaves the first half executed (`FR-CH-023`).
+pub fn parse_batch(sql: &str) -> Result<Vec<Statement<StatementKind>>, ClickHouseError> {
+    let statements = split_statements(sql)?;
+    if statements.is_empty() {
+        return Err(ClickHouseError::syntax(
+            "empty statement",
+            crate::span::Span::new(0, sql.len()),
+        ));
+    }
+    statements.iter().map(|text| parse(text)).collect()
 }
 
 /// Split on top-level `;`. Parentheses protect a `;` inside a nested statement
@@ -79,6 +138,17 @@ pub(crate) struct Parser {
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
+        Self::from_tokens(tokens)
+    }
+
+    /// Build a cursor from a raw token stream, appending a terminating [`TokenKind::Eof`]
+    /// when the lexer did not already provide one. Used by standalone type-name
+    /// parsing (`CAST(x, 'UInt8')`), where the text is lexed independently.
+    pub(crate) fn from_tokens(mut tokens: Vec<Token>) -> Self {
+        if !matches!(tokens.last().map(|token| &token.kind), Some(TokenKind::Eof)) {
+            let span = tokens.last().map(|token| token.span).unwrap_or_default();
+            tokens.push(Token::new(TokenKind::Eof, span, ""));
+        }
         Self { tokens, pos: 0 }
     }
 
@@ -112,6 +182,16 @@ impl Parser {
 
     pub(crate) fn eat_kw(&mut self, keyword: Keyword) -> bool {
         if self.at_kw(keyword) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Case-insensitive word match that consumes the token.
+    pub(crate) fn eat_word(&mut self, word: &str) -> bool {
+        if self.at_word(word) {
             self.bump();
             true
         } else {
@@ -183,18 +263,51 @@ impl Parser {
         let first = self.peek().clone();
         if matches!(first.kind, TokenKind::Keyword(Keyword::Explain)) {
             let start = self.bump().span;
+            let kind = if self.at_word("AST") {
+                self.bump();
+                ExplainKind::Ast
+            } else if self.at_word("SYNTAX") {
+                self.bump();
+                ExplainKind::Syntax
+            } else if self.at_word("PLAN") {
+                self.bump();
+                ExplainKind::Plan
+            } else if self.at_word("PIPELINE") {
+                self.bump();
+                ExplainKind::Pipeline
+            } else if self.at_word("ESTIMATE") {
+                self.bump();
+                ExplainKind::Estimate
+            } else {
+                ExplainKind::Plan
+            };
             let inner = self.parse_statement()?;
             let span = start.join(inner.span);
             return Ok(Statement {
-                node: StatementKind::Explain(Box::new(inner)),
+                node: StatementKind::Explain {
+                    kind,
+                    statement: Box::new(inner),
+                },
                 span,
             });
         }
+        match first.word_upper().as_str() {
+            "SHOW" => return stmt::show(self),
+            "SYSTEM" => return stmt::system_statement(self),
+            "DESCRIBE" | "DESC" => return stmt::describe_table(self),
+            "EXISTS" => return stmt::exists(self),
+            "SET" => return stmt::set(self),
+            "ALTER" => return stmt::alter_table(self),
+            "TRUNCATE" => return stmt::truncate_table(self),
+            "RENAME" => return stmt::rename_table(self),
+            "EXCHANGE" => return stmt::exchange_tables(self),
+            _ => {}
+        }
         match first.kind {
-            TokenKind::Keyword(Keyword::Create) => stmt::create_table(self),
-            TokenKind::Keyword(Keyword::Drop) => stmt::drop_table(self),
+            TokenKind::Keyword(Keyword::Create) => stmt::create(self),
+            TokenKind::Keyword(Keyword::Drop) => stmt::drop_object(self),
             TokenKind::Keyword(Keyword::Insert) => stmt::insert(self),
-            TokenKind::Keyword(Keyword::Select) => {
+            TokenKind::Keyword(Keyword::Select) | TokenKind::Keyword(Keyword::With) => {
                 let select = stmt::select(self)?;
                 Ok(Statement {
                     span: select.span,
@@ -312,16 +425,9 @@ pub(crate) fn parse_literal(parser: &mut Parser) -> Result<Literal, ClickHouseEr
 /// projection/expression where the next word decides the statement's meaning.
 pub(crate) fn refuse_clause(parser: &Parser, word: &str) -> Option<ClickHouseError> {
     const CLAUSES: &[&str] = &[
-        "DISTINCT",
-        "GROUP",
-        "HAVING",
-        "JOIN",
-        "PREWHERE",
         "ARRAY",
         "FINAL",
         "SAMPLE",
-        "WITH",
-        "UNION",
         "OVER",
         "INTO",
         "QUALIFY",
@@ -332,12 +438,18 @@ pub(crate) fn refuse_clause(parser: &Parser, word: &str) -> Option<ClickHouseErr
         "ADD",
         "DROP",
         "PROJECTION",
+        "INTERSECT",
+        "EXCEPT",
     ];
     let upper = word.to_ascii_uppercase();
     if CLAUSES.iter().any(|clause| *clause == upper) {
         // `GROUP BY` is one clause to a reader; naming only `GROUP` reads as a
         // different keyword.
-        let named = if upper == "GROUP" { "GROUP BY" } else { &upper };
+        let named = match upper.as_str() {
+            "GROUP" => "GROUP BY",
+            "ARRAY" => "ARRAY JOIN",
+            _ => &upper,
+        };
         Some(ClickHouseError::not_implemented(
             format!("{named} clause"),
             parser.peek().span,

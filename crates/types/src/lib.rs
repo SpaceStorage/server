@@ -11,6 +11,7 @@ pub mod cdc;
 pub mod columnar_inventory;
 pub mod composition;
 pub mod cql;
+pub mod decimal;
 pub mod definition;
 pub mod descriptor;
 pub mod error;
@@ -21,6 +22,7 @@ pub mod search_inventory;
 pub mod timeseries_inventory;
 pub mod validate;
 pub mod vector_inventory;
+pub mod wide;
 
 pub use ack::{AckKind, WriteAck};
 pub use canonical::{
@@ -59,10 +61,16 @@ pub use l0::{
     HyperLogLog, L0_CREATABLE, L0_NOT_CREATABLE, L0Catalog, L0Container, L0ContainerSummary,
     L0CreateRequest, hll_hash64,
 };
+pub use decimal::{DecimalValue, MAX_DECIMAL_PRECISION, compare_decimal_text};
 pub use schema::{
-    ContainerSchema, Field, ScoreOrder, VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, ValueDomain,
+    AGGREGATE_STATE_CODEC_VERSION, AGGREGATE_STATE_FUNCTIONS, ContainerSchema,
+    DEFAULT_DYNAMIC_MAX_TYPES, DEFAULT_JSON_MAX_DYNAMIC_DEPTH, DEFAULT_JSON_MAX_DYNAMIC_PATHS,
+    DEFAULT_JSON_MAX_DYNAMIC_TYPES, DEFAULT_LOW_CARDINALITY_MAX_DICTIONARY, EnumEntry, EnumMapping,
+    Field, FixedTimeZone, MAX_COMPOSITE_TYPE_DEPTH, MAX_VARIANT_TYPES,
+    SIMPLE_AGGREGATE_FUNCTIONS, ScoreOrder, VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, ValueDomain,
     VectorDatatype, VectorMetric, validate_vector_field,
 };
+pub use wide::{Int256, Uint256};
 pub use search_inventory::{
     DOCUMENT_INDEX_OPERATIONS, DOCUMENT_INDEX_TYPE, SEARCH_INDEX_OPERATIONS, SEARCH_INDEX_TYPE,
     document_index_descriptor, search_descriptors, search_index_descriptor,

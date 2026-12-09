@@ -145,6 +145,19 @@ async fn insert(addr: std::net::SocketAddr, table: &str, id: u64) -> Reply {
     request(addr, &format!("INSERT INTO {table} VALUES ({id})")).await
 }
 
+/// `T258`: the mutation table carries a second column the `UPDATE` rewrites.
+async fn create_mutation_table(addr: std::net::SocketAddr, table: &str) -> Reply {
+    request(
+        addr,
+        &format!("CREATE TABLE {table} (id UInt64, v Int64) ENGINE = MergeTree() ORDER BY id"),
+    )
+    .await
+}
+
+async fn insert_mutation_row(addr: std::net::SocketAddr, table: &str, id: u64) -> Reply {
+    request(addr, &format!("INSERT INTO {table} VALUES ({id}, 0)")).await
+}
+
 async fn all_ids(addr: std::net::SocketAddr, table: &str) -> Reply {
     request(addr, &format!("SELECT id FROM {table} ORDER BY id")).await
 }
@@ -189,6 +202,32 @@ async fn durability_child_process() {
         println!("ACKED {id}");
     }
 
+    // `T258`: the mutation seams need rows a non-idempotent `UPDATE` can rewrite.
+    let mutation_seam = matches!(
+        seam.as_str(),
+        "s15_mutation_before_commit"
+            | "s16_mutation_after_commit_before_publish"
+            | "s17_mutation_after_publish_before_input_delete"
+    );
+    if mutation_seam {
+        let create = create_mutation_table(addr, "m").await;
+        assert_eq!(
+            create.status,
+            200,
+            "child CREATE m: {:?}",
+            String::from_utf8_lossy(&create.body)
+        );
+        for id in 1..=ACKED_ROWS {
+            let reply = insert_mutation_row(addr, "m", id).await;
+            assert_eq!(
+                reply.status,
+                200,
+                "child INSERT m {id}: {:?}",
+                String::from_utf8_lossy(&reply.body)
+            );
+        }
+    }
+
     // Arm exactly the named seam from this point on.
     // SAFETY: the child owns its copy of the variable and sets it once.
     unsafe { std::env::set_var("SPACESTORAGE_TEST_FAILPOINT", &seam) };
@@ -214,6 +253,12 @@ async fn durability_child_process() {
         // S13/S14 live on the DDL path.
         "s13_create_before_catalog" => create_table(addr, "u").await.status != 200,
         "s14_drop_before_catalog" => request(addr, "DROP TABLE t").await.status != 200,
+        // `T258`: S15–S17 live on the mutation path.
+        "s15_mutation_before_commit"
+        | "s16_mutation_after_commit_before_publish"
+        | "s17_mutation_after_publish_before_input_delete" => {
+            request(addr, "ALTER TABLE m UPDATE v = v + 1").await.status != 200
+        }
         other => panic!("unknown seam [{other}]"),
     };
 
@@ -429,6 +474,84 @@ async fn seam_s14_drop_before_catalog() {
     let _ = server.task.await;
 }
 
+/// `T258`: parse the `SELECT id, v` TSV body into `(id, v)` pairs.
+fn parse_pairs(body: &[u8]) -> Vec<(u64, i64)> {
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let id = fields.next().expect("id").trim().parse().expect("TSV id");
+            let v = fields.next().expect("v").trim().parse().expect("TSV v");
+            (id, v)
+        })
+        .collect()
+}
+
+/// `T258`: a non-idempotent `UPDATE v = v + 1` is applied exactly once across a
+/// crash at any mutation seam, and `system.mutations` reports the command done
+/// with no target left.
+async fn assert_mutation_exactly_once(seam: &str) {
+    let (_engine, server, _root) = run_case(seam).await;
+    let reply = request(server.addr, "SELECT id, v FROM m ORDER BY id").await;
+    assert_eq!(
+        reply.status,
+        200,
+        "child [{seam}] mutation table is not served after recovery: {:?}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let rows = parse_pairs(&reply.body);
+    assert_eq!(rows.len(), ACKED_ROWS as usize, "child [{seam}]: {rows:?}");
+    for (id, v) in &rows {
+        assert!(
+            (1..=ACKED_ROWS).contains(id),
+            "child [{seam}] invented row {id}"
+        );
+        assert_eq!(
+            *v, 1,
+            "child [{seam}] row {id} was mutated more than once: {rows:?}"
+        );
+    }
+
+    let mutations = request(
+        server.addr,
+        "SELECT is_done, parts_to_do FROM system.mutations WHERE table = 'm'",
+    )
+    .await;
+    assert_eq!(mutations.status, 200, "child [{seam}]: {:?}", mutations.body);
+    let body_text = String::from_utf8_lossy(&mutations.body).to_string();
+    let lines: Vec<&str> = body_text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(lines.len(), 1, "child [{seam}] mutation rows: {lines:?}");
+    assert_eq!(
+        lines[0], "1\t0",
+        "child [{seam}] mutation must be done with no target left"
+    );
+
+    server.cancel.cancel();
+    let _ = server.task.await;
+}
+
+/// `T258`: crash before the part-completion record.
+#[tokio::test]
+async fn seam_s15_mutation_before_commit() {
+    assert_mutation_exactly_once("s15_mutation_before_commit").await;
+}
+
+/// `T258`: crash after the record, before the manifest publish.
+#[tokio::test]
+async fn seam_s16_mutation_after_commit_before_publish() {
+    assert_mutation_exactly_once("s16_mutation_after_commit_before_publish").await;
+}
+
+/// `T258`: crash after the publish, before the input delete.
+#[tokio::test]
+async fn seam_s17_mutation_after_publish_before_input_delete() {
+    assert_mutation_exactly_once("s17_mutation_after_publish_before_input_delete").await;
+}
+
 /// T069 also pins the seam vocabulary itself, so a renamed seam cannot silently
 /// disappear from the matrix.
 #[test]
@@ -450,8 +573,11 @@ fn every_seam_has_a_case() {
         site::S12_AFTER_PUBLISH_BEFORE_INPUT_DELETE,
         site::S13_CREATE_BEFORE_CATALOG,
         site::S14_DROP_BEFORE_CATALOG,
+        site::S15_MUTATION_BEFORE_COMMIT,
+        site::S16_MUTATION_AFTER_COMMIT_BEFORE_PUBLISH,
+        site::S17_MUTATION_AFTER_PUBLISH_BEFORE_INPUT_DELETE,
     ];
-    assert_eq!(seams.len(), 15);
+    assert_eq!(seams.len(), 18);
     let source = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ch_core_durability.rs"),
     )

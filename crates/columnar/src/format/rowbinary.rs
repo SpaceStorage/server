@@ -28,7 +28,7 @@ where
             }
             for (position, column) in batch.columns.iter().enumerate() {
                 scratch.clear();
-                encode_wire_value(column.domain, &decoded[position][row], &mut scratch)?;
+                encode_wire_value(column.domain.clone(), &decoded[position][row], &mut scratch)?;
                 out.push(&scratch)?;
             }
         }
@@ -67,18 +67,18 @@ mod tests {
         let mut columns = Vec::new();
         let mut schema = Vec::new();
         let mut expected = Vec::new();
-        for (ordinal, domain) in domains.iter().copied().enumerate() {
-            let values = sample(domain);
+        for (ordinal, domain) in domains.iter().cloned().enumerate() {
+            let values = sample(domain.clone());
             expected.push(values.clone());
             columns.push(EncodedColumn {
                 ordinal: ordinal as u16,
-                domain,
-                plain: crate::plain::encode_column(domain, &values).unwrap(),
+                domain: domain.clone(),
+                plain: crate::plain::encode_column(domain.clone(), &values).unwrap(),
                 nulls: None,
             });
             schema.push(ColumnMeta {
                 name: format!("c{ordinal}"),
-                domain,
+                domain: domain.clone(),
                 nullable: false,
             });
         }
@@ -96,7 +96,7 @@ mod tests {
         // Decode row-major with an independent cursor.
         let mut cursor = 0usize;
         for row in 0..2 {
-            for (ordinal, domain) in domains.iter().copied().enumerate() {
+            for (ordinal, domain) in domains.iter().cloned().enumerate() {
                 let value = read_value(&bytes, &mut cursor, domain);
                 assert_eq!(&value, &expected[ordinal][row], "row {row} ordinal {ordinal}");
             }

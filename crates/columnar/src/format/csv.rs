@@ -30,7 +30,7 @@ where
                 if position > 0 {
                     out.push_byte(b',')?;
                 }
-                let field = field_bytes(column.domain, &decoded[position][row])?;
+                let field = field_bytes(column.domain.clone(), &decoded[position][row])?;
                 write_field(&field, out)?;
             }
             out.push_byte(b'\n')?;
@@ -81,15 +81,15 @@ mod tests {
         ColumnarResult {
             schema: vec![ColumnMeta {
                 name: "v".into(),
-                domain,
+                domain: domain.clone(),
                 nullable: false,
             }],
             batches: vec![ColumnBatch {
                 rows,
                 columns: vec![EncodedColumn {
                     ordinal: 0,
-                    domain,
-                    plain: crate::plain::encode_column(domain, &values).unwrap(),
+                    domain: domain.clone(),
+                    plain: crate::plain::encode_column(domain.clone(), &values).unwrap(),
                     nulls: None,
                 }],
             }],

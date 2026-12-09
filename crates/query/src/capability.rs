@@ -193,6 +193,32 @@ pub trait ColumnarCatalog: Send + Sync {
     ) -> Result<ColumnarTableInfo, ExecError> {
         self.table_info(namespace, database, table)
     }
+
+    /// Resolve a cluster name through the node's live topology source
+    /// (`FR-CH-101/134`). The default refuses by name, so a node that was never
+    /// wired to a control plane cannot silently accept a cluster.
+    fn cluster_topology(
+        &self,
+        cluster: &str,
+    ) -> Result<crate::distributed::ClusterTopology, ExecError> {
+        Err(crate::distributed::unknown_cluster(cluster))
+    }
+
+    /// `025` W4 `FR-CH-104/154`: validate a `ReplicatedMergeTree(path, replica)`
+    /// declaration against the live control-plane groups and membership. The
+    /// default refuses by name.
+    fn replication_plan(
+        &self,
+        _path: &str,
+        _replica: &str,
+        _database: &str,
+        _table: &str,
+    ) -> Result<crate::distributed::ReplicationTarget, ExecError> {
+        Err(crate::distributed::replication_refusal(
+            "replication_unavailable",
+            "this node has no control-plane replication registry",
+        ))
+    }
 }
 
 /// Which statement shapes a columnar engine can answer.
@@ -208,6 +234,19 @@ pub trait ColumnarOps: ColumnarCapability {
 
     /// The one node-wide budget the merge scheduler and every statement share.
     fn admission(&self) -> &AdmissionController;
+
+    /// Cancel one live statement by the `query_id` its own `system.processes`
+    /// row advertises (`025` W6 `FR-CH-230`). Returns `false` when no live
+    /// statement has that id, so a caller reports a named miss.
+    ///
+    /// Cancellation only flips that statement's [`CancelToken`]; the caller is
+    /// responsible for deciding *whether* the request may address the id (the
+    /// console resolves the live row inside the caller's own tenant and login
+    /// through `system.processes` before asking). The default implementation
+    /// has no live registry and refuses by returning `false`.
+    fn cancel_process(&self, _query_id: &str) -> bool {
+        false
+    }
 }
 
 /// Shared handle to a wired columnar engine.
@@ -384,6 +423,9 @@ mod tests {
                 },
                 projection: Vec::new(),
                 alias: None,
+                final_state: false,
+                predicates: Vec::new(),
+                sample: None,
             }),
             read_consistency: ReadConsistency::Local,
             settings: Default::default(),
@@ -445,6 +487,7 @@ mod tests {
                     nullable: false,
                     default: None,
                     comment: None,
+                    codec: None,
                 }],
                 order_by: vec!["a".into()],
                 primary_key: Vec::new(),
@@ -453,6 +496,7 @@ mod tests {
                 index_granularity: 8192,
                 settings: Default::default(),
                 create_query: String::new(),
+                sample_by: None,
                 source: crate::columnar_ir::TableSource::User {
                     database: "default".into(),
                     table: table.into(),
@@ -583,6 +627,7 @@ mod tests {
         // A DDL plan is not in `FakeOps::supports`, so it refuses by type/op.
         let ddl = RelationalPlan {
             root: RelationalNode::Ddl(crate::relational::DdlNode {
+                on_cluster: None,
                 op: crate::relational::DdlOp::Drop {
                     database: None,
                     table: "t".into(),

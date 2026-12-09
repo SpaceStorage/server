@@ -43,7 +43,7 @@ const SUITES: &[Suite] = &[
             ("_smoke_boot.rs", 0x3695_f134_7661_3074),
             ("first_binary.rs", 0x55b7_dd52_1373_50c4),
             ("compat_handlers_complete.rs", 0x522a_aadd_b281_1461),
-            ("compat_wire_handlers_complete.rs", 0x3eed_da42_73e0_a9de),
+            ("compat_wire_handlers_complete.rs", 0xd3cb_fa1c_5322_0312),
         ],
     },
     Suite {

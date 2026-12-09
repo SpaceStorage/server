@@ -14,6 +14,7 @@ pub mod raft_net;
 pub mod raft_store;
 pub mod read;
 pub mod restore;
+pub mod topology;
 
 // In-process Raft group + ControlPlane live in this module file below.
 
@@ -47,10 +48,14 @@ pub use crate::openraft_adapter::{
     start_raft, start_raft_peered, start_raft_peered_with_secret, wait_for_leader, ControlRaft,
     PeerNetworkFactory, PeerRaftRegistry, RegistryRaftHandler, OPENRAFT_ACTIVE_PIN,
 };
-pub use crate::cluster::{ClusterOp, ClusterState, DriveInventory, MemoryInventory};
+pub use crate::cluster::{
+    ClusterOp, ClusterReplicaRecord, ClusterShardRecord, ClusterState, ClusterTopologyRecord,
+    DriveInventory, MemoryInventory, ReplicationGroupMemberRecord, ReplicationGroupRecord,
+};
 pub use crate::election_metrics::record_election;
 pub use crate::lease::LeadershipLease;
 pub use crate::raft_store::RAFT_FORMAT_VERSION;
+pub use crate::topology::ControlPlaneTopology;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RaftRole {
@@ -526,6 +531,71 @@ impl ControlPlane {
                 })
                 .collect(),
         }
+    }
+
+    /// Publish one replica's applied part set and position (`025` W4
+    /// `FR-CH-143/144/150`). Validation happens against the applied snapshot
+    /// before the append, so a stale epoch, a foreign node claiming the replica,
+    /// or a different identity for an existing part name never reaches the log.
+    pub async fn publish_replica_parts(
+        &self,
+        group: &str,
+        replica: &str,
+        node_id: Uuid,
+        epoch: u64,
+        applied_position: u64,
+        parts: Vec<spacestorage_query::distributed::ReplicatedPart>,
+    ) -> Result<u64> {
+        {
+            let state = self.apply.lock().cluster.clone();
+            let record = state.replication_groups.get(group).ok_or_else(|| {
+                ControlPlaneError::Msg(format!("unknown replication group {group}"))
+            })?;
+            let member = record
+                .members
+                .iter()
+                .find(|member| member.replica == replica)
+                .ok_or_else(|| ControlPlaneError::ReplicaIdentityConflict {
+                    group: group.to_string(),
+                    replica: replica.to_string(),
+                })?;
+            if member.node_id != node_id {
+                return Err(ControlPlaneError::ReplicaIdentityConflict {
+                    group: group.to_string(),
+                    replica: replica.to_string(),
+                });
+            }
+            if member.epoch != epoch {
+                return Err(ControlPlaneError::StaleEpoch {
+                    have: epoch,
+                    need: member.epoch,
+                });
+            }
+            for part in &parts {
+                if let Some(existing) = member
+                    .parts
+                    .iter()
+                    .find(|existing| existing.part_name == part.part_name)
+                {
+                    if existing != part {
+                        return Err(ControlPlaneError::ReplicaPartConflict {
+                            group: group.to_string(),
+                            replica: replica.to_string(),
+                            part_name: part.part_name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        self.append_cluster(ClusterOp::PublishReplicaParts {
+            group: group.to_string(),
+            replica: replica.to_string(),
+            node_id,
+            epoch,
+            applied_position,
+            parts,
+        })
+        .await
     }
 
     pub async fn append_cluster(&self, op: ClusterOp) -> Result<u64> {

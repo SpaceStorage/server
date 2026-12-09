@@ -217,9 +217,8 @@ impl HttpClient {
         // HEAD replies carry a resource `Content-Length` but no body; 204/304 and
         // 1xx interim responses are likewise body-less. Reading a body here would
         // block on a keep-alive socket that never sends one.
-        let bodyless = method.eq_ignore_ascii_case("HEAD")
-            || status < 200
-            || matches!(status, 204 | 304);
+        let bodyless =
+            method.eq_ignore_ascii_case("HEAD") || status < 200 || matches!(status, 204 | 304);
         if !bodyless {
             while self.buf.len() < end + content_len {
                 if !self.fill().await {
@@ -411,9 +410,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn md5_hex(data: &[u8]) -> String {
@@ -422,8 +419,7 @@ fn md5_hex(data: &[u8]) -> String {
 }
 
 fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;

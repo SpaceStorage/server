@@ -45,6 +45,7 @@ fn access_denied(message: impl Into<String>) -> WireException {
 pub fn clickhouse_name(code: u32) -> &'static str {
     match code {
         36 => "BAD_ARGUMENTS",
+        27 => "CANNOT_PARSE_INPUT_ASSERTION_FAILED",
         46 => "UNKNOWN_FUNCTION",
         47 => "UNKNOWN_IDENTIFIER",
         48 => "NOT_IMPLEMENTED",
@@ -98,6 +99,10 @@ pub enum ClickHouseReply {
     },
     /// A named ClickHouse exception with the wire code, used by the CH path.
     Exception(WireException),
+    /// A multi-statement batch (`FR-CH-023`). Statements execute in order; the
+    /// vector stops at the first failed statement, whose reply is the last
+    /// element. Each element still carries its own result/error framing.
+    Batch(Vec<ClickHouseReply>),
 }
 
 pub struct SessionState {
@@ -139,6 +144,13 @@ pub struct SessionState {
     /// `select_sequential_consistency` query parameter. A statement-level
     /// `SETTINGS` value wins over it; `None` keeps the statement default.
     pub read_consistency: Option<spacestorage_query::columnar_ir::ReadConsistency>,
+    /// Session-scoped settings (`FR-CH-019`). Seeded with the documented
+    /// defaults and updated by `SET`; a statement `SETTINGS` value wins over it.
+    pub settings: std::collections::BTreeMap<String, String>,
+    /// Query-parameter values (`FR-CH-021`), keyed without the `param_` prefix.
+    /// The HTTP transport fills them per request; native fills them from the
+    /// parameter packet.
+    pub parameters: std::collections::BTreeMap<String, String>,
 }
 
 impl SessionState {
@@ -164,6 +176,10 @@ impl SessionState {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            // Empty means "documented defaults": `system.settings` reports
+            // `changed = 0` until `SET` stores an override.
+            settings: Default::default(),
+            parameters: Default::default(),
         }
     }
 
@@ -215,6 +231,8 @@ impl SessionState {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            settings: Default::default(),
+            parameters: Default::default(),
         }
     }
 
@@ -344,20 +362,36 @@ impl SessionState {
         database: &str,
         write: bool,
     ) -> Result<(), WireException> {
+        self.authorize_columnar_as(self.principal.as_deref(), database, write)
+    }
+
+    /// `T192`/`T193`: authorize one read/write as an explicit principal. A
+    /// view's definer body runs under the definer here, never under the
+    /// caller's grants; the definer must still be bound to the addressed
+    /// namespace or the read is `497`.
+    pub fn authorize_columnar_as(
+        &self,
+        principal: Option<&str>,
+        database: &str,
+        write: bool,
+    ) -> Result<(), WireException> {
         let Some(auth) = self.auth.as_ref() else {
             // No identity store is wired: the documented demo path.
             return Ok(());
         };
-        let Some(login) = self.principal.as_deref() else {
+        let Some(login) = principal else {
             return Err(access_denied("no authenticated principal"));
         };
         if login == "admin" {
             return Ok(());
         }
-        let bound = self
-            .principal_namespace
-            .as_deref()
-            .or_else(|| auth.namespace_of(login));
+        let bound = if Some(login) == self.principal.as_deref() {
+            self.principal_namespace
+                .as_deref()
+                .or_else(|| auth.namespace_of(login))
+        } else {
+            auth.namespace_of(login)
+        };
         match bound {
             Some(namespace) if namespace == database => {}
             _ => {
@@ -636,6 +670,8 @@ mod tests {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            settings: Default::default(),
+            parameters: Default::default(),
         };
         match dispatch(&mut s, "SELECT", &["t"]) {
             ClickHouseReply::Error { message, .. } => {
@@ -667,6 +703,8 @@ mod tests {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            settings: Default::default(),
+            parameters: Default::default(),
         }
     }
 
@@ -823,6 +861,9 @@ mod tests {
                 },
                 projection: Vec::new(),
                 alias: None,
+                final_state: false,
+                predicates: Vec::new(),
+                sample: None,
             }),
             read_consistency: ReadConsistency::Local,
             settings: Default::default(),

@@ -82,8 +82,8 @@ mod tests {
     use super::*;
 
     fn roundtrip(domain: ValueDomain, value: LiteralValue) {
-        let encoded = encode_key(domain, &value).expect("domain has a key");
-        let decoded = decode_key(domain, &encoded).expect("decodes");
+        let encoded = encode_key(domain.clone(), &value).expect("domain has a key");
+        let decoded = decode_key(domain.clone(), &encoded).expect("decodes");
         assert_eq!(decoded, value, "{domain:?}");
     }
 
@@ -93,13 +93,13 @@ mod tests {
         fn sorted(domain: ValueDomain, values: Vec<LiteralValue>) {
             let mut encoded: Vec<Vec<u8>> = values
                 .iter()
-                .map(|value| encode_key(domain, value).unwrap())
+                .map(|value| encode_key(domain.clone(), value).unwrap())
                 .collect();
             let original = encoded.clone();
             encoded.sort();
             assert_eq!(encoded, original, "{domain:?}");
             for value in values {
-                roundtrip(domain, value);
+                roundtrip(domain.clone(), value);
             }
         }
 

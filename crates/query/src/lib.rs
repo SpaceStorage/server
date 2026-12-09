@@ -10,10 +10,17 @@ pub mod admission;
 pub mod cancel;
 pub mod capability;
 pub mod catalog_exec;
+pub mod clickhouse_settings;
+pub mod codecs;
+pub mod coerce;
 pub mod columnar_ir;
+pub mod dictionary;
+pub mod distributed;
 pub mod engine;
 pub mod error;
+pub mod functions;
 pub mod local;
+pub mod optimizer;
 pub mod options;
 pub mod planner;
 pub mod rank;
@@ -41,6 +48,7 @@ pub use engine::{PlannerEngine, QueryEngine, lower_sql};
 pub use error::{ExecError, PartUnavailable};
 pub use local::LocalEngine;
 pub use options::{Concurrency, IsolationLevel, QueryOptions, Sourced};
+pub use optimizer::{optimize, OptimizationReport, Rule, ScanStat};
 pub use planner::{
     EngineKind, LogicalPlan, PhysicalPlan, Task, TimeSeriesPrune, VectorOpMeta, prune_partitions,
     timeseries_engine_kind, vector_op_meta,

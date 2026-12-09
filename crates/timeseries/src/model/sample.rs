@@ -261,12 +261,12 @@ impl SampleValue {
     /// Validate this value against the declared domain, naming the field and the
     /// constraint (`003` FR-043).
     pub fn validate(&self, field: &str, domain: ValueDomain) -> Result<(), TimeseriesError> {
-        if self.fits_domain(domain) {
+        if self.fits_domain(domain.clone()) {
             Ok(())
         } else {
             Err(TimeseriesError::ValueDomainMismatch {
                 field: field.to_string(),
-                domain: domain_name(domain).to_string(),
+                domain: domain_name(domain.clone()).to_string(),
                 value_kind: self.kind().to_string(),
             })
         }
@@ -298,6 +298,31 @@ pub fn domain_name(domain: ValueDomain) -> &'static str {
         ValueDomain::Date => "date",
         ValueDomain::DateTime => "datetime",
         ValueDomain::FixedString { .. } => "fixed_string",
+        ValueDomain::Int128 => "int128",
+        ValueDomain::Int256 => "int256",
+        ValueDomain::Uint128 => "uint128",
+        ValueDomain::Uint256 => "uint256",
+        ValueDomain::Date32 => "date32",
+        ValueDomain::DateTime64 { .. } => "datetime64",
+        ValueDomain::Decimal { .. } => "decimal",
+        ValueDomain::Enum8 { .. } => "enum8",
+        ValueDomain::Enum16 { .. } => "enum16",
+        ValueDomain::Ipv4 => "ipv4",
+        ValueDomain::Ipv6 => "ipv6",
+        ValueDomain::Point => "point",
+        ValueDomain::Ring => "ring",
+        ValueDomain::Polygon => "polygon",
+        ValueDomain::MultiPolygon => "multipolygon",
+        ValueDomain::Nullable { .. } => "nullable",
+        ValueDomain::LowCardinality { .. } => "low_cardinality",
+        ValueDomain::Array { .. } => "array",
+        ValueDomain::Tuple { .. } => "tuple",
+        ValueDomain::Map { .. } => "map",
+        ValueDomain::Json { .. } => "json",
+        ValueDomain::Variant { .. } => "variant",
+        ValueDomain::Dynamic { .. } => "dynamic",
+        ValueDomain::AggregateFunction { .. } => "aggregate_function",
+        ValueDomain::SimpleAggregateFunction { .. } => "simple_aggregate_function",
     }
 }
 
@@ -481,7 +506,7 @@ mod tests {
             (SampleValue::Stale, ValueDomain::Float64),
         ] {
             assert!(
-                value.fits_domain(domain),
+                value.fits_domain(domain.clone()),
                 "{:?} should fit {domain:?}",
                 value
             );
@@ -654,7 +679,7 @@ mod tests {
             ValueDomain::Bool,
             ValueDomain::Utf8,
         ] {
-            assert!(!SampleValue::Stale.fits_domain(domain), "{domain:?}");
+            assert!(!SampleValue::Stale.fits_domain(domain.clone()), "{domain:?}");
         }
     }
 

@@ -76,6 +76,12 @@ pub struct ReplayOutcome {
     pub created: Option<CreateTable>,
     pub dropped_lsn: Option<u64>,
     pub pending_merges: Vec<MergeCommit>,
+    /// `T155`: durable mutation commands, oldest first.
+    pub mutations: Vec<crate::wal::MutationCommand>,
+    /// `T155`: part-level completion records, in replay order.
+    pub mutation_parts: Vec<crate::wal::MutationPart>,
+    /// `T171`: the latest durable schema change for this table, if any.
+    pub latest_schema: Option<crate::wal::AlterSchema>,
     pub watermark: Watermark,
     pub skipped_below_watermark: u64,
     pub version_mismatch: Option<String>,
@@ -91,8 +97,27 @@ pub fn replay(
     manifest: Option<&ManifestFile>,
     records: &[Ccp1Record],
 ) -> ReplayOutcome {
+    replay_with_partitions(table_id, manifest, records, &BTreeMap::new())
+}
+
+/// Like [`replay`], but honors a per-partition replay watermark.
+///
+/// A committed partition operation (`MOVE`/`DETACH`/`ATTACH`/`REPLACE`/`FETCH`)
+/// records the `lsn` at which it changed a partition. Insert blocks for that
+/// partition with `lsn <= watermark` are already represented by the committed
+/// part set (or deliberately removed), so replay must not resurrect them even
+/// when the table-global watermark falls back to the highest remaining part.
+pub fn replay_with_partitions(
+    table_id: Uuid,
+    manifest: Option<&ManifestFile>,
+    records: &[Ccp1Record],
+    partition_watermarks: &BTreeMap<String, u64>,
+) -> ReplayOutcome {
     let watermark = effective_watermark(manifest);
-    let mut ordered: Vec<&Ccp1Record> = records.iter().filter(|rec| rec.table_id == table_id).collect();
+    let mut ordered: Vec<&Ccp1Record> = records
+        .iter()
+        .filter(|rec| rec.touched_table_ids().contains(&table_id))
+        .collect();
     ordered.sort_by_key(|rec| rec.lsn);
 
     let mut blocks: BTreeMap<u64, MemBlock> = BTreeMap::new();
@@ -101,12 +126,17 @@ pub fn replay(
     let mut created = None;
     let mut dropped_lsn: Option<u64> = None;
     let mut pending_merges = Vec::new();
+    let mut mutations = Vec::new();
+    let mut mutation_parts = Vec::new();
+    let mut latest_schema = None;
     let mut skipped_below_watermark = 0u64;
 
     for rec in ordered {
         match &rec.body {
             Ccp1Body::CreateTable(create) => {
-                if dropped_lsn.is_none() && created.is_none() {
+                // `CREATE OR REPLACE VIEW` keeps the `table_id` and appends a new
+                // descriptor: the last durable definition wins.
+                if dropped_lsn.is_none() {
                     created = Some(create.clone());
                 }
             }
@@ -118,59 +148,64 @@ pub fn replay(
                 kept_lsn.clear();
             }
             Ccp1Body::InsertBlock(insert) => {
-                if let Some(dropped) = dropped_lsn {
-                    if rec.lsn > dropped {
-                        // An insert for the old table_id after the tombstone is
-                        // never visible.
-                        continue;
-                    }
+                replay_insert_block(
+                    table_id,
+                    rec.lsn,
+                    insert,
+                    dropped_lsn,
+                    watermark.value,
+                    partition_watermarks,
+                    &mut blocks,
+                    &mut kept_lsn,
+                    &mut quarantined,
+                    &mut skipped_below_watermark,
+                );
+            }
+            Ccp1Body::InsertTransaction(transaction) => {
+                if rec.table_id == table_id {
+                    replay_insert_block(
+                        table_id,
+                        rec.lsn,
+                        &transaction.source,
+                        dropped_lsn,
+                        watermark.value,
+                        partition_watermarks,
+                        &mut blocks,
+                        &mut kept_lsn,
+                        &mut quarantined,
+                        &mut skipped_below_watermark,
+                    );
                 }
-                if rec.lsn <= watermark.value {
-                    skipped_below_watermark += 1;
-                    continue;
-                }
-                match kept_lsn.get(&insert.block_seq).copied() {
-                    Some(lower) if lower <= rec.lsn => {
-                        if lower == rec.lsn {
-                            // Same record seen twice: idempotent, not an error.
-                            continue;
-                        }
-                        quarantined.push(ReplayQuarantine {
-                            lsn: rec.lsn,
-                            block_seq: Some(insert.block_seq),
-                            reason: format!(
-                                "duplicate block_seq={} keeps lower lsn={lower}, drop lsn={}",
-                                insert.block_seq, rec.lsn
-                            ),
-                        });
-                    }
-                    Some(_) => {
-                        // A lower lsn arrived later: it wins and the higher one
-                        // is no longer represented.
-                        quarantined.push(ReplayQuarantine {
-                            lsn: kept_lsn[&insert.block_seq],
-                            block_seq: Some(insert.block_seq),
-                            reason: format!(
-                                "duplicate block_seq={} replaced by lower lsn={}",
-                                insert.block_seq, rec.lsn
-                            ),
-                        });
-                        kept_lsn.insert(insert.block_seq, rec.lsn);
-                        blocks.insert(
-                            insert.block_seq,
-                            MemBlock::from_insert(table_id, rec.lsn, insert),
-                        );
-                    }
-                    None => {
-                        kept_lsn.insert(insert.block_seq, rec.lsn);
-                        blocks.insert(
-                            insert.block_seq,
-                            MemBlock::from_insert(table_id, rec.lsn, insert),
-                        );
-                    }
+                for derived in transaction
+                    .derived
+                    .iter()
+                    .filter(|derived| derived.table_id == table_id)
+                {
+                    replay_insert_block(
+                        table_id,
+                        rec.lsn,
+                        &derived.block,
+                        dropped_lsn,
+                        watermark.value,
+                        partition_watermarks,
+                        &mut blocks,
+                        &mut kept_lsn,
+                        &mut quarantined,
+                        &mut skipped_below_watermark,
+                    );
                 }
             }
             Ccp1Body::MergeCommit(commit) => pending_merges.push(commit.clone()),
+            Ccp1Body::MutationCommand(command) => mutations.push(command.clone()),
+            Ccp1Body::MutationPart(part) => mutation_parts.push(part.clone()),
+            Ccp1Body::AlterSchema(change) => {
+                if dropped_lsn.is_none() {
+                    latest_schema = Some(change.clone());
+                }
+            }
+            // Renames and partition operations are reconciled by the boot pass
+            // (`recover`), not by per-table row replay.
+            Ccp1Body::RenameTables(_) | Ccp1Body::PartitionOp(_) => {}
         }
     }
 
@@ -181,9 +216,90 @@ pub fn replay(
         created,
         dropped_lsn,
         pending_merges,
+        mutations,
+        mutation_parts,
+        latest_schema,
         watermark,
         skipped_below_watermark,
         version_mismatch: None,
+    }
+}
+
+/// Replay one durable insert block for `table_id`. Shared by a plain
+/// `InsertBlock` record and by the source/derived blocks of an
+/// [`crate::wal::InsertTransaction`], so both paths deduplicate identically.
+#[allow(clippy::too_many_arguments)]
+fn replay_insert_block(
+    table_id: Uuid,
+    lsn: u64,
+    insert: &crate::wal::InsertBlock,
+    dropped_lsn: Option<u64>,
+    watermark: u64,
+    partition_watermarks: &BTreeMap<String, u64>,
+    blocks: &mut BTreeMap<u64, MemBlock>,
+    kept_lsn: &mut BTreeMap<u64, u64>,
+    quarantined: &mut Vec<ReplayQuarantine>,
+    skipped_below_watermark: &mut u64,
+) {
+    if let Some(dropped) = dropped_lsn {
+        if lsn > dropped {
+            // An insert for the old table_id after the tombstone is never
+            // visible.
+            return;
+        }
+    }
+    if lsn <= watermark {
+        *skipped_below_watermark += 1;
+        return;
+    }
+    // A partition operation at `lsn` already replaced or removed this
+    // partition; older blocks must not be replayed into it.
+    if partition_watermarks
+        .get(&insert.partition_id)
+        .is_some_and(|op_lsn| lsn <= *op_lsn)
+    {
+        *skipped_below_watermark += 1;
+        return;
+    }
+    match kept_lsn.get(&insert.block_seq).copied() {
+        Some(lower) if lower <= lsn => {
+            if lower == lsn {
+                // Same record seen twice: idempotent, not an error.
+                return;
+            }
+            quarantined.push(ReplayQuarantine {
+                lsn,
+                block_seq: Some(insert.block_seq),
+                reason: format!(
+                    "duplicate block_seq={} keeps lower lsn={lower}, drop lsn={lsn}",
+                    insert.block_seq
+                ),
+            });
+        }
+        Some(_) => {
+            // A lower lsn arrived later: it wins and the higher one is no longer
+            // represented.
+            quarantined.push(ReplayQuarantine {
+                lsn: kept_lsn[&insert.block_seq],
+                block_seq: Some(insert.block_seq),
+                reason: format!(
+                    "duplicate block_seq={} replaced by lower lsn={lsn}",
+                    insert.block_seq
+                ),
+            });
+            kept_lsn.insert(insert.block_seq, lsn);
+            blocks.insert(
+                insert.block_seq,
+                MemBlock::from_insert(table_id, lsn, insert),
+            );
+        }
+        None => {
+            kept_lsn.insert(insert.block_seq, lsn);
+            blocks.insert(
+                insert.block_seq,
+                MemBlock::from_insert(table_id, lsn, insert),
+            );
+        }
     }
 }
 
@@ -212,7 +328,181 @@ pub fn replay_payloads(
     replay(table_id, manifest, &records)
 }
 
-// -- merge recovery ---------------------------------------------------------
+// -- partition operation recovery ------------------------------------------
+
+use crate::wal::{PartitionOp, PartitionOpKind};
+
+/// The outcome of replaying committed partition operations onto a table's
+/// manifest before boot validation.
+#[derive(Debug, Clone, Default)]
+pub struct PartitionReconcile {
+    /// The manifest changed and must be published.
+    pub repaired: bool,
+    /// Added parts whose bytes could not be found (already gone).
+    pub missing: Vec<String>,
+}
+
+/// The last durable `(database, table)` name of every renamed table, scanned
+/// globally in `lsn` order (`T158a`). Recovery overrides the descriptor before
+/// it restores the catalog.
+pub fn table_identities(records: &[Ccp1Record]) -> BTreeMap<Uuid, (String, String)> {
+    let mut ordered: Vec<&Ccp1Record> = records.iter().collect();
+    ordered.sort_by_key(|rec| rec.lsn);
+    let mut names = BTreeMap::new();
+    for rec in ordered {
+        if let Some(rename) = rec.rename_tables() {
+            for pair in &rename.pairs {
+                names.insert(pair.to.table_id, (pair.to.database.clone(), pair.to.table.clone()));
+            }
+        }
+    }
+    names
+}
+
+/// The per-partition replay watermark implied by the partition operations that
+/// touched `table_id` (either side). Uses the op's WAL `lsn` as the cutoff.
+pub fn partition_watermarks(
+    table_id: Uuid,
+    records: &[Ccp1Record],
+) -> BTreeMap<String, u64> {
+    let mut marks = BTreeMap::new();
+    let mut mark = |partition: &str, lsn: u64| {
+        if partition.is_empty() {
+            return;
+        }
+        marks
+            .entry(partition.to_string())
+            .and_modify(|value: &mut u64| *value = (*value).max(lsn))
+            .or_insert(lsn);
+    };
+    for rec in records {
+        let Some(op) = rec.partition_op() else {
+            continue;
+        };
+        if !op_touches(op, table_id) {
+            continue;
+        }
+        let (removed, added) = if op.table_id == table_id {
+            (&op.removed, &op.added)
+        } else {
+            (&op.other_removed, &op.other_added)
+        };
+        // A partition operation replaces the part set of the partitions it
+        // removed from or added to. `TRUNCATE` removes parts from many
+        // partitions at once, so the watermark is derived from the part list
+        // rather than the single `partition_id` field.
+        let mut saw_part = false;
+        for part in removed.iter().chain(added.iter()) {
+            saw_part = true;
+            mark(&part.partition_id, rec.lsn);
+        }
+        if !saw_part {
+            mark(&op.partition_id, rec.lsn);
+        }
+    }
+    marks
+}
+
+fn op_touches(op: &PartitionOp, table_id: Uuid) -> bool {
+    op.table_id == table_id || op.other_table_id == Some(table_id)
+}
+
+/// Replay committed partition operations onto `manifest` and the table
+/// directory before boot validation (`T158a`/`T158f`).
+///
+/// Idempotent: a published operation is re-applied with no effect. `destroy`
+/// removes a part that a `MOVE`/`REPLACE`/`FETCH` took away; `DETACH` instead
+/// moves it to `detached/` so `ATTACH` can bring it back. An `ATTACH` pulls a
+/// part back out of `detached/`.
+pub fn reconcile_partition_ops(
+    table_id: Uuid,
+    dir: &Path,
+    manifest: &mut ManifestFile,
+    records: &[Ccp1Record],
+) -> PartitionReconcile {
+    let mut ordered: Vec<&Ccp1Record> = records
+        .iter()
+        .filter(|rec| rec.partition_op().is_some_and(|op| op_touches(op, table_id)))
+        .collect();
+    ordered.sort_by_key(|rec| rec.lsn);
+
+    let mut report = PartitionReconcile::default();
+    for rec in ordered {
+        let op = rec.partition_op().expect("filtered above");
+        let source_side = op.table_id == table_id;
+        let (removed, added) = if source_side {
+            (&op.removed, &op.added)
+        } else {
+            (&op.other_removed, &op.other_added)
+        };
+        if removed.is_empty() && added.is_empty() {
+            continue;
+        }
+
+        // Remove the parts this side no longer owns.
+        for part in removed {
+            if manifest.parts.iter().any(|existing| existing.part_name == part.part_name) {
+                manifest
+                    .parts
+                    .retain(|existing| existing.part_name != part.part_name);
+                report.repaired = true;
+            }
+            let live = dir.join(&part.part_name);
+            match op.kind {
+                PartitionOpKind::Detach => {
+                    if live.exists() {
+                        if let Some(parent) = live.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::create_dir_all(dir.join("detached"));
+                        // Preserve the partition path under `detached/`.
+                        let target = dir.join("detached").join(&part.part_name);
+                        if let Some(parent) = target.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::rename(&live, &target);
+                    }
+                }
+                _ => {
+                    if live.exists() {
+                        let _ = std::fs::remove_file(&live);
+                    }
+                }
+            }
+        }
+
+        // Add (or re-attach) the parts this side now owns.
+        for part in added {
+            let live = dir.join(&part.part_name);
+            if op.kind == PartitionOpKind::Attach && !live.exists() {
+                let detached = dir.join("detached").join(&part.part_name);
+                if detached.exists() {
+                    if let Some(parent) = live.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::rename(&detached, &live);
+                }
+            }
+            if !live.exists() {
+                report.missing.push(part.part_name.clone());
+                continue;
+            }
+            if !manifest.parts.iter().any(|existing| existing.part_name == part.part_name) {
+                manifest.parts.push(part.clone());
+                report.repaired = true;
+            }
+        }
+    }
+
+    if report.repaired {
+        manifest.sort();
+        let max_seq = manifest.parts.iter().map(|part| part.seq).max().unwrap_or(0);
+        manifest.next_part_seq = manifest.next_part_seq.max(max_seq + 1);
+    }
+    report
+}
+
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeRecovery {
@@ -311,6 +601,10 @@ pub fn boot_table(
     let mut manifest = match ManifestFile::load(dir) {
         Ok(Some(manifest)) => manifest,
         Ok(None) => empty_manifest(table_id),
+        // `T217`: a newer manifest version is an incompatible upgrade, not a
+        // torn file. Falling back to the WAL here would republish an older
+        // generation over a format this build does not understand.
+        Err(error) if error.is_future_version() => return Err(error),
         Err(_) => {
             // §6 torn manifest: the damaged file is moved aside and replay from
             // the WAL rebuilds the generation.
@@ -320,6 +614,17 @@ pub fn boot_table(
             empty_manifest(table_id)
         }
     };
+
+    // Reconcile committed partition operations before validating parts, so an
+    // added/attached part is validated and a detached one is preserved.
+    let partition_watermarks = partition_watermarks(table_id, records);
+    let reconciled = reconcile_partition_ops(table_id, dir, &mut manifest, records);
+    if reconciled.repaired {
+        repair.repaired = true;
+    }
+    if !reconciled.missing.is_empty() {
+        repair.repaired = true;
+    }
 
     // Validate every listed part. Bad ones are moved, never read.
     let mut kept = Vec::with_capacity(manifest.parts.len());
@@ -331,6 +636,14 @@ pub fn boot_table(
                 if reader.footer().table_id == table_id
                     && reader.footer().footer_crc32 == part.footer_crc32 =>
             {
+                // `T217`: the part's `.sidx` sidecar carries its own version. A
+                // newer sidecar is an incompatible upgrade and is refused at
+                // boot, not silently downgraded to "no index data".
+                if let Some(Err(error)) = crate::index::skip::read_sidecar(&path) {
+                    if error.is_future_version() {
+                        return Err(error);
+                    }
+                }
                 kept.push(part)
             }
             Ok(_) => {
@@ -338,6 +651,10 @@ pub fn boot_table(
                 repair.quarantined.push(part.part_name);
                 dropped = true;
             }
+            // `T217`: a part written by a newer product version is an
+            // incompatible upgrade, not damage. Quarantining it would drop
+            // acknowledged rows, so the table is refused by name.
+            Err(error) if error.is_future_version() => return Err(error),
             Err(_) => {
                 quarantine_file(dir, Path::new(&part.part_name))?;
                 repair.quarantined.push(part.part_name);
@@ -371,7 +688,7 @@ pub fn boot_table(
     }
 
     // Replay above the effective watermark.
-    let replay = replay(table_id, Some(&manifest), records);
+    let replay = replay_with_partitions(table_id, Some(&manifest), records, &partition_watermarks);
     if replay.watermark.degraded {
         // §7.1: the manifest claimed more than its parts carry. Repair to the
         // true watermark so the next boot does not re-insert these rows again.
@@ -446,11 +763,14 @@ fn collect_parts(root: &Path, prefix: &str, out: &mut Vec<String>) {
         };
         let path = entry.path();
         if path.is_dir() {
-            if name == "quarantine" {
+            if name == "quarantine" || name == "detached" {
                 continue;
             }
             collect_parts(root, &relative, out);
-        } else if name.ends_with(".part") {
+        } else if name.ends_with(".part")
+            || name.ends_with(crate::part_transfer::PARTIAL_SUFFIX)
+            || name.ends_with(crate::part_transfer::PARTIAL_STATE_SUFFIX)
+        {
             out.push(relative);
         }
     }
@@ -563,6 +883,7 @@ mod tests {
                         column_id: 0,
                         domain: ValueDomain::Uint64,
                         plain,
+                        nulls: None,
                     },
                 )]),
                 min_ts: None,
@@ -667,6 +988,7 @@ mod tests {
             index_granularity: 8192,
             settings: BTreeMap::new(),
             create_query: String::new(),
+            sample_by: None,
             source: spacestorage_query::columnar_ir::TableSource::User {
                 database: "db".into(),
                 table: "t".into(),
@@ -730,8 +1052,10 @@ mod tests {
                         column_id: 0,
                         domain: ValueDomain::Uint64,
                         plain,
+                        nulls: None,
                     },
                 )]),
+                column_codecs: vec![],
                 min_ts: None,
                 max_ts: None,
             },

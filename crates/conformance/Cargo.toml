@@ -54,9 +54,9 @@ ch-core = [
 ]
 ch-analytics = ["ch-core", "spacestorage-release-profile/ch-analytics"]
 ch-types = ["ch-analytics", "spacestorage-release-profile/ch-types"]
-ch-cluster = ["ch-types", "spacestorage-release-profile/ch-cluster"]
+ch-cluster = ["ch-types", "spacestorage-release-profile/ch-cluster", "spacestorage-columnar/ch-failpoints"]
 ch-surface = ["ch-cluster", "spacestorage-release-profile/ch-surface"]
-ch-ui = ["ch-surface", "spacestorage-release-profile/ch-ui"]
+ch-ui = ["ch-surface", "spacestorage-release-profile/ch-ui", "spacestorage-admin-ui/ch-ui", "spacestorage-node/ch-ui"]
 # `025` T227: the lead wave implies the pre-existing gate (`spec.md` Capability
 # Profile), so `ch-complete` must carry `complete-product`; otherwise the
 # `020`/`021`/`023` binaries compile to zero tests instead of running.
@@ -141,6 +141,13 @@ async-trait = "0.1"
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
 sha2 = { workspace = true }
+# `025` W6: drive the real admin console router (`ch_ui_router`) in-process.
+tower = { workspace = true }
+http-body-util = { workspace = true }
+axum = { workspace = true }
+# `025` T184: the part-transfer gate recomputes chunk digests to build the
+# corrupted/resumed frames it feeds the receiver.
+crc32fast = { workspace = true }
 # 022 T012: Digest `HA1`/`responses` for the WebDAV Suite A live harness; Rust-only.
 md-5 = "0.10"
 tokio-util = { version = "0.7", features = ["rt"] }

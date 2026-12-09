@@ -14,7 +14,7 @@ mod vector;
 
 pub use cityhash102::{city_hash128, clickhouse_block_checksum};
 pub use auth::ClickHouseAuth;
-pub use dispatch::{ClickHouseReply, SessionState, WireException, dispatch};
+pub use dispatch::{ClickHouseReply, SessionState, WireException, clickhouse_name, dispatch};
 pub use http::ClickHouseHttpHandler;
 pub use native::ClickHouseNativeHandler;
 pub use sql::execute_sql_async;

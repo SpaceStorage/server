@@ -14,7 +14,7 @@
     "COMPATIBILITY VERIFIED",
     "COMPLETE"
   ],
-  "matrix_status_note": "At specification time only NOT INVESTIGATED and INVESTIGATED are used; later statuses require implementation evidence.",
+  "matrix_status_note": "A row records the rung the gate test named in its notes proves; rows left at INVESTIGATED/NOT INVESTIGATED have no test evidence yet.",
   "families": {
     "SQL": 46,
     "TYPES": 32,
@@ -50,8 +50,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/where",
       "product_mapping": "new: IR Filter + query optimizer",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Pushdown to scan/parts",
+      "status": "INTEGRATION TESTED",
+      "notes": "Predicate pushdown through Filter into the scan prune | test: ch_analytics_optimizer::predicate_pushdown_feeds_the_prune",
       "id": "CH-SQL-002"
     },
     {
@@ -60,8 +60,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/prewhere",
       "product_mapping": "new: IR Filter (prewhere stage)",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Correct alias and ARRAY JOIN interaction",
+      "status": "INTEGRATION TESTED",
+      "notes": "PREWHERE evaluates before WHERE, alone and with a WHERE | test: ch_analytics_prewhere_array::prewhere_runs_before_where",
       "id": "CH-SQL-003"
     },
     {
@@ -70,8 +70,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/group-by",
       "product_mapping": "new: IR Aggregate + query engine hash aggregation",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Nullable/composite keys",
+      "status": "INTEGRATION TESTED",
+      "notes": "Hash GROUP BY over composite and string keys | test: ch_analytics_aggregate::aggregate_functions_produce_real_group_values",
       "id": "CH-SQL-004"
     },
     {
@@ -80,8 +80,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/group-by",
       "product_mapping": "new: Aggregate extensions",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Documented form; exact rows not enumerated yet",
+      "status": "INTEGRATION TESTED",
+      "notes": "ROLLUP prefix groups, every CUBE subset and WITH TOTALS | test: ch_analytics_select::rollup_emits_prefix_groups_and_the_total; cube_emits_every_key_subset_once; totals_adds_one_grand_total_row",
       "id": "CH-SQL-005"
     },
     {
@@ -90,8 +90,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/having",
       "product_mapping": "new: IR Filter over Aggregate",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "HAVING filters finished group values | test: ch_analytics_aggregate::aggregate_if_combinators_and_having",
       "id": "CH-SQL-006"
     },
     {
@@ -100,8 +100,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/order-by",
       "product_mapping": "new: IR Sort + external sort",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Stable tie-break required",
+      "status": "INTEGRATION TESTED",
+      "notes": "ORDER BY expressions, ordinals, aliases and stable ties | test: ch_analytics_sort::order_by_limit_and_offset_are_exact; ch_analytics_select::order_by_expression_uses_a_hidden_key",
       "id": "CH-SQL-007"
     },
     {
@@ -110,8 +110,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/limit",
       "product_mapping": "new: IR Limit",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Top-N and early termination",
+      "status": "INTEGRATION TESTED",
+      "notes": "LIMIT/OFFSET exact over sorted and unsorted input | test: ch_analytics_sort::order_by_limit_and_offset_are_exact",
       "id": "CH-SQL-008"
     },
     {
@@ -120,8 +120,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/distinct",
       "product_mapping": "new: IR Distinct/aggregate",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "DISTINCT keeps one row per projected value | test: ch_analytics_select::distinct_keeps_one_row_per_projected_value",
       "id": "CH-SQL-009"
     },
     {
@@ -130,8 +130,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/sample",
       "product_mapping": "new: columnar sampling metadata",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Requires declared sampling expression",
+      "status": "INTEGRATION TESTED",
+      "notes": "SAMPLE BY fraction is a deterministic subset of the declared key | test: ch_analytics_select::sample_by_fraction_returns_a_deterministic_subset",
       "id": "CH-SQL-010"
     },
     {
@@ -140,8 +140,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/from",
       "product_mapping": "new: engine final-state executor",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Replacing/Collapsing semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "FINAL reads the engine final state in table order | test: ch_analytics_select::final_state_sorts_rows_in_table_order; ch_analytics_engines::replacing_merge_tree_deduplicates_by_version_for_final_and_merge",
       "id": "CH-SQL-011"
     },
     {
@@ -150,8 +150,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/join",
       "product_mapping": "new: IR Join + hash join",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "At minimum hash join",
+      "status": "INTEGRATION TESTED",
+      "notes": "INNER hash join | test: ch_analytics_join::inner_join_returns_matching_pairs",
       "id": "CH-SQL-012"
     },
     {
@@ -160,8 +160,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/join",
       "product_mapping": "new: IR Join",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Outer null-extension must block unsafe pushdown",
+      "status": "INTEGRATION TESTED",
+      "notes": "LEFT/RIGHT/FULL outer joins emit ClickHouse defaults | test: ch_analytics_join::outer_joins_emit_clickhouse_defaults",
       "id": "CH-SQL-013"
     },
     {
@@ -170,8 +170,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/join",
       "product_mapping": "new: IR Join",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Documented variants; semantics to confirm in plan",
+      "status": "INTEGRATION TESTED",
+      "notes": "CROSS product, SEMI and ANTI filtering | test: ch_analytics_join::cross_join_is_the_full_product; semi_and_anti_joins_filter_the_left_side",
       "id": "CH-SQL-014"
     },
     {
@@ -180,8 +180,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/join",
       "product_mapping": "new: IR Join (asof)",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Inequality/nearest match semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "ASOF picks the nearest preceding row | test: ch_analytics_join::asof_join_picks_the_nearest_preceding_row",
       "id": "CH-SQL-015"
     },
     {
@@ -191,7 +191,7 @@
       "product_mapping": "new: distributed join plan",
       "wave": "W4",
       "status": "INVESTIGATED",
-      "notes": "Shard-aware right-side broadcast",
+      "notes": "GLOBAL parses, binds and lowers to JoinNode{global} and a single-node GLOBAL join matches the plain join (ch_analytics_join::global_join_matches_the_local_join), but no shard-aware right-side broadcast exists; held at INVESTIGATED",
       "id": "CH-SQL-016"
     },
     {
@@ -200,8 +200,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/array-join",
       "product_mapping": "new: IR ArrayJoin",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Row multiplicity and alias scope",
+      "status": "INTEGRATION TESTED",
+      "notes": "ARRAY JOIN expands rows with ClickHouse multiplicity and alias scope over the declared Array/Nested tree | test: ch_types_composite::array_join_matches_the_nested_representation",
       "id": "CH-SQL-017"
     },
     {
@@ -210,8 +210,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/with",
       "product_mapping": "new: chsql AST + IR lowering",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Recursive CTE refused by name",
+      "status": "INTEGRATION TESTED",
+      "notes": "CTE inlined as a derived source; recursive CTE refused by name | test: ch_analytics_setop::cte_is_inlined_as_a_derived_source; recursive_cte_is_refused_by_name",
       "id": "CH-SQL-018"
     },
     {
@@ -220,8 +220,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select",
       "product_mapping": "new: IR subquery + decorrelation",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Scalar subquery evaluated once; multi-row scalar refused | test: ch_analytics_subquery::scalar_subquery_is_evaluated_once; multi_row_scalar_subquery_is_refused",
       "id": "CH-SQL-019"
     },
     {
@@ -230,8 +230,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/in",
       "product_mapping": "new: IR semi/anti join",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Null/empty semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "IN/NOT IN become semi/anti joins; EXISTS/NOT EXISTS are predicates | test: ch_analytics_subquery::in_and_not_in_become_semi_and_anti_joins; exists_and_not_exists_are_constant_predicates",
       "id": "CH-SQL-020"
     },
     {
@@ -240,8 +240,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/union",
       "product_mapping": "new: IR SetOp",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Type unification",
+      "status": "INTEGRATION TESTED",
+      "notes": "UNION ALL keeps every row; UNION deduplicates; width mismatch refused | test: ch_analytics_setop::union_all_keeps_every_row; union_deduplicates_rows; union_arm_width_mismatch_is_refused",
       "id": "CH-SQL-021"
     },
     {
@@ -250,8 +250,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/window-functions",
       "product_mapping": "new: IR Window + executor",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Frames and peers",
+      "status": "INTEGRATION TESTED",
+      "notes": "Window functions with PARTITION BY/ORDER BY and frames | test: ch_analytics_window::row_number_partitions_and_orders_independently",
       "id": "CH-SQL-022"
     },
     {
@@ -280,8 +280,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/insert-into",
       "product_mapping": "new: format input + insert",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Incremental parse, row/column errors",
+      "status": "INTEGRATION TESTED",
+      "notes": "Only XML and MsgPack payloads are decoded; CSV/TSV/RowBinary/Native/JSONEachRow input is refused 48 before the payload, and the native protocol refuses an out-of-band INSERT payload. A bad row in a later block is 27 naming block/row/column while earlier blocks stay durable | test: ch_types_formats::bad_row_in_second_block_keeps_the_durable_prefix",
       "id": "CH-SQL-025"
     },
     {
@@ -340,8 +340,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/table",
       "product_mapping": "new: crates/columnar index metadata",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Refuse if not consulted",
+      "status": "INTEGRATION TESTED",
+      "notes": "`CREATE INDEX` stores a per-part skip sidecar for the five consulted types and refuses an unconsulted type by name | test: ch_surface_skipping::an_unconsulted_type_is_refused_by_name_and_nothing_is_declared; a_duplicate_index_name_is_refused_and_if_not_exists_is_idempotent",
       "id": "CH-SQL-031"
     },
     {
@@ -351,7 +351,7 @@
       "product_mapping": "new: crates/columnar projection storage",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "Refuse if not consulted",
+      "notes": "Creation refused `48 PROJECTION` by name and nothing is declared; no projection part format or optimizer selection yet (T200 remainder) | test: ch_surface_projection::an_inline_projection_is_refused_and_creates_nothing",
       "id": "CH-SQL-032"
     },
     {
@@ -360,8 +360,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/alter/column",
       "product_mapping": "new: catalog DDL + part rewrite rules",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Compatible conversion rules",
+      "status": "INTEGRATION TESTED",
+      "notes": "ALTER ... MODIFY [COLUMN] rewrites non-empty data durably (orphan parts, AlterSchema WAL record, atomic manifest swap); an out-of-range value is 69, an unconvertible pair 53 at bind; DEFAULT/AFTER/FIRST and multi-command ALTER stay 48 | test: ch_types_alter (8/8 under ch-types,ch-failpoints)",
       "id": "CH-SQL-033"
     },
     {
@@ -371,7 +371,7 @@
       "product_mapping": "new: columnar metadata DDL",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "ADD/DROP/MATERIALIZE/CLEAR PROJECTION refused `48` by name before any catalog write | test: ch_surface_projection::every_alter_projection_command_is_refused_by_name",
       "id": "CH-SQL-034"
     },
     {
@@ -380,8 +380,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/alter/partition",
       "product_mapping": "new: columnar partition ops",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Detach/attach/drop/move/replace/fetch",
+      "status": "INTEGRATION TESTED",
+      "notes": "DETACH/ATTACH/DROP/MOVE/REPLACE/FETCH partition over real manifests | test: ch_analytics_partitions::detach_then_attach_round_trips_a_partition_across_a_restart; drop_partition_removes_only_the_named_partition; drop_partition_survives_restart; drop_partition_under_a_live_reader_is_consistent; drop_partition_of_a_missing_partition_refuses_36; move_partition_between_tables_survives_restart; replace_partition_copies_source_and_keeps_the_source; fetch_partition_copies_into_an_empty_destination",
       "id": "CH-SQL-035"
     },
     {
@@ -400,8 +400,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/rename",
       "product_mapping": "catalog + columnar manifest",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "No part under old identity after ack",
+      "status": "INTEGRATION TESTED",
+      "notes": "RENAME/EXCHANGE are one catalog swap and survive restart | test: ch_analytics_ddl_atomic::rename_table_is_one_catalog_swap_and_survives_restart; exchange_tables_swaps_names_and_survives_restart",
       "id": "CH-SQL-037"
     },
     {
@@ -410,8 +410,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/show",
       "product_mapping": "catalog + live system views",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W2 (plan Risk #5): `DESCRIBE`/`SHOW`/`EXISTS` need the live catalog surface",
+      "status": "INTEGRATION TESTED",
+      "notes": "DESCRIBE/SHOW/EXISTS over live catalog state, exact column shapes | test: ch_analytics_describe::describe_and_show_columns_return_the_clickhouse_shape",
       "id": "CH-SQL-038"
     },
     {
@@ -420,8 +420,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/explain",
       "product_mapping": "new: IR explain from executed plan",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Refuse for unexecutable query",
+      "status": "INTEGRATION TESTED",
+      "notes": "EXPLAIN renders the executed physical plan and its real profile | test: ch_analytics_explain::explain_plan_describes_the_executed_plan",
       "id": "CH-SQL-039"
     },
     {
@@ -430,8 +430,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/set",
       "product_mapping": "crates/query options + system.settings",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Session/statement precedence",
+      "status": "INTEGRATION TESTED",
+      "notes": "Session/statement SETTINGS precedence; unknown key 36; refused value not clamped | test: ch_analytics_settings::session_set_applies_and_statement_settings_win; unknown_set_key_is_36_and_sets_nothing; refused_values_are_36_and_never_clamped",
       "id": "CH-SQL-040"
     },
     {
@@ -440,8 +440,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/distributed-ddl",
       "product_mapping": "crates/controlplane DDL/ops",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Per-shard reporting",
+      "status": "INTEGRATION TESTED",
+      "notes": "ON CLUSTER is lowered once to DdlNode::on_cluster; the coordinator sends one MSG_DISTRIBUTED_DDL=45 frame per target and records the per-shard outcome | test: ch_cluster_on_cluster (9/9)",
       "id": "CH-SQL-041"
     },
     {
@@ -450,8 +450,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/cli",
       "product_mapping": "new: chsql parameter binding",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Never interpolate server-side",
+      "status": "INTEGRATION TESTED",
+      "notes": "`{name:Type}` binding through parse/bind/plan with type validation | test: ch_analytics_params::typed_parameters_resolve_to_the_supplied_values",
       "id": "CH-SQL-042"
     },
     {
@@ -470,8 +470,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/http",
       "product_mapping": "new: chsql statement list",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Stop-on-error exactness to verify",
+      "status": "INTEGRATION TESTED",
+      "notes": "Multi-statement batches execute in order and stop on error | test: ch_analytics_batch::batch_executes_in_order_with_one_reply_per_statement; failure_stops_the_batch_and_skips_later_statements",
       "id": "CH-SQL-044"
     },
     {
@@ -490,8 +490,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/truncate",
       "product_mapping": "new: columnar DROP path + catalog tombstone",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Split from CH-SQL-036 (plan Risk #5); DROP TABLE stays W1",
+      "status": "INTEGRATION TESTED",
+      "notes": "Split from CH-SQL-036 (plan Risk #5); DROP TABLE stays W1 | test: ch_analytics_ddl_atomic::truncate_table_empties_rows_parts_and_survives_restart; truncate_if_exists_missing_is_a_noop_and_plain_missing_refuses; truncate_under_concurrent_merge_is_empty_and_durable; truncate_under_concurrent_mutation_is_empty_and_durable",
       "id": "CH-SQL-046"
     },
     {
@@ -500,8 +500,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/int-uint",
       "product_mapping": "crates/types ValueDomain additive",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "ValueDomain currently scalar-only",
+      "status": "INTEGRATION TESTED",
+      "notes": "Signed 8/16/32/64-bit integers round-trip through parts, compare/sort by value and survive every implemented format | test: ch_core_insert; ch_core_formats",
       "id": "CH-TYPES-001"
     },
     {
@@ -510,8 +510,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/int-uint",
       "product_mapping": "crates/types ValueDomain additive",
       "wave": "W3",
-      "status": "NOT INVESTIGATED",
-      "notes": "Wide arithmetic/format details pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "Int128/Int256 store their full two's-complement range with canonical text, Native and RowBinary wire forms | test: ch_types_scalar::every_w3_scalar_round_trips_with_the_exact_type",
       "id": "CH-TYPES-002"
     },
     {
@@ -520,8 +520,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/int-uint",
       "product_mapping": "crates/types ValueDomain additive",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Unsigned 8/16/32/64-bit integers round-trip through parts and formats; the W3 sweep re-reads UInt64 beside the wide domains | test: ch_core_insert; ch_core_formats",
       "id": "CH-TYPES-003"
     },
     {
@@ -530,8 +530,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/int-uint",
       "product_mapping": "crates/types ValueDomain additive",
       "wave": "W3",
-      "status": "NOT INVESTIGATED",
-      "notes": "Wide arithmetic/format details pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "UInt128/UInt256 store their full range with canonical text, Native and RowBinary forms | test: ch_types_scalar::every_w3_scalar_round_trips_with_the_exact_type",
       "id": "CH-TYPES-004"
     },
     {
@@ -540,8 +540,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/float",
       "product_mapping": "crates/types ValueDomain additive",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "NaN/Inf semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "Float32 keeps its 32-bit domain and value; Float64 keeps the existing kernel. NaN/Inf handling is not separately gated (no differential run) | test: ch_types_scalar::every_w3_scalar_round_trips_with_the_exact_type",
       "id": "CH-TYPES-005"
     },
     {
@@ -550,8 +550,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/decimal",
       "product_mapping": "crates/types additive decimal",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "No silent overflow",
+      "status": "INTEGRATION TESTED",
+      "notes": "Decimal32/64/128/256 enforce precision/scale on write and arithmetic; overflow is a named 36, never truncation | test: ch_types_decimal (4/4)",
       "id": "CH-TYPES-006"
     },
     {
@@ -570,8 +570,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/fixedstring",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Padding/byte semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "FixedString(N) validates 1..=65535, pads with zero bytes and round-trips through parts and formats | test: ch_core_insert; ch_core_formats; ch_types_parser::invalid_type_arguments_are_named_errors",
       "id": "CH-TYPES-008"
     },
     {
@@ -580,8 +580,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/boolean",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Bool stores a real boolean domain and round-trips as true/false text | test: ch_types_scalar::every_w3_scalar_round_trips_with_the_exact_type",
       "id": "CH-TYPES-009"
     },
     {
@@ -590,8 +590,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/uuid",
       "product_mapping": "crates/types Uuid",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W3 (plan Risk #5 / tasks T136): `UUID` refuses `48` in W1",
+      "status": "INTEGRATION TESTED",
+      "notes": "UUID stores the 128-bit value and round-trips in canonical 8-4-4-4-12 text | test: ch_types_scalar::every_w3_scalar_round_trips_with_the_exact_type",
       "id": "CH-TYPES-010"
     },
     {
@@ -600,8 +600,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/date",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Date stores a day count and round-trips through parts/formats; toDate returns Date | test: ch_core_formats; ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-TYPES-011"
     },
     {
@@ -610,8 +610,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/date32",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Date32 stores a signed day count (1969-12-31 included) | test: ch_types_datetime::date32_round_trips_signed_days",
       "id": "CH-TYPES-012"
     },
     {
@@ -620,8 +620,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/datetime",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Timezone metadata",
+      "status": "INTEGRATION TESTED",
+      "notes": "DateTime stores a UTC instant; timezone metadata affects text output only. Named IANA zones are refused 36; UTC/Etc/UTC and fixed ±HH:MM are accepted | test: ch_core_insert; ch_types_datetime::unknown_timezone_is_refused_and_fixed_offsets_accepted",
       "id": "CH-TYPES-013"
     },
     {
@@ -630,8 +630,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/datetime64",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Precision/timezone",
+      "status": "INTEGRATION TESTED",
+      "notes": "DateTime64(p) scales the fraction by p (0..=9), keeps the declared fixed offset and refuses excess digits instead of rounding | test: ch_types_datetime::every_datetime64_precision_round_trips; excess_fraction_digits_are_refused_not_rounded",
       "id": "CH-TYPES-014"
     },
     {
@@ -640,8 +640,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/enum",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Name/value pairs",
+      "status": "INTEGRATION TESTED",
+      "notes": "Enum8/Enum16 preserve name/value pairs through write/read/ALTER and render the canonical name in text/JSON; an unknown name or value is refused | test: ch_types_enum (4/4)",
       "id": "CH-TYPES-015"
     },
     {
@@ -650,8 +650,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/nullable",
       "product_mapping": "crates/types null-bitmap wrapper",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W3 (plan Risk #5 / tasks T136): `Nullable(T)` refuses `48` in W1",
+      "status": "INTEGRATION TESTED",
+      "notes": "Nullable(T) carries a real per-column null bitmap through parts, merge, mutation, join, aggregate and every format; NULL is unknown in WHERE and never joins; nullable ORDER BY/PRIMARY KEY are refused by name | test: ch_types_nullable (11/11)",
       "id": "CH-TYPES-016"
     },
     {
@@ -660,8 +660,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/lowcardinality",
       "product_mapping": "crates/types metadata + dictionary encoding",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Declared bound, promotion/refusal rule",
+      "status": "INTEGRATION TESTED",
+      "notes": "LowCardinality(T) stores LCD1 dictionary+indexes with the 65 536 bound; an over-bound dictionary is refused 36 before publish; a block without LCD1 reads as the plain stream. Native degrades to the plain wire type | test: ch_types_lowcardinality (7/7)",
       "id": "CH-TYPES-017"
     },
     {
@@ -670,8 +670,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/array",
       "product_mapping": "crates/types 003 data kind + columnar encoding",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Array is a declared ValueDomain tree (depth 16) stored as count+values; parts, merge, reopen and Native/RowBinary/JSON/CSV/TSV round-trip | test: ch_types_composite::composite_values_round_trip_through_parts; native_and_rowbinary_round_trip_composites",
       "id": "CH-TYPES-018"
     },
     {
@@ -680,8 +680,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/tuple",
       "product_mapping": "crates/types 003 data kind",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Named elements",
+      "status": "INTEGRATION TESTED",
+      "notes": "Tuple stores positional fields with optional element names and spells exactly in DESCRIBE/system.columns | test: ch_types_composite::describe_and_system_columns_spell_composites_exactly",
       "id": "CH-TYPES-019"
     },
     {
@@ -690,8 +690,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/map",
       "product_mapping": "crates/types 003 data kind",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Map stores key-sorted pairs and equality uses the key-sorted pair list | test: ch_types_composite::map_equality_uses_key_sorted_pairs",
       "id": "CH-TYPES-020"
     },
     {
@@ -700,8 +700,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/nested-data-structures/nested",
       "product_mapping": "crates/types 003 data kind",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Array-of-structs equivalent",
+      "status": "INTEGRATION TESTED",
+      "notes": "Nested is the named Array(Tuple) and ARRAY JOIN matches that representation | test: ch_types_composite::array_join_matches_the_nested_representation",
       "id": "CH-TYPES-021"
     },
     {
@@ -710,8 +710,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/newjson",
       "product_mapping": "crates/types data kind + columnar encoding",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Bounded paths/depth",
+      "status": "INTEGRATION TESTED",
+      "notes": "JSON(max_dynamic_paths/max_dynamic_types/max_dynamic_depth) carries documents and typed paths through parts, merge, reopen and JSONEachRow; an over-bound path/type/depth is refused 36 naming the budget | test: ch_types_json (5/5)",
       "id": "CH-TYPES-022"
     },
     {
@@ -720,8 +720,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/variant",
       "product_mapping": "crates/types data kind",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Bounded type count",
+      "status": "INTEGRATION TESTED",
+      "notes": "Variant(T1, …) tags values against the declared type count and refuses an unlisted type | test: ch_types_json::variant_and_dynamic_bounds_refuse_unlisted_values",
       "id": "CH-TYPES-023"
     },
     {
@@ -730,8 +730,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/dynamic",
       "product_mapping": "crates/types data kind",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Bounded type count",
+      "status": "INTEGRATION TESTED",
+      "notes": "Dynamic(max_types) refuses a write exceeding its declared type count | test: ch_types_json::variant_and_dynamic_bounds_refuse_unlisted_values",
       "id": "CH-TYPES-024"
     },
     {
@@ -740,8 +740,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/ipv4",
       "product_mapping": "crates/types additive domain",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "IPv4/IPv6 store their packed numeric value and round-trip canonical text | test: ch_types_scalar::every_w3_scalar_round_trips_with_the_exact_type",
       "id": "CH-TYPES-025"
     },
     {
@@ -750,8 +750,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/aggregatefunction",
       "product_mapping": "crates/types data kind + function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "AggregateFunction states store the versioned AGGREGATE_STATE_CODEC_VERSION literal, merge through AggregatingMergeTree and survive reopen; -Merge/finalizeAggregation read them and a wrong-function state is refused 48 by name | test: ch_types_aggstate (4/4)",
       "id": "CH-TYPES-026"
     },
     {
@@ -760,8 +760,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/simpleaggregatefunction",
       "product_mapping": "crates/types data kind",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "SimpleAggregateFunction spells exactly in DESCRIBE and merges as the plain result of its function | test: ch_types_aggstate::state_types_spell_exactly; states_store_merge_and_finalize",
       "id": "CH-TYPES-027"
     },
     {
@@ -770,8 +770,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types/geo",
       "product_mapping": "crates/types additive domains",
       "wave": "W3",
-      "status": "NOT INVESTIGATED",
-      "notes": "Geometry op subset not selected",
+      "status": "INTEGRATION TESTED",
+      "notes": "Point/Ring/Polygon/MultiPolygon have real plain codecs, canonical text/JSON and independent Native/RowBinary readers | test: ch_types_scalar::geo_types_round_trip_plain_text_native_rowbinary_and_json",
       "id": "CH-TYPES-028"
     },
     {
@@ -780,8 +780,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/type-conversion",
       "product_mapping": "new: chsql semantic analysis",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Lossy implicit conversion refused",
+      "status": "INTEGRATION TESTED",
+      "notes": "One coerce rule table for comparison/IN/UNION/join/ALTER; CAST/::/toTypeName/accurateCast(+OrNull) keep the wire codes 69/36/53 | test: ch_types_cast (3/3)",
       "id": "CH-TYPES-029"
     },
     {
@@ -790,8 +790,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/data-types",
       "product_mapping": "new: shared type parser",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Same spelling everywhere",
+      "status": "INTEGRATION TESTED",
+      "notes": "One shared parser produces the exact ClickHouse spelling in DDL, CAST, DESCRIBE/system.columns and format selection | test: ch_types_parser (9/9); ch_types_composite::describe_and_system_columns_spell_composites_exactly",
       "id": "CH-TYPES-030"
     },
     {
@@ -801,7 +801,7 @@
       "product_mapping": "crates/columnar + types",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "INSERT/ALTER/mutation/merge",
+      "notes": "Nullable columns default to NULL and an omitted value stays NULL; per-type defaults are not separately gated",
       "id": "CH-TYPES-031"
     },
     {
@@ -810,8 +810,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats",
       "product_mapping": "new: columnar encode/decode",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Round-trip per type",
+      "status": "INTEGRATION TESTED",
+      "notes": "Every W3 type has a real binary layout: independent Native/RowBinary readers decode scalars, composites, null maps, geo and the low-cardinality plain form | test: ch_types_scalar; ch_types_composite::native_and_rowbinary_round_trip_composites; ch_types_nullable::formats_carry_null",
       "id": "CH-TYPES-032"
     },
     {
@@ -830,8 +830,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree",
       "product_mapping": "new: columnar engine merge",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Version/is_deleted",
+      "status": "INTEGRATION TESTED",
+      "notes": "Version/is_deleted dedup on FINAL and merge | test: ch_analytics_engines::replacing_merge_tree_deduplicates_by_version_for_final_and_merge",
       "id": "CH-ENGINES-002"
     },
     {
@@ -840,8 +840,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/summingmergetree",
       "product_mapping": "new: columnar engine merge",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Declared sum columns",
+      "status": "INTEGRATION TESTED",
+      "notes": "Declared sum columns folded on FINAL and merge | test: ch_analytics_engines::summing_merge_tree_sums_numeric_columns_for_final_and_merge",
       "id": "CH-ENGINES-003"
     },
     {
@@ -850,8 +850,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/aggregatingmergetree",
       "product_mapping": "new: columnar engine merge + function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "State columns",
+      "status": "INTEGRATION TESTED",
+      "notes": "Stored AggregateFunction states merge through AggregatingMergeTree (merge_once/FINAL fold) and survive reopen | test: ch_types_aggstate::aggregating_merge_and_restart_survive",
       "id": "CH-ENGINES-004"
     },
     {
@@ -860,8 +860,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/collapsingmergetree",
       "product_mapping": "new: columnar engine merge",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Sign semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "Sign pairing on FINAL and merge | test: ch_analytics_engines::collapsing_merge_tree_removes_paired_rows",
       "id": "CH-ENGINES-005"
     },
     {
@@ -870,8 +870,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/versionedcollapsingmergetree",
       "product_mapping": "new: columnar engine merge",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Version+sign",
+      "status": "INTEGRATION TESTED",
+      "notes": "Version+sign pairing keeps the newer version | test: ch_analytics_engines::versioned_collapsing_merge_tree_keeps_newer_versions",
       "id": "CH-ENGINES-006"
     },
     {
@@ -880,8 +880,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/graphitemergetree",
       "product_mapping": "new: columnar rollup engine",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Rollup config semantics pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "Per-60s rollup with a validated config section and required time column | test: ch_analytics_engines::graphite_merge_tree_rolls_up_within_a_minute_bucket",
       "id": "CH-ENGINES-007"
     },
     {
@@ -890,8 +890,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/log-family/log",
       "product_mapping": "new: simple engine",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Not a MergeTree alias",
+      "status": "INTEGRATION TESTED",
+      "notes": "Log stores rows with no sort key and no background merge | test: ch_analytics_engines::log_engines_store_rows_without_a_sort_key_or_background_merge",
       "id": "CH-ENGINES-008"
     },
     {
@@ -900,8 +900,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/log-family/tinylog",
       "product_mapping": "new: simple engine",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "TinyLog is its own engine, not a MergeTree alias | test: ch_analytics_engines::log_engines_store_rows_without_a_sort_key_or_background_merge",
       "id": "CH-ENGINES-009"
     },
     {
@@ -910,8 +910,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/log-family/stripelog",
       "product_mapping": "new: simple engine",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "StripeLog is its own engine, not a MergeTree alias | test: ch_analytics_engines::log_engines_store_rows_without_a_sort_key_or_background_merge",
       "id": "CH-ENGINES-010"
     },
     {
@@ -920,8 +920,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/memory",
       "product_mapping": "crates/query + bounded in-process store",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W3 (plan Risk #5 / tasks T136): `Memory` engine is not in the W1 subset",
+      "status": "INTEGRATION TESTED",
+      "notes": "Memory serves rows while the process lives, owns no parts and loses everything on restart (documented in-memory contract) | test: ch_analytics_engines::memory_engine_serves_rows_until_restart",
       "id": "CH-ENGINES-011"
     },
     {
@@ -930,8 +930,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/null",
       "product_mapping": "new: null engine",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W3 (plan Risk #5 / tasks T136): `Null` engine is not in the W1 subset",
+      "status": "INTEGRATION TESTED",
+      "notes": "Null accepts inserts and reads empty | test: ch_analytics_engines::null_engine_discards_inserts_and_reads_empty",
       "id": "CH-ENGINES-012"
     },
     {
@@ -940,8 +940,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/set",
       "product_mapping": "new: set engine",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Uniqueness/IN shape",
+      "status": "INTEGRATION TESTED",
+      "notes": "Set dedupes the whole row | test: ch_analytics_engines::set_engine_deduplicates_identical_rows",
       "id": "CH-ENGINES-013"
     },
     {
@@ -950,8 +950,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/join",
       "product_mapping": "new: join engine",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Supported join algorithms",
+      "status": "INTEGRATION TESTED",
+      "notes": "Join engine keys unless ALL | test: ch_analytics_engines::join_engine_deduplicates_by_key_unless_all",
       "id": "CH-ENGINES-014"
     },
     {
@@ -960,8 +960,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "crates/controlplane + internode + query distributed plan",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No config duplication",
+      "status": "INTEGRATION TESTED",
+      "notes": "Distributed is declared from the live control-plane topology, never a hardcoded shard list; an unknown cluster is 36 before the table is durable | test: ch_cluster_distributed (5/5)",
       "id": "CH-ENGINES-015"
     },
     {
@@ -990,8 +990,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/buffer",
       "product_mapping": "new: bounded buffer engine",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "No false durability ack",
+      "status": "INTEGRATION TESTED",
+      "notes": "Buffer forwards to its target at the declared threshold | test: ch_analytics_engines::buffer_engine_forwards_to_target_at_threshold",
       "id": "CH-ENGINES-018"
     },
     {
@@ -1000,8 +1000,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "controlplane + membership + internode + new part replication",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Path validated; no Keeper",
+      "status": "INTEGRATION TESTED",
+      "notes": "Replicated* variants parse and spell back exactly, macros expand from live topology, conflicts are 36 at DDL time, and a path is never a Keeper/filesystem path | test: ch_cluster_replicated_ddl (9/9)",
       "id": "CH-ENGINES-019"
     },
     {
@@ -1191,7 +1191,7 @@
       "product_mapping": "new: columnar merge policy",
       "wave": "W1",
       "status": "INTEGRATION TESTED",
-      "notes": "Documented policy | test: ch_core_insert",
+      "notes": "Documented policy runs in the shipped node: lifecycle::open_columnar starts the T082 scheduler and drains it with the node; five product-path INSERTs produce a level-1 part plus MergeParts rows and every row survives | test: ch_storage_merge_policy",
       "id": "CH-STORAGE-010"
     },
     {
@@ -1240,8 +1240,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar index metadata + read path",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Refuse if not consulted",
+      "status": "INTEGRATION TESTED",
+      "notes": "`minmax` granules prune an absent equality and never a present one | test: ch_surface_skipping::every_consulted_type_prunes_an_absent_equality_and_never_a_present_one",
       "id": "CH-STORAGE-015"
     },
     {
@@ -1250,8 +1250,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar index metadata + read path",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "`set` granules prune an absent equality and never a present one | test: ch_surface_skipping::every_consulted_type_prunes_an_absent_equality_and_never_a_present_one",
       "id": "CH-STORAGE-016"
     },
     {
@@ -1260,8 +1260,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar index metadata + read path",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "`bloom_filter(fp)` granules prune an absent equality and never a present one | test: ch_surface_skipping::every_consulted_type_prunes_an_absent_equality_and_never_a_present_one",
       "id": "CH-STORAGE-017"
     },
     {
@@ -1270,8 +1270,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar index metadata + read path",
       "wave": "W5",
-      "status": "NOT INVESTIGATED",
-      "notes": "Tokenisation details pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "`tokenbf_v1` granules prune an absent equality and never a present one; non-string columns refused `48` | test: ch_surface_skipping::every_consulted_type_prunes_an_absent_equality_and_never_a_present_one; a_text_index_on_a_non_string_column_is_refused",
       "id": "CH-STORAGE-018"
     },
     {
@@ -1280,8 +1280,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar index metadata + read path",
       "wave": "W5",
-      "status": "NOT INVESTIGATED",
-      "notes": "N-gram parameters pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "`ngrambf_v1` granules prune an absent equality and never a present one; the encoded key terminator is decoded before tokenizing | test: ch_surface_skipping::every_consulted_type_prunes_an_absent_equality_and_never_a_present_one; ch_surface_skipping::an_index_survives_a_restart_and_a_later_insert",
       "id": "CH-STORAGE-019"
     },
     {
@@ -1291,7 +1291,7 @@
       "product_mapping": "new: columnar projection storage + optimizer",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "Only if consulted",
+      "notes": "No projection storage/read path; `system.projections` refuses `48` and every ALTER PROJECTION command is refused by name | test: ch_surface_projection::every_alter_projection_command_is_refused_by_name; system_projections_refuses_instead_of_an_empty_success",
       "id": "CH-STORAGE-020"
     },
     {
@@ -1300,8 +1300,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar TTL action",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Time column + timezone",
+      "status": "INTEGRATION TESTED",
+      "notes": "TTL delete against the declared time column/timezone; input unlink deferred | test: ch_analytics_ttl::ttl_delete_removes_expired_rows_and_defers_input_unlink",
       "id": "CH-STORAGE-021"
     },
     {
@@ -1310,8 +1310,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar TTL action",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Codec change semantics pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "TTL recompress rewrites once with the declared codec | test: ch_analytics_ttl::ttl_recompress_rewrites_once_with_the_declared_codec",
       "id": "CH-STORAGE-022"
     },
     {
@@ -1320,8 +1320,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar TTL action + storage volumes",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Volume abstraction may be new",
+      "status": "INTEGRATION TESTED",
+      "notes": "TTL move-to-volume relocates without losing rows | test: ch_analytics_ttl::ttl_move_to_volume_relocates_without_losing_rows",
       "id": "CH-STORAGE-023"
     },
     {
@@ -1330,8 +1330,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/alter/update",
       "product_mapping": "new: columnar mutation executor",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Durable, resumable",
+      "status": "INTEGRATION TESTED",
+      "notes": "Durable, resumable UPDATE/DELETE with real part-level progress | test: ch_analytics_mutations::update_and_delete_are_durable_and_never_double_applied",
       "id": "CH-STORAGE-024"
     },
     {
@@ -1340,8 +1340,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/alter/update",
       "product_mapping": "new: columnar command identity + part completion",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "No double-apply",
+      "status": "INTEGRATION TESTED",
+      "notes": "Command identity prevents double apply across restart | test: ch_analytics_mutations::update_and_delete_are_durable_and_never_double_applied",
       "id": "CH-STORAGE-025"
     },
     {
@@ -1360,8 +1360,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/table",
       "product_mapping": "crates/codec codecs (LZ4/ZSTD/Snappy/NONE)",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Recorded per block",
+      "status": "INTEGRATION TESTED",
+      "notes": "One normalized chain (NONE/LZ4/ZSTD 1..=11/Snappy plus Delta/DoubleDelta/Gorilla/T64 in declaration order) recorded per block and honoured after MODIFY COLUMN; LZ4HC and unknown names are 48. Transforms are length-preserving byte wrappers, not ClickHouse's bitstream codecs, and T64 needs a 2–8-byte column | test: ch_types_codecs (6/6)",
       "id": "CH-STORAGE-027"
     },
     {
@@ -1369,9 +1369,9 @@
       "feature": "Encryption at rest",
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "crates/crypto + columnar AEAD seam",
-      "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Bind part identity as AAD",
+      "wave": "W7",
+      "status": "INTEGRATION TESTED",
+      "notes": "AES-256-GCM is real per-part encryption: every SSB1 block payload is sealed with AAD table_id+len(part_name)+part_name+granule+column, the part header sets flags.encrypted, and a sealed .sidx sidecar never rests in cleartext. A node without a cipher refuses the definition as `48 part_encryption` and a keyless read as `1000 decryption_unavailable`, a wrong key fails closed (`decryption_failed`) and the correct key still reads (no silent rotation). Boundary: the part's navigation metadata (per-granule min/max summaries and the sorting-key index) stays cleartext because `contracts/part-format.md` §11 seals blocks only and W7 takes no format bump; `ch_complete_backup::an_encrypted_part_seals_the_block_payload_and_the_sidecar` pins that boundary | test: ch_complete_operability::health_counts_encrypted_tables_and_a_no_cipher_node_refuses_the_definition; ch_complete_backup::an_encrypted_backup_restores_with_its_key_and_the_wrong_key_fails_closed",
       "id": "CH-STORAGE-028"
     },
     {
@@ -1390,8 +1390,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/alter/partition",
       "product_mapping": "new: columnar partition ops + catalog",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "DETACH/ATTACH round-trips a partition across restart | test: ch_analytics_partitions::detach_then_attach_round_trips_a_partition_across_a_restart",
       "id": "CH-STORAGE-030"
     },
     {
@@ -1400,8 +1400,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/alter/partition",
       "product_mapping": "new: columnar partition ops",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "MOVE/REPLACE partition has real manifest and durability semantics | test: ch_analytics_partitions::move_partition_between_tables_survives_restart; replace_partition_copies_source_and_keeps_the_source",
       "id": "CH-STORAGE-031"
     },
     {
@@ -1411,7 +1411,7 @@
       "product_mapping": "new: columnar transfer over internode",
       "wave": "W4",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "Parser and sema accept ALTER ... FETCH PARTITION and the columnar path executes it same-store only; no cross-node fetch/attach was built in W4; held at INVESTIGATED",
       "id": "CH-STORAGE-032"
     },
     {
@@ -1420,8 +1420,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "internode frame + columnar part identity",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Table/part binding",
+      "status": "INTEGRATION TESTED",
+      "notes": "MSG_PART_TRANSFER=43/ACK=44 with footer CRC, per-block CRC, whole-part digest and table_id/schema_version/partition/seq/level binding; corruption or identity mismatch publishes nothing | test: ch_cluster_part_transfer (6/6)",
       "id": "CH-STORAGE-033"
     },
     {
@@ -1440,8 +1440,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/group-by",
       "product_mapping": "new: query engine hash aggregate",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "High-cardinality/composite keys",
+      "status": "INTEGRATION TESTED",
+      "notes": "Hash aggregation over high-cardinality/composite keys | test: ch_analytics_aggregate::aggregate_functions_produce_real_group_values",
       "id": "CH-EXEC-001"
     },
     {
@@ -1450,8 +1450,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/group-by",
       "product_mapping": "new: query engine parallel aggregate",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Deterministic order where declared",
+      "status": "INTEGRATION TESTED",
+      "notes": "Contiguous input partitions on scoped worker threads; deterministic partition order | test: ch_analytics_aggregate::parallel_partitions_merge_exact_states",
       "id": "CH-EXEC-002"
     },
     {
@@ -1460,8 +1460,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/group-by",
       "product_mapping": "new: query engine partial/final aggregate",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Avg/uniq/quantile states",
+      "status": "INTEGRATION TESTED",
+      "notes": "Partial states for avg/uniq/quantile/min/max/any/arg merge exactly | test: ch_analytics_aggregate::two_stage_partial_states_merge_exactly",
       "id": "CH-EXEC-003"
     },
     {
@@ -1470,8 +1470,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: distributed plan + internode",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Merge partial states",
+      "status": "INTEGRATION TESTED",
+      "notes": "Each shard ships its aggregate-state literal and the coordinator merges then emits once (count/sum/min/max and group-by by value) | test: ch_cluster_merge::global_aggregates_merge_shard_states; ch_cluster_merge::group_by_merges_partial_groups",
       "id": "CH-EXEC-004"
     },
     {
@@ -1480,8 +1480,8 @@
       "reference": "https://clickhouse.com/docs/operations/optimizing-performance",
       "product_mapping": "crates/query spill + new aggregate",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Cleanup on all exits",
+      "status": "INTEGRATION TESTED",
+      "notes": "Aggregation spill under the memory limit with cleanup on success/cancel | test: ch_analytics_spill::aggregation_spills_exact_and_cleans_up; cancelled_aggregation_leaves_no_spill",
       "id": "CH-EXEC-005"
     },
     {
@@ -1490,8 +1490,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/order-by",
       "product_mapping": "crates/query spill + new sort",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Top-N where possible",
+      "status": "INTEGRATION TESTED",
+      "notes": "External sort spills runs, merges and keeps top-N exact | test: ch_analytics_sort::external_sort_spills_runs_and_merges",
       "id": "CH-EXEC-006"
     },
     {
@@ -1500,8 +1500,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/join",
       "product_mapping": "new: query engine hash join",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Hash join execution | test: ch_analytics_join::inner_join_returns_matching_pairs",
       "id": "CH-EXEC-007"
     },
     {
@@ -1510,8 +1510,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/join",
       "product_mapping": "new: query engine merge join",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Chosen case by size/order",
+      "status": "INTEGRATION TESTED",
+      "notes": "Hash and sort-merge joins produce the same pairs; choice by side size/order | test: ch_analytics_join::both_hash_and_sort_merge_produce_the_same_pairs",
       "id": "CH-EXEC-008"
     },
     {
@@ -1520,8 +1520,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/where",
       "product_mapping": "new: optimizer rule",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Outer-join safety",
+      "status": "INTEGRATION TESTED",
+      "notes": "Predicate pushdown feeds the scan prune | test: ch_analytics_optimizer::predicate_pushdown_feeds_the_prune",
       "id": "CH-EXEC-009"
     },
     {
@@ -1530,8 +1530,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/custom-partitioning-key",
       "product_mapping": "new: optimizer + columnar metadata",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Counters in profile",
+      "status": "INTEGRATION TESTED",
+      "notes": "Partition pruning derived from the pushed predicate, counters in the profile | test: ch_analytics_optimizer::partition_pruning_is_derived_from_the_pushed_predicate",
       "id": "CH-EXEC-010"
     },
     {
@@ -1550,8 +1550,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree",
       "product_mapping": "new: columnar index read path",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Declared-index probes prune granules before the scan: an absent equality reads zero granules, a present one is never pruned, across restart and later inserts | test: ch_surface_skipping::every_consulted_type_prunes_an_absent_equality_and_never_a_present_one; an_index_survives_a_restart_and_a_later_insert; a_declared_index_is_filtered_per_tenant",
       "id": "CH-EXEC-012"
     },
     {
@@ -1560,8 +1560,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions",
       "product_mapping": "new: optimizer rule",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "No side effects/non-determinism",
+      "status": "INTEGRATION TESTED",
+      "notes": "Constant folding changes the plan and keeps the result | test: ch_analytics_optimizer::constant_folding_changes_the_plan_and_keeps_the_result",
       "id": "CH-EXEC-013"
     },
     {
@@ -1570,8 +1570,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/limit",
       "product_mapping": "new: optimizer + executor",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Limit folds into the sort (top-N) with early termination | test: ch_analytics_optimizer::limit_pushdown_folds_the_limit_into_the_sort",
       "id": "CH-EXEC-014"
     },
     {
@@ -1580,8 +1580,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/join",
       "product_mapping": "new: cost-based optimizer",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Deterministic ties, disable switch",
+      "status": "INTEGRATION TESTED",
+      "notes": "Cost-based 3-way join reorder, deterministic ties, disable switch | test: ch_analytics_optimizer::join_reorder_picks_the_smallest_source_first; join_reorder_can_be_disabled; join_reorder_is_deterministic_for_equal_costs",
       "id": "CH-EXEC-015"
     },
     {
@@ -1590,8 +1590,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select",
       "product_mapping": "new: optimizer",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Fallback or refusal",
+      "status": "INTEGRATION TESTED",
+      "notes": "Scalar/IN decorrelation plus a named refusal for the undecorrelatable case | test: ch_analytics_subquery::scalar_subquery_is_evaluated_once; correlated_subqueries_are_refused_by_name",
       "id": "CH-EXEC-016"
     },
     {
@@ -1600,8 +1600,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/window-functions",
       "product_mapping": "new: query engine window",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Bounded memory/spill",
+      "status": "INTEGRATION TESTED",
+      "notes": "Window execution with peer/frame semantics and a bounded 241 budget | test: ch_analytics_window::rows_frame_is_a_running_sum; window_budget_refuses_241",
       "id": "CH-EXEC-017"
     },
     {
@@ -1610,8 +1610,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/prewhere",
       "product_mapping": "new: executor stage",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "PREWHERE executor stage | test: ch_analytics_prewhere_array::prewhere_runs_before_where",
       "id": "CH-EXEC-018"
     },
     {
@@ -1620,8 +1620,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree",
       "product_mapping": "new: engine final-state executor",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Avoid full materialisation where possible",
+      "status": "INTEGRATION TESTED",
+      "notes": "FINAL executor over engine final state | test: ch_analytics_select::final_state_sorts_rows_in_table_order",
       "id": "CH-EXEC-019"
     },
     {
@@ -1630,8 +1630,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/sample",
       "product_mapping": "new: columnar sampling",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Statistically valid sample",
+      "status": "INTEGRATION TESTED",
+      "notes": "SAMPLE execution over a declared sampling key | test: ch_analytics_select::sample_by_fraction_returns_a_deterministic_subset",
       "id": "CH-EXEC-020"
     },
     {
@@ -1640,8 +1640,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/array-join",
       "product_mapping": "new: executor",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "ARRAY JOIN executes over the composite type tree with correct row multiplicity | test: ch_types_composite::array_join_matches_the_nested_representation",
       "id": "CH-EXEC-021"
     },
     {
@@ -1650,8 +1650,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/select/limit",
       "product_mapping": "new: executor",
       "wave": "W2",
-      "status": "NOT INVESTIGATED",
-      "notes": "Exact ties semantics pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "Top-N with LIMIT WITH TIES keeps peer rows | test: ch_analytics_sort::limit_with_ties_keeps_peers",
       "id": "CH-EXEC-022"
     },
     {
@@ -1660,8 +1660,8 @@
       "reference": "https://clickhouse.com/docs/operations/query-profiling",
       "product_mapping": "crates/observability + new engine counters",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Matches EXPLAIN",
+      "status": "INTEGRATION TESTED",
+      "notes": "EXPLAIN ESTIMATE and PIPELINE report the executed counters | test: ch_analytics_explain::explain_estimate_reports_the_executed_counters",
       "id": "CH-EXEC-023"
     },
     {
@@ -1690,8 +1690,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: query distributed plan",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Coordinator + fragments",
+      "status": "INTEGRATION TESTED",
+      "notes": "The coordinator plan expands to one RelationalNode::Distributed fragment per shard, all at one IR_VERSION | test: ch_cluster_fragments (6/6)",
       "id": "CH-DIST-001"
     },
     {
@@ -1700,8 +1700,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/clusters",
       "product_mapping": "crates/controlplane + system.clusters",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No duplicated config",
+      "status": "INTEGRATION TESTED",
+      "notes": "Topology is the live control plane; a topology change is visible without a restart | test: ch_cluster_distributed::topology_changes_are_visible_without_a_restart",
       "id": "CH-DIST-002"
     },
     {
@@ -1710,8 +1710,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "crates/internode RPC",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Auth context propagated",
+      "status": "INTEGRATION TESTED",
+      "notes": "Remote read over real internode frames unions every shard; filter and projection are applied per shard | test: ch_cluster_remote_read (8/8)",
       "id": "CH-DIST-003"
     },
     {
@@ -1720,8 +1720,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "crates/internode + query insert",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Quorum/durability",
+      "status": "INTEGRATION TESTED",
+      "notes": "Per-shard quorum counts only durable replica acks and a short quorum never reports partial success | test: ch_cluster_remote_write (6/6); ch_cluster_remote_write_failpoints (1/1)",
       "id": "CH-DIST-004"
     },
     {
@@ -1730,8 +1730,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: query coordinator merge",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Aggregate/order/limit/type unify",
+      "status": "INTEGRATION TESTED",
+      "notes": "Aggregate/order/limit merge runs after the shards, with widening type unification and a named refusal for an ununifiable shard schema | test: ch_cluster_merge (7/7)",
       "id": "CH-DIST-005"
     },
     {
@@ -1740,8 +1740,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: distributed insert router",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No unintended broadcast",
+      "status": "INTEGRATION TESTED",
+      "notes": "Sharding-key routing is FNV-1a-64 over the weighted map; an insert without a key is deterministic, never broadcast | test: ch_cluster_remote_write::insert_routes_each_row_by_sharding_key; ch_cluster_remote_write::insert_without_sharding_key_is_deterministic_not_broadcast",
       "id": "CH-DIST-006"
     },
     {
@@ -1751,7 +1751,7 @@
       "product_mapping": "new: distributed join plan",
       "wave": "W4",
       "status": "INVESTIGATED",
-      "notes": "Right-side broadcast",
+      "notes": "No distributed JOIN shape: Join is outside the union/aggregate split and refuses 48 distributed_merge, so there is no right-side broadcast; held at INVESTIGATED",
       "id": "CH-DIST-007"
     },
     {
@@ -1760,8 +1760,8 @@
       "reference": "https://clickhouse.com/docs/operations/optimizing-performance",
       "product_mapping": "crates/internode + query cancel",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No orphan shard work",
+      "status": "INTEGRATION TESTED",
+      "notes": "MSG_DISTRIBUTED_CANCEL=42 reaches a genuinely in-flight shard and the fragment never completes an execution | test: ch_cluster_cancel::cancelling_the_coordinator_cancels_an_in_flight_shard",
       "id": "CH-DIST-008"
     },
     {
@@ -1770,8 +1770,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: statement/insert identity",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No double non-idempotent work",
+      "status": "INTEGRATION TESTED",
+      "notes": "One retry rule: a read may retry another ready replica, a non-idempotent write is never retried | test: ch_cluster_cancel::retry_policy_is_per_statement_class; ch_cluster_remote_write::non_idempotent_write_is_not_retried_onto_another_replica",
       "id": "CH-DIST-009"
     },
     {
@@ -1780,8 +1780,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: coordinator error contract",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Fail or marked partial; no silent truncation",
+      "status": "INTEGRATION TESTED",
+      "notes": "One failed shard fails the statement 159 by default; an opt-in partial result is explicitly marked and logged, never silently truncated | test: ch_cluster_partial (6/6)",
       "id": "CH-DIST-010"
     },
     {
@@ -1790,8 +1790,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: coordinator validation",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Refuse before merge",
+      "status": "INTEGRATION TESTED",
+      "notes": "A shard schema the coordinator cannot unify is a named 53 TYPE_MISMATCH distributed_schema refusal before any rows are merged | test: ch_cluster_merge::ununifiable_shard_schema_is_a_named_refusal",
       "id": "CH-DIST-011"
     },
     {
@@ -1800,8 +1800,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/distributed-ddl",
       "product_mapping": "crates/controlplane DDL",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Idempotent per shard",
+      "status": "INTEGRATION TESTED",
+      "notes": "Replaying an ON CLUSTER task id is a no-op: the shard journals the id and both journal and queue survive restart | test: ch_cluster_on_cluster::replaying_a_task_id_does_not_execute_again; ch_cluster_on_cluster::queue_and_applied_journal_survive_a_restart",
       "id": "CH-DIST-012"
     },
     {
@@ -1810,8 +1810,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/distributed_ddl_queue",
       "product_mapping": "crates/controlplane + system view",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Real status/errors",
+      "status": "INTEGRATION TESTED",
+      "notes": "One durable task plus one row per target with queued -> active -> finished or failed, and an honest failed row for an unreachable shard | test: ch_cluster_on_cluster::queue_records_one_finished_row_per_shard; ch_cluster_on_cluster::an_unreachable_shard_leaves_a_failed_row_and_fails_the_statement; ch_cluster_system (4/4)",
       "id": "CH-DIST-013"
     },
     {
@@ -1820,8 +1820,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "crates/internode backpressure",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Slow shard bounded",
+      "status": "INTEGRATION TESTED",
+      "notes": "A per-fragment permit bound keeps in-flight shards bounded, so a paused shard blocks only the next fragment while the coordinator keeps answering | test: ch_cluster_accounting::backpressure_bounds_in_flight_shards_and_the_coordinator_stays_live",
       "id": "CH-DIST-014"
     },
     {
@@ -1830,8 +1830,8 @@
       "reference": "https://clickhouse.com/docs/operations/quotas",
       "product_mapping": "crates/observability + tenancy",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Only the coordinator is_initial_query=1 row is billable; shard fragments are detail and the same rows are never charged twice | test: ch_cluster_accounting::a_distributed_select_is_billed_once_and_counters_sum_the_shards",
       "id": "CH-DIST-015"
     },
     {
@@ -1840,8 +1840,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "new: query consistency setting",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Refuse unsatisfiable level",
+      "status": "INTEGRATION TESTED",
+      "notes": "quorum waits for the group position and refuses 159 read_consistency_unsatisfied, never downgrading to a lower level | test: ch_cluster_consistency (6/6)",
       "id": "CH-DIST-016"
     },
     {
@@ -1851,7 +1851,7 @@
       "product_mapping": "new: coordinator cleanup",
       "wave": "W4",
       "status": "INVESTIGATED",
-      "notes": "Release remote resources",
+      "notes": "Cancel reaches and stops each shard, but no gate asserts remote resource release; kept INVESTIGATED",
       "id": "CH-DIST-017"
     },
     {
@@ -1860,8 +1860,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/distributed",
       "product_mapping": "crates/internode frame version",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Mismatch named error",
+      "status": "INTEGRATION TESTED",
+      "notes": "A plan IR version mismatch is refused before execution on both the coordinator and the fragment side | test: ch_cluster_fragments::fragment_version_mismatch_is_refused_before_execution; ch_cluster_fragments::coordinator_version_mismatch_is_refused_at_expansion",
       "id": "CH-DIST-018"
     },
     {
@@ -1870,8 +1870,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "controlplane + replication + internode + membership",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No Keeper/ZK",
+      "status": "INTEGRATION TESTED",
+      "notes": "Product-native replication: declaration, queue and transfer never touch Keeper; system.zookeeper stays a named 48 and no ZooKeeper client is linked | test: ch_cluster_replicated_ddl; ch_cluster_queue; ch_cluster_system::system_zookeeper_stays_not_implemented_48",
       "id": "CH-REPL-001"
     },
     {
@@ -1880,8 +1880,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "crates/membership",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Non-member gets no traffic",
+      "status": "INTEGRATION TESTED",
+      "notes": "Replica identity resolves through live membership; an unknown replica and a member without topology are refused | test: ch_cluster_replicated_ddl::unknown_replica_and_member_without_topology_are_refused",
       "id": "CH-REPL-002"
     },
     {
@@ -1890,8 +1890,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "new: part transfer over internode",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Resumable, checksummed",
+      "status": "INTEGRATION TESTED",
+      "notes": "Part transfer is checksummed and resumable: a corrupted footer/block/digest is refused before publish and an interrupted transfer resumes to a byte-identical part | test: ch_cluster_part_transfer::corrupted_footer_block_and_digest_are_refused_before_publish; ch_cluster_part_transfer::interrupted_transfer_resumes_to_the_identical_part",
       "id": "CH-REPL-003"
     },
     {
@@ -1900,8 +1900,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/replication_queue",
       "product_mapping": "new: durable queue + controlplane",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Survives restart",
+      "status": "INTEGRATION TESTED",
+      "notes": "An append-only fsynced queue journal per group survives restart, ignores only a torn final line, and a complete tombstone stops a repeat | test: ch_cluster_queue::pending_queue_entry_survives_a_restart",
       "id": "CH-REPL-004"
     },
     {
@@ -1910,8 +1910,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/replicas",
       "product_mapping": "new: replica state + system.replicas",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Never claim current",
+      "status": "INTEGRATION TESTED",
+      "notes": "Lag is committed-applied and never reported as current; a failed pull renders a real GET_PART row with num_tries and last exception | test: ch_cluster_queue::queue_reports_pending_rows_and_lag_until_catch_up",
       "id": "CH-REPL-005"
     },
     {
@@ -1920,8 +1920,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "new: catch-up from durable parts",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Refuse reads until current",
+      "status": "INTEGRATION TESTED",
+      "notes": "Catch-up is one explicit replication_tick (startup runs replication_startup); quorum reads wait for the group position or refuse 159 instead of serving stale | test: ch_cluster_queue; ch_cluster_consistency::quorum_waits_pulls_and_serves_the_committed_rows",
       "id": "CH-REPL-006"
     },
     {
@@ -1931,7 +1931,7 @@
       "product_mapping": "new: replicated insert id",
       "wave": "W4",
       "status": "INVESTIGATED",
-      "notes": "Retention window documented",
+      "notes": "No insert deduplication identity exists: queue/transfer idempotency is by part identity, not insert identity, and no retention window is implemented; held at INVESTIGATED",
       "id": "CH-REPL-007"
     },
     {
@@ -1940,8 +1940,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/distributed-ddl",
       "product_mapping": "controlplane DDL ordering",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Idempotent apply",
+      "status": "INTEGRATION TESTED",
+      "notes": "A replicated declaration targets every ready replica of every shard; apply_local clears on_cluster so a shard never re-fans out | test: ch_cluster_on_cluster::every_on_cluster_ddl_form_applies_on_every_shard; ch_cluster_on_cluster::a_shard_clears_on_cluster_instead_of_refanning_out",
       "id": "CH-REPL-008"
     },
     {
@@ -1950,8 +1950,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "new: query consistency setting",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Local/quorum/current",
+      "status": "INTEGRATION TESTED",
+      "notes": "local and current_replica serve the applied state; quorum maps to the product quorum; select_sequential_consistency 0, 1 and 2 map to local/quorum/36 | test: ch_cluster_consistency (6/6)",
       "id": "CH-REPL-009"
     },
     {
@@ -1960,8 +1960,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/replicas",
       "product_mapping": "membership heartbeat + new state",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Online/lagging/read-only/failed",
+      "status": "INTEGRATION TESTED",
+      "notes": "Health is live control-plane member status in system.replicas (is_leader, is_readonly, absolute_delay, active_replicas); a draining replica refuses its own write 159 | test: ch_cluster_failover::non_ready_member_never_acknowledges_and_reads_fail_over",
       "id": "CH-REPL-010"
     },
     {
@@ -1970,8 +1970,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "crates/controlplane + membership",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No split-brain last-writer-wins",
+      "status": "INTEGRATION TESTED",
+      "notes": "A behind replica restarted after a new part catches up with byte-identical parts; split-brain is named, never last-writer-wins | test: ch_cluster_failover::recovered_replica_catches_up_without_overwriting",
       "id": "CH-REPL-011"
     },
     {
@@ -1980,8 +1980,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "new: engine version/dedup rule",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Deterministic and tested",
+      "status": "INTEGRATION TESTED",
+      "notes": "Conflicts are refused by name: replica_identity_conflict, replica_part_conflict, replica_epoch_conflict, and the stored part is unchanged | test: ch_cluster_failover::foreign_node_publish_is_refused; ch_cluster_failover::conflicting_part_identity_is_refused; ch_cluster_failover::stale_epoch_publish_is_refused",
       "id": "CH-REPL-012"
     },
     {
@@ -1990,8 +1990,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "new: transfer identity",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Reject wrong table/partition",
+      "status": "INTEGRATION TESTED",
+      "notes": "The receiver verifies table_id, part name, schema_version, partition_id, seq, level and row count before publishing; a resume after a source change is refused | test: ch_cluster_part_transfer::identity_and_schema_mismatches_are_refused_by_name; ch_cluster_part_transfer::resume_after_a_source_change_is_refused",
       "id": "CH-REPL-013"
     },
     {
@@ -2001,7 +2001,7 @@
       "product_mapping": "crates/observability",
       "wave": "W4",
       "status": "INVESTIGATED",
-      "notes": "Queue depth/retries/failures",
+      "notes": "Queue depth/retries/failures are exposed in system.replication_queue; no metrics surface is exported, so the row stays INVESTIGATED",
       "id": "CH-REPL-014"
     },
     {
@@ -2010,8 +2010,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "new: DDL mapping to replication group",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Conflict = 36 BAD_ARGUMENTS",
+      "status": "INTEGRATION TESTED",
+      "notes": "Path conflicts are 36 BAD_ARGUMENTS naming the conflict: same path for another table, duplicate replica, malformed path or macro | test: ch_cluster_replicated_ddl::same_path_for_another_table_is_refused; ch_cluster_replicated_ddl::duplicate_replica_bound_to_another_node_is_refused; ch_cluster_replicated_ddl::malformed_paths_and_macros_are_refused_by_name",
       "id": "CH-REPL-015"
     },
     {
@@ -2020,8 +2020,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication",
       "product_mapping": "crates/membership identity",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "Unknown name refused",
+      "status": "INTEGRATION TESTED",
+      "notes": "Replica name mapping is validated against live membership; an unknown replica name is refused | test: ch_cluster_replicated_ddl::unknown_replica_and_member_without_topology_are_refused",
       "id": "CH-REPL-016"
     },
     {
@@ -2100,8 +2100,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "catalog dependency graph",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Drop/rename refused or cascaded",
+      "status": "INTEGRATION TESTED",
+      "notes": "A live MV/dictionary source refuses DROP/RENAME by name; a normal view re-resolves at read time and reports `60` | test: ch_surface_lifecycle::a_dependent_object_refuses_drop_and_rename_of_its_source; a_view_over_a_dropped_table_is_refused_at_read_time",
       "id": "CH-VIEWS-006"
     },
     {
@@ -2120,8 +2120,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "catalog + controlplane",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "CREATE/ALTER MODIFY QUERY/DROP/RENAME on the common catalog+durability path, security preserved, wrong kind refused `48`, every step survives restart | test: ch_surface_lifecycle::a_view_drops_and_renames_durably; alter_view_modify_query_replaces_and_keeps_security; wrong_kind_statements_are_refused_by_name",
       "id": "CH-VIEWS-008"
     },
     {
@@ -2270,8 +2270,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions",
       "product_mapping": "new: function registry + aggregate engine",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "count/sum/avg/min/max execute over real groups; the -If variants are registry-derived | test: ch_types_functions::aggregates_and_quantiles_finish_with_real_values; ch_analytics_aggregate",
       "id": "CH-FUNCS-001"
     },
     {
@@ -2280,8 +2280,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/any",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "any/anyLast return a real row's value per group | test: ch_analytics_aggregate::aggregate_functions_produce_real_group_values",
       "id": "CH-FUNCS-002"
     },
     {
@@ -2290,8 +2290,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/uniq",
       "product_mapping": "new: function registry + mergeable state",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "uniq/uniqExact count distinct values | test: ch_types_functions::aggregates_and_quantiles_finish_with_real_values",
       "id": "CH-FUNCS-003"
     },
     {
@@ -2300,8 +2300,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/grouparray",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Bounded by memory settings",
+      "status": "INTEGRATION TESTED",
+      "notes": "groupArray/groupUniqArray return real Array values under the aggregation memory path | test: ch_types_functions::aggregates_and_quantiles_finish_with_real_values",
       "id": "CH-FUNCS-004"
     },
     {
@@ -2310,8 +2310,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/argmin",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "argMin/argMax return the value at the extremum | test: ch_analytics_aggregate::aggregate_functions_produce_real_group_values",
       "id": "CH-FUNCS-005"
     },
     {
@@ -2320,8 +2320,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/combinators",
       "product_mapping": "new: function registry combinator",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "countIf/sumIf/avgIf/minIf/… are derived from each aggregate row and HAVING sees the finished value | test: ch_analytics_aggregate::aggregate_if_combinators_and_having",
       "id": "CH-FUNCS-006"
     },
     {
@@ -2330,8 +2330,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/combinators",
       "product_mapping": "new: function registry combinator",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "sumArray/avgArray/minArray/maxArray/anyArray/anyLastArray/countArray/uniqArray execute over Array arguments | test: ch_analytics_aggregate::array_aggregates_produce_real_values",
       "id": "CH-FUNCS-007"
     },
     {
@@ -2340,8 +2340,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/combinators",
       "product_mapping": "new: registry + AggregateFunction type",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "State round-trip",
+      "status": "INTEGRATION TESTED",
+      "notes": "-State stores the versioned state and -Merge/finalizeAggregation read it; a wrong-function state is refused 48 | test: ch_types_aggstate (4/4); ch_analytics_aggregate::aggregate_function_states_merge_across_partitions",
       "id": "CH-FUNCS-008"
     },
     {
@@ -2350,8 +2350,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/quantile",
       "product_mapping": "new: registry + mergeable state",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "quantile/quantileExact/…Low/…High compute over real values; the level argument is not threaded (default 0.5) | test: ch_types_functions::aggregates_and_quantiles_finish_with_real_values",
       "id": "CH-FUNCS-009"
     },
     {
@@ -2360,8 +2360,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/median",
       "product_mapping": "new: registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "median is the fixed 0.5 quantile | test: ch_analytics_aggregate::aggregate_functions_produce_real_group_values",
       "id": "CH-FUNCS-010"
     },
     {
@@ -2370,8 +2370,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/stddevpop",
       "product_mapping": "new: registry + mergeable state",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "stddevPop/Samp and varPop/Samp compute real moments | test: ch_types_functions::aggregates_and_quantiles_finish_with_real_values",
       "id": "CH-FUNCS-011"
     },
     {
@@ -2380,8 +2380,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/corr",
       "product_mapping": "new: registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "covarPop/covarSamp/corr compute real values | test: ch_types_functions::aggregates_and_quantiles_finish_with_real_values",
       "id": "CH-FUNCS-012"
     },
     {
@@ -2391,7 +2391,7 @@
       "product_mapping": "new: registry",
       "wave": "W3",
       "status": "NOT INVESTIGATED",
-      "notes": "Bounded heaps details pending",
+      "notes": "topK/topKWeighted are absent from the registry and therefore 46; no bounded-heap state ships",
       "id": "CH-FUNCS-013"
     },
     {
@@ -2401,7 +2401,7 @@
       "product_mapping": "new: registry",
       "wave": "W3",
       "status": "NOT INVESTIGATED",
-      "notes": "Map state merge details pending",
+      "notes": "sumMap/minMap/maxMap are absent from the registry and therefore 46",
       "id": "CH-FUNCS-014"
     },
     {
@@ -2410,8 +2410,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/array-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "arrayConcat/length/empty/notEmpty/arraySlice/arrayReverse/arrayPush*/range are one registry table; lambdas are absent | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-015"
     },
     {
@@ -2421,7 +2421,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "indexOf/has/count",
+      "notes": "has/hasAll/hasAny/indexOf/countEqual are registry rows; the gate exercises only the bind/type refusal, not a positive value",
       "id": "CH-FUNCS-016"
     },
     {
@@ -2431,7 +2431,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "arrayMap/arrayFilter",
+      "notes": "arrayMap/arrayFilter (lambdas) are absent from the registry and therefore 46; no lambda evaluation model ships",
       "id": "CH-FUNCS-017"
     },
     {
@@ -2441,7 +2441,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "arraySort/arrayReverseSort/arrayDistinct/arrayEnumerate are registry rows; no wave gate executes them",
       "id": "CH-FUNCS-018"
     },
     {
@@ -2450,8 +2450,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/string-search-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "UTF-8 semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "startsWith/endsWith/position/positionUTF8/like/match/extract/replaceAll are registry rows; the gate exercises the search members | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-019"
     },
     {
@@ -2460,8 +2460,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/splitting-merging-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "concat/concatWithSeparator/substring/splitByChar/splitByString | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-020"
     },
     {
@@ -2470,8 +2470,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/string-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "upper/lower/upperUTF8/lowerUTF8/trim* and the ucase/lcase aliases | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-021"
     },
     {
@@ -2481,7 +2481,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "Bounded regex complexity",
+      "notes": "match/extract are registry rows; no wave gate executes them and no regex-complexity bound is proven",
       "id": "CH-FUNCS-022"
     },
     {
@@ -2490,8 +2490,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/date-time-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Timezone-aware",
+      "status": "INTEGRATION TESTED",
+      "notes": "toYear/toQuarter/toMonth/toDayOf*/toHour/toMinute/toSecond/toUnixTimestamp/toYYYYMM… | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-023"
     },
     {
@@ -2501,7 +2501,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "toStartOfYear/Quarter/Month/Week/Day/Hour/Minute/toMonday are registry rows; no wave gate executes them",
       "id": "CH-FUNCS-024"
     },
     {
@@ -2511,7 +2511,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "dateAdd/dateSub/add*/subtract* are registry rows; the Interval type itself is refused 48",
       "id": "CH-FUNCS-025"
     },
     {
@@ -2521,7 +2521,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "formatDateTime/parseDateTimeBestEffort are registry rows; no wave gate executes them",
       "id": "CH-FUNCS-026"
     },
     {
@@ -2530,8 +2530,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/json-functions",
       "product_mapping": "new: registry over bounded JSON",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Refuse beyond bound",
+      "status": "INTEGRATION TESTED",
+      "notes": "JSONExtract* read the bounded document; a path deeper than max_dynamic_depth is 36 naming the bound | test: ch_types_functions::json_functions_read_the_bounded_document",
       "id": "CH-FUNCS-027"
     },
     {
@@ -2540,8 +2540,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/json-functions",
       "product_mapping": "new: registry",
       "wave": "W3",
-      "status": "NOT INVESTIGATED",
-      "notes": "Full function set pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "JSONHas/JSONLength/JSONType/JSONExtractKeys are registry rows over the bounded document | test: ch_types_functions::json_functions_read_the_bounded_document",
       "id": "CH-FUNCS-028"
     },
     {
@@ -2550,8 +2550,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/math-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Special values",
+      "status": "INTEGRATION TESTED",
+      "notes": "abs/round/floor/ceil/trunc/exp*/log*/sqrt/pow/trig/greatest/least/isNaN… return their declared types | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-029"
     },
     {
@@ -2560,8 +2560,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/conditional-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Lazy where documented",
+      "status": "INTEGRATION TESTED",
+      "notes": "if/multiIf/nullIf/ifNull/coalesce/isNull/isNotNull/toNullable/assumeNotNull | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-030"
     },
     {
@@ -2570,8 +2570,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/operators",
       "product_mapping": "new: chsql + registry",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Comparison/logical operators return Bool and share the one coerce rule table with IN/UNION | test: ch_types_cast::implicit_rules_for_comparison_in_and_union",
       "id": "CH-FUNCS-031"
     },
     {
@@ -2580,8 +2580,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/encoding-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "hex/unhex/base64Encode/base64Decode | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-032"
     },
     {
@@ -2590,8 +2590,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/hash-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Documented byte results",
+      "status": "INTEGRATION TESTED",
+      "notes": "MD5/SHA1/SHA224/SHA256/SHA384/SHA512/cityHash64/sipHash64/xxHash64/crc32 with documented byte results | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-033"
     },
     {
@@ -2600,8 +2600,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/bit-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Width/sign preserved",
+      "status": "INTEGRATION TESTED",
+      "notes": "bitAnd/bitOr/bitXor/bitNot/bitShift*/bitCount/bitTest* preserve width and sign | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-034"
     },
     {
@@ -2610,8 +2610,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/ip-address-functions",
       "product_mapping": "new: function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "toIPv4/toIPv6/IPv4NumToString/IPv4StringToNum/IPv6*/isIPv4String/isIPv6String/IPv4ToIPv6/IPv4CIDRToRange | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-035"
     },
     {
@@ -2621,7 +2621,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "NOT INVESTIGATED",
-      "notes": "Subset not selected",
+      "notes": "pointInPolygon/pointInEllipses/greatCircleDistance are registry rows; no wave gate executes them",
       "id": "CH-FUNCS-036"
     },
     {
@@ -2630,8 +2630,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/window-functions",
       "product_mapping": "new: query engine window",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Window function set executes with real frames/peers | test: ch_analytics_window::rank_and_dense_rank_share_peer_groups",
       "id": "CH-FUNCS-037"
     },
     {
@@ -2640,8 +2640,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/table-functions",
       "product_mapping": "new: registry + safe readers",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "External functions refused",
+      "status": "INTEGRATION TESTED",
+      "notes": "numbers/numbers_mt/values/generateRandom are real row sources capped by spacestorage_max_table_function_rows (241 above the cap); external table functions are 48 by name, an unknown one 46. numbers_mt is the same single-process source; values/generateRandom take one column | test: ch_types_functions::table_functions_are_real_row_sources; table_function_refusals_are_named",
       "id": "CH-FUNCS-038"
     },
     {
@@ -2660,8 +2660,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/other-functions",
       "product_mapping": "new: registry over real process/tenant state",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "No fake constants",
+      "status": "INTEGRATION TESTED",
+      "notes": "version/currentDatabase/currentUser/hostName/uptime/timezone read real session or process state | test: ch_types_functions::scalar_families_return_their_declared_type",
       "id": "CH-FUNCS-040"
     },
     {
@@ -2670,8 +2670,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/type-conversion-functions",
       "product_mapping": "new: registry + types",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "CAST/::/toTypeName/accurateCast are registry rows sharing the one coerce rule table | test: ch_types_cast (3/3)",
       "id": "CH-FUNCS-041"
     },
     {
@@ -2681,7 +2681,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "NOT INVESTIGATED",
-      "notes": "Function list pending",
+      "notes": "UUID functions are absent from the registry and therefore 46",
       "id": "CH-FUNCS-042"
     },
     {
@@ -2691,7 +2691,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "NOT INVESTIGATED",
-      "notes": "String-only, no fetch",
+      "notes": "URL functions are absent from the registry and therefore 46",
       "id": "CH-FUNCS-043"
     },
     {
@@ -2701,7 +2701,7 @@
       "product_mapping": "new: function registry",
       "wave": "W3",
       "status": "NOT INVESTIGATED",
-      "notes": "Lambda evaluation model pending",
+      "notes": "Higher-order functions are absent from the registry and therefore 46 (arrayMap/arrayFilter named in the refusal)",
       "id": "CH-FUNCS-044"
     },
     {
@@ -2710,8 +2710,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions",
       "product_mapping": "new: semantic analysis + code 46",
       "wave": "W0",
-      "status": "INVESTIGATED",
-      "notes": "Name included",
+      "status": "INTEGRATION TESTED",
+      "notes": "An unknown scalar is 46 naming it, wrong arity 36 and a wrong argument type 53 | test: ch_types_functions::unknown_and_mistyped_calls_are_named_refusals",
       "id": "CH-FUNCS-045"
     },
     {
@@ -2720,8 +2720,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats/Native",
       "product_mapping": "new: columnar block encode/decode",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "All implemented types",
+      "status": "INTEGRATION TESTED",
+      "notes": "Native writes every W3 type; INSERT ... FORMAT is refused on the native protocol because it carries blocks, not an out-of-band payload. LowCardinality degrades to the plain wire type | test: ch_types_scalar; ch_types_composite::native_and_rowbinary_round_trip_composites",
       "id": "CH-FORMATS-001"
     },
     {
@@ -2730,8 +2730,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats/RowBinary",
       "product_mapping": "new: per-row encode/decode",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Null/composite encoding",
+      "status": "INTEGRATION TESTED",
+      "notes": "RowBinary writes/reads scalars, composites and a 1-byte null flag | test: ch_types_scalar; ch_types_composite::native_and_rowbinary_round_trip_composites; ch_types_nullable::formats_carry_null",
       "id": "CH-FORMATS-002"
     },
     {
@@ -2741,7 +2741,7 @@
       "product_mapping": "new: header + row encode",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "RowBinaryWithNames is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-003"
     },
     {
@@ -2751,7 +2751,7 @@
       "product_mapping": "new: header + types + rows",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "RowBinaryWithNamesAndTypes is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-004"
     },
     {
@@ -2760,8 +2760,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats/CSV",
       "product_mapping": "new: format layer",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Escaping/quoting/null",
+      "status": "INTEGRATION TESTED",
+      "notes": "CSV writes/reads the W3 types; NULL is \\N and composite text is ClickHouse-escaped; INSERT FORMAT CSV input is refused 48 before the payload | test: ch_types_nullable::formats_carry_null; ch_types_composite::text_and_json_formats_spell_composites",
       "id": "CH-FORMATS-005"
     },
     {
@@ -2771,7 +2771,7 @@
       "product_mapping": "new: format layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "CSVWithNames is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-006"
     },
     {
@@ -2781,7 +2781,7 @@
       "product_mapping": "new: format layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "CSVWithNamesAndTypes is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-007"
     },
     {
@@ -2790,8 +2790,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats/TabSeparated",
       "product_mapping": "new: format layer",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "TSV writes/reads the W3 types; NULL is \\N and composite text is ClickHouse-escaped; INSERT FORMAT TSV input is refused 48 before the payload | test: ch_types_nullable::formats_carry_null; ch_types_composite::text_and_json_formats_spell_composites",
       "id": "CH-FORMATS-008"
     },
     {
@@ -2801,7 +2801,7 @@
       "product_mapping": "new: format layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "TSVWithNames is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-009"
     },
     {
@@ -2811,7 +2811,7 @@
       "product_mapping": "new: format layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "TSVWithNamesAndTypes is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-010"
     },
     {
@@ -2821,7 +2821,7 @@
       "product_mapping": "new: format layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "Number/date/binary representation",
+      "notes": "JSON (block) is not recognised by the format table, so it is refused before a row rather than emitted; JSONEachRow is the shipped JSON path",
       "id": "CH-FORMATS-011"
     },
     {
@@ -2831,7 +2831,7 @@
       "product_mapping": "new: format layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "JSONCompact is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-012"
     },
     {
@@ -2840,8 +2840,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats/JSONEachRow",
       "product_mapping": "new: streaming format layer",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Backpressure",
+      "status": "INTEGRATION TESTED",
+      "notes": "JSONEachRow renders null as JSON null and the canonical enum/date/text forms; INSERT FORMAT JSONEachRow input is refused 48 before the payload | test: ch_types_nullable::formats_carry_null; ch_types_enum::enum_text_and_json_are_the_canonical_name",
       "id": "CH-FORMATS-013"
     },
     {
@@ -2851,7 +2851,7 @@
       "product_mapping": "new: streaming format layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "JSONCompactEachRow is not recognised by the format table, so it is refused before a row rather than emitted",
       "id": "CH-FORMATS-014"
     },
     {
@@ -2860,8 +2860,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats/XML",
       "product_mapping": "new: format layer",
       "wave": "W3",
-      "status": "NOT INVESTIGATED",
-      "notes": "Schema details pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "XML is one <result> root of <row> children; a valid column name is its own tag and any other name is <field name=…>; the same rows are accepted on input by a bounded flat-element scanner | test: ch_types_formats::xml_output_and_input_round_trip",
       "id": "CH-FORMATS-015"
     },
     {
@@ -2870,8 +2870,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats/Parquet",
       "product_mapping": "new: bounded writer/reader or refusal",
       "wave": "W3",
-      "status": "NOT INVESTIGATED",
-      "notes": "Dependency/format subset decision pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "Refused 48 NOT_IMPLEMENTED by name before the first output byte; no Parquet reader/writer ships | test: ch_types_formats::binary_formats_are_refused_by_name_before_rows",
       "id": "CH-FORMATS-016"
     },
     {
@@ -2880,8 +2880,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats",
       "product_mapping": "new: bounded writer/reader or refusal",
       "wave": "W3",
-      "status": "NOT INVESTIGATED",
-      "notes": "Per-format decision pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "MsgPack is hand-written RFC 8949 and round-trips scalars/arrays/tuples/maps/nullable/low-cardinality/JSON/dates/wide ints (aggregate states, Variant/Dynamic and geo are refused by name). ORC/Arrow/Avro/Protobuf are refused 48 by name before a row | test: ch_types_formats::msgpack_output_and_input_round_trip; binary_formats_are_refused_by_name_before_rows",
       "id": "CH-FORMATS-017"
     },
     {
@@ -2891,7 +2891,7 @@
       "product_mapping": "new: streaming layer",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "No unbounded buffer",
+      "notes": "Per-block incremental INSERT FORMAT is durable (T173), but an explicit backpressure/cancel test does not exist, so the row stays at INVESTIGATED",
       "id": "CH-FORMATS-018"
     },
     {
@@ -2900,8 +2900,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats",
       "product_mapping": "new: format layer",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Row/column identified",
+      "status": "INTEGRATION TESTED",
+      "notes": "A bad value in a later INSERT FORMAT block returns 27 naming block/row/column; complete earlier blocks stay durable | test: ch_types_formats::bad_row_in_second_block_keeps_the_durable_prefix",
       "id": "CH-FORMATS-019"
     },
     {
@@ -2910,8 +2910,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats",
       "product_mapping": "new: format selection + code 48",
       "wave": "W0",
-      "status": "INVESTIGATED",
-      "notes": "Before first row",
+      "status": "INTEGRATION TESTED",
+      "notes": "A recognised but unimplemented binary format is refused 48 by name before the first output byte and before an input payload is read | test: ch_types_formats::binary_formats_are_refused_by_name_before_rows",
       "id": "CH-FORMATS-020"
     },
     {
@@ -2981,7 +2981,7 @@
       "product_mapping": "crates/codec LZ4",
       "wave": "W7",
       "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W7 (plan Risk #5): native LZ4 compression is refused `48` in W1",
+      "notes": "Re-waved W1→W7 (plan Risk #5). T216 decision: not implemented; a non-zero `Query.compression` (LZ4) is refused `48` by name and a full stock-client Query frame is refused `62` at `client_info` with the byte offset — gate `ch_complete_native.rs`, `contracts/wire-refusals.md` §1.1",
       "id": "CH-PROTO-007"
     },
     {
@@ -2991,7 +2991,7 @@
       "product_mapping": "crates/codec ZSTD",
       "wave": "W7",
       "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W7 (plan Risk #5): native ZSTD compression is refused `48` in W1",
+      "notes": "Re-waved W1→W7 (plan Risk #5). T216 decision: not implemented; a non-zero `Query.compression` (ZSTD) is refused `48` by name and a full stock-client Query frame is refused `62` at `client_info` with the byte offset — gate `ch_complete_native.rs`, `contracts/wire-refusals.md` §1.1",
       "id": "CH-PROTO-008"
     },
     {
@@ -3010,8 +3010,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/http",
       "product_mapping": "handler + format layer",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "Backpressure",
+      "status": "INTEGRATION TESTED",
+      "notes": "HTTP carries INSERT ... FORMAT in ?query= with the rows in the body; XML/MsgPack stream both ways and per-block errors name block/row/column | test: ch_types_formats (5/5)",
       "id": "CH-PROTO-010"
     },
     {
@@ -3021,7 +3021,7 @@
       "product_mapping": "crates/codec",
       "wave": "W3",
       "status": "INVESTIGATED",
-      "notes": "LZ4/ZSTD only",
+      "notes": "HTTP LZ4/ZSTD compression is not implemented; identity is the only encoded body",
       "id": "CH-PROTO-011"
     },
     {
@@ -3050,8 +3050,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/cli",
       "product_mapping": "chsql parameter binding",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "No SQL concatenation",
+      "status": "INTEGRATION TESTED",
+      "notes": "Parameter binding before name resolution; no SQL concatenation | test: ch_analytics_params::typed_parameters_resolve_to_the_supplied_values",
       "id": "CH-PROTO-014"
     },
     {
@@ -3070,8 +3070,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/databases",
       "product_mapping": "live catalog snapshot",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W2 (plan Risk #5): `system.databases` refuses `48` in W1",
+      "status": "INTEGRATION TESTED",
+      "notes": "Live per-tenant `system.databases` row from the catalog; a dropped table leaves no row | test: ch_surface_system::databases_and_parts_columns_describe_live_state; ch_surface_refusals::a_table_with_no_backing_state_has_no_row",
       "id": "CH-SYSTEM-001"
     },
     {
@@ -3110,8 +3110,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/parts_columns",
       "product_mapping": "live part column stats",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Re-waved W1→W2 (plan Risk #5): `system.parts_columns` refuses `48` in W1",
+      "status": "INTEGRATION TESTED",
+      "notes": "One `system.parts_columns` row per stored column per part with real bytes; a table with no part contributes none | test: ch_surface_system::databases_and_parts_columns_describe_live_state",
       "id": "CH-SYSTEM-005"
     },
     {
@@ -3130,8 +3130,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/mutations",
       "product_mapping": "live mutation state",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.mutations reports real is_done/parts_to_do/command | test: ch_analytics_mutations::update_and_delete_are_durable_and_never_double_applied",
       "id": "CH-SYSTEM-007"
     },
     {
@@ -3140,8 +3140,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/replicas",
       "product_mapping": "live replica state",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.replicas is built from live control-plane state with exact columns and types, filtered per session namespace | test: ch_cluster_system::cluster_system_tables_have_exact_columns_and_types; ch_cluster_system::cluster_system_tables_report_live_state; ch_cluster_failover",
       "id": "CH-SYSTEM-008"
     },
     {
@@ -3150,8 +3150,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/replication_queue",
       "product_mapping": "durable queue",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.replication_queue renders real pending rows (source_replica, num_tries, last_exception) and is filtered per namespace | test: ch_cluster_system::cluster_system_tables_report_live_state; ch_cluster_system::rows_are_filtered_per_session_namespace_for_two_tenants; ch_cluster_queue",
       "id": "CH-SYSTEM-009"
     },
     {
@@ -3160,8 +3160,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/distributed_ddl_queue",
       "product_mapping": "controlplane DDL state",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.distributed_ddl_queue reports queued, active, finished or failed per target from the durable task log | test: ch_cluster_system::cluster_system_tables_have_exact_columns_and_types; ch_cluster_on_cluster (9/9)",
       "id": "CH-SYSTEM-010"
     },
     {
@@ -3170,8 +3170,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/processes",
       "product_mapping": "live query registry",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.processes is the live statement row | test: ch_analytics_system_logs::successful_statement_lands_once_in_query_log_and_processes_end",
       "id": "CH-SYSTEM-011"
     },
     {
@@ -3180,8 +3180,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/query_log",
       "product_mapping": "bounded real log",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "Restart loss documented",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.query_log records one finish/exception row per statement; restart loss documented | test: ch_analytics_system_logs::successful_statement_lands_once_in_query_log_and_processes_end; failed_statement_records_the_real_exception_code",
       "id": "CH-SYSTEM-012"
     },
     {
@@ -3190,8 +3190,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/part_log",
       "product_mapping": "bounded real log",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.part_log records new/merge/remove with real metadata | test: ch_analytics_system_logs::part_log_records_new_merge_and_remove_with_real_metadata",
       "id": "CH-SYSTEM-013"
     },
     {
@@ -3200,8 +3200,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/metrics",
       "product_mapping": "observability registry",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Live per-tenant counters (Tables/Parts/Rows) from the engine registry | test: ch_surface_system::metrics_events_and_asynchronous_metrics_are_live_counters; every_system_row_is_filtered_per_tenant",
       "id": "CH-SYSTEM-014"
     },
     {
@@ -3210,8 +3210,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/events",
       "product_mapping": "observability registry",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Live per-tenant counters (InsertedRows/Query), never a fabricated row | test: ch_surface_system::metrics_events_and_asynchronous_metrics_are_live_counters",
       "id": "CH-SYSTEM-015"
     },
     {
@@ -3220,8 +3220,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/asynchronous_metrics",
       "product_mapping": "observability registry",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Live per-tenant async metrics (NumberOfTables/NumberOfParts/TotalBytes/TotalRows) | test: ch_surface_system::metrics_events_and_asynchronous_metrics_are_live_counters",
       "id": "CH-SYSTEM-016"
     },
     {
@@ -3230,8 +3230,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/settings",
       "product_mapping": "real setting registry",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.settings exposes the documented and effective value | test: ch_analytics_settings::system_settings_show_the_session_value",
       "id": "CH-SYSTEM-017"
     },
     {
@@ -3240,8 +3240,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/clusters",
       "product_mapping": "controlplane topology",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.clusters is live cluster-scoped metadata (hosts/shards), identical for two tenants and naming no tenant object | test: ch_cluster_system::cluster_system_tables_report_live_state; ch_cluster_system::rows_are_filtered_per_session_namespace_for_two_tenants",
       "id": "CH-SYSTEM-018"
     },
     {
@@ -3260,8 +3260,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/functions",
       "product_mapping": "function registry",
       "wave": "W3",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.functions is rendered from the one registry: one row per function/alias with alias_to, so an absent function cannot appear | test: ch_types_functions::system_functions_lists_exactly_the_registry",
       "id": "CH-SYSTEM-020"
     },
     {
@@ -3270,8 +3270,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/data_skipping_indices",
       "product_mapping": "columnar index metadata",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Only a declared index has a row, with real part/byte metadata | test: ch_surface_system::data_skipping_indices_lists_only_declared_indexes; ch_surface_skipping::a_declared_index_is_listed_with_real_part_metadata",
       "id": "CH-SYSTEM-021"
     },
     {
@@ -3281,7 +3281,7 @@
       "product_mapping": "refused by name (48)",
       "wave": "W0",
       "status": "INVESTIGATED",
-      "notes": "No empty table",
+      "notes": "`system.zookeeper` has no backing state and refuses `48` by name, never an empty success | test: ch_surface_refusals::every_table_with_no_backing_state_refuses_by_name; a_refused_system_table_fails_the_real_statement_path",
       "id": "CH-SYSTEM-022"
     },
     {
@@ -3300,8 +3300,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables",
       "product_mapping": "design constraint",
       "wave": "W0",
-      "status": "INVESTIGATED",
-      "notes": "No headers-only table",
+      "status": "INTEGRATION TESTED",
+      "notes": "A dropped table omits its `system.tables`/`system.parts_columns`/`system.databases` rows | test: ch_surface_refusals::a_table_with_no_backing_state_has_no_row",
       "id": "CH-SYSTEM-024"
     },
     {
@@ -3310,8 +3310,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/databases",
       "product_mapping": "crates/admin-ui + system.databases",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_catalog.rs: real system.databases, tenant scoped",
       "id": "CH-UI-001"
     },
     {
@@ -3320,8 +3320,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/tables",
       "product_mapping": "admin-ui + system.tables",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_catalog.rs: real system.tables, tenant scoped",
       "id": "CH-UI-002"
     },
     {
@@ -3330,8 +3330,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/columns",
       "product_mapping": "admin-ui + system.columns",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "Type details",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_catalog.rs: real system.columns with declared type details",
       "id": "CH-UI-003"
     },
     {
@@ -3340,8 +3340,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/http",
       "product_mapping": "admin-ui console + chsql",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_editor.rs: real query text editor over the console shell",
       "id": "CH-UI-004"
     },
     {
@@ -3350,8 +3350,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/columns",
       "product_mapping": "admin-ui + catalog",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_catalog.rs + ch_ui_editor.rs: completion reads real system.* objects, bound 200",
       "id": "CH-UI-005"
     },
     {
@@ -3360,8 +3360,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/http",
       "product_mapping": "admin-ui + handler",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "Same auth/admission",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_editor.rs: execution through execute_sql_async, same authz/admission as SQL",
       "id": "CH-UI-006"
     },
     {
@@ -3370,8 +3370,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/query_log",
       "product_mapping": "admin-ui + query_log",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "Tenant filtered",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_history.rs: system.query_log filtered to caller login and tenant",
       "id": "CH-UI-007"
     },
     {
@@ -3380,8 +3380,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/explain",
       "product_mapping": "admin-ui + EXPLAIN/profile",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "Real plan",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_history.rs: EXPLAIN runs through the handler, entry carries recorded counters",
       "id": "CH-UI-008"
     },
     {
@@ -3390,8 +3390,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/http",
       "product_mapping": "admin-ui + SQL",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "Bounded page size",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_browse.rs: bounded real SELECT page",
       "id": "CH-UI-009"
     },
     {
@@ -3400,8 +3400,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/http",
       "product_mapping": "admin-ui + SQL",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_browse.rs: filter/sort/column selection compose one real SELECT",
       "id": "CH-UI-010"
     },
     {
@@ -3410,8 +3410,8 @@
       "reference": "https://clickhouse.com/docs/interfaces/formats",
       "product_mapping": "admin-ui + formats",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "Supported formats only",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_browse.rs: insert and export through the same gate, engine FormatKind only",
       "id": "CH-UI-011"
     },
     {
@@ -3420,8 +3420,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/parts",
       "product_mapping": "admin-ui + system.parts",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_parts.rs: real system.parts and authorized DETACH/ATTACH/DROP PARTITION ID",
       "id": "CH-UI-012"
     },
     {
@@ -3430,8 +3430,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/data_skipping_indices",
       "product_mapping": "admin-ui + system tables",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_parts.rs: real system.data_skipping_indices, inspect only (no index DDL)",
       "id": "CH-UI-013"
     },
     {
@@ -3440,8 +3440,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "admin-ui + catalog",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_views_dicts.rs: real views list and DROP VIEW through SQL",
       "id": "CH-UI-014"
     },
     {
@@ -3450,8 +3450,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/dictionaries",
       "product_mapping": "admin-ui + dictionaries",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_views_dicts.rs: real system.dictionaries and SYSTEM RELOAD DICTIONARY through SQL",
       "id": "CH-UI-015"
     },
     {
@@ -3460,8 +3460,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/clusters",
       "product_mapping": "admin-ui + controlplane",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_operations.rs: real system.clusters on a two-node lab",
       "id": "CH-UI-016"
     },
     {
@@ -3470,8 +3470,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/replicas",
       "product_mapping": "admin-ui + replica state",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_operations.rs: real system.replicas/replication_queue health and lag",
       "id": "CH-UI-017"
     },
     {
@@ -3480,8 +3480,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/merges",
       "product_mapping": "admin-ui + live state",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_operations.rs: real merges/mutations/processes/metrics, authorized cancel",
       "id": "CH-UI-018"
     },
     {
@@ -3490,8 +3490,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/settings",
       "product_mapping": "admin-ui + authz",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_operations.rs + ch_ui_authz.rs: real system.settings and caller 014/tenancy rights",
       "id": "CH-UI-019"
     },
     {
@@ -3500,8 +3500,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables",
       "product_mapping": "design constraint",
       "wave": "W6",
-      "status": "INVESTIGATED",
-      "notes": "Absent if no backend",
+      "status": "INTEGRATION TESTED",
+      "notes": "gate ch_ui_authz.rs: probe table equals CH_UI_PATHS, every route reaches the SQL gate, absent backend has no route",
       "id": "CH-UI-020"
     },
     {
@@ -3551,7 +3551,7 @@
       "product_mapping": "crates/authz",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "497",
+      "notes": "dictGet authorization stays at the tenancy boundary: a cross-tenant dictionary read is `497`, but no per-dictionary grant table exists, so the row stays INVESTIGATED rather than claiming per-object grants | test: ch_surface_dictget",
       "id": "CH-SEC-005"
     },
     {
@@ -3571,7 +3571,7 @@
       "product_mapping": "crates/authz + controlplane",
       "wave": "W4",
       "status": "INVESTIGATED",
-      "notes": "Refuse whole statement",
+      "notes": "No statement-wide privilege check for ON CLUSTER is gated; only per-shard grant propagation (CH-SEC-008) is proven; held at INVESTIGATED",
       "id": "CH-SEC-007"
     },
     {
@@ -3580,8 +3580,8 @@
       "reference": "https://clickhouse.com/docs/operations/access-rights",
       "product_mapping": "internode auth context",
       "wave": "W4",
-      "status": "INVESTIGATED",
-      "notes": "No broader privilege",
+      "status": "INTEGRATION TESTED",
+      "notes": "Principal namespace and grant bits are forwarded; a missing or narrower grant is 497 before the shard executes and grant bits are never widened | test: ch_cluster_remote_read::principal_namespace_and_grants_are_forwarded; ch_cluster_remote_read::missing_read_grant_is_refused_before_execution; ch_cluster_remote_read::exact_grant_bits_are_never_widened",
       "id": "CH-SEC-008"
     },
     {
@@ -3661,7 +3661,7 @@
       "product_mapping": "authz + observability redaction",
       "wave": "W1",
       "status": "INTEGRATION TESTED",
-      "notes": "No secrets in logs/system/logs | test: ch_core_wire",
+      "notes": "No secrets in logs/system/logs; W7 adds credential redaction (key=value, IDENTIFIED BY, URI user-info) before a statement is stored in system.query_log/system.processes, leaving the executed SQL intact | test: ch_core_wire; ch_complete_errors::credential_values_never_reach_the_query_log",
       "id": "CH-SEC-016"
     },
     {
@@ -3669,9 +3669,9 @@
       "feature": "Audit events",
       "reference": "https://clickhouse.com/docs/operations/access-rights",
       "product_mapping": "crates/authz audit",
-      "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "DDL/grants/refusals",
+      "wave": "W7",
+      "status": "INTEGRATION TESTED",
+      "notes": "One bounded in-memory AuditLog with closed fields time/principal/action/object/decision: DDL allow/deny, refusal outcomes and dictionary access are recorded and no record carries SQL text or a value. The log is not durable across restart and no grant table exists (system.grants/users/roles stay `48`) | test: ch_complete_errors::refused_ddl_is_audited_as_a_denial; dictionary_reads_are_audited_by_object",
       "id": "CH-SEC-017"
     },
     {
@@ -3700,8 +3700,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/rename",
       "product_mapping": "catalog + columnar manifest",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Rename/exchange/move-partition atomicity on the common catalog path | test: ch_analytics_ddl_atomic::exchange_tables_swaps_names_and_survives_restart; ch_analytics_partitions::move_partition_between_tables_survives_restart",
       "id": "CH-OPS-002"
     },
     {
@@ -3710,8 +3710,8 @@
       "reference": "https://clickhouse.com/docs/operations/backup",
       "product_mapping": "crates/backup + columnar",
       "wave": "W7",
-      "status": "NOT INVESTIGATED",
-      "notes": "Coverage/verification pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "`CBAK` v1 part-level export/verify/restore: trailer written last, body CRC32, per-artifact size+CRC32 and a footer manifest with the descriptor; a truncated/bit-flipped/schema-mismatched backup is a named refusal and publishes nothing. Parts and the .sidx sidecar restore into a new table (identity is re-bound under the same key, sealed blocks and sealed sidecar re-sealed), and the wrong key fails closed | test: ch_complete_backup::a_part_plus_sidecar_backup_restores_into_a_new_table_and_prunes; a_truncated_or_corrupt_backup_is_refused_and_leaves_no_partial_table; an_encrypted_backup_restores_with_its_key_and_the_wrong_key_fails_closed",
       "id": "CH-OPS-003"
     },
     {
@@ -3751,7 +3751,7 @@
       "product_mapping": "node health + storage/replication",
       "wave": "W1",
       "status": "INTEGRATION TESTED",
-      "notes": "test: ch_core_wire",
+      "notes": "Health/readiness is a live `NodeHealth` view: `system.metrics` publishes Ready/ReadonlyNode/ReplicationPaused/DiskLow/EncryptedTables, `system.events` counts WriteRefused/MergesPaused, and a paused merge/replication scheduler is visible without pretending to run | test: ch_core_wire; ch_complete_operability::degraded_modes_refuse_writes_and_are_visible_in_health_metrics_and_events; runbook_hooks_require_authorization_and_pause_the_real_schedulers",
       "id": "CH-OPS-007"
     },
     {
@@ -3760,8 +3760,8 @@
       "reference": "https://clickhouse.com/docs/operations",
       "product_mapping": "explicit read-only/paused state",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "No false write ack",
+      "status": "INTEGRATION TESTED",
+      "notes": "ReadOnly/ReplicationPaused/DiskLow are explicit modes: writes refuse `164 READONLY`/`243 NOT_ENOUGH_SPACE` before acknowledgement, reads keep serving, a paused merge returns no merge and a paused puller stops replicating, and readiness drops for write-stopping modes but not for a paused puller | test: ch_complete_operability::degraded_modes_refuse_writes_and_are_visible_in_health_metrics_and_events",
       "id": "CH-OPS-008"
     },
     {
@@ -3770,8 +3770,8 @@
       "reference": "https://clickhouse.com/docs/operations/settings/query-complexity",
       "product_mapping": "system.settings",
       "wave": "W2",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Result rows, node/namespace concurrency, admitted memory and index_granularity are documented settings read from the enforced constants; part-size, JSON-depth and dictionary-size limits are declared deviations (no such cap/type in this build) | test: ch_analytics_settings::enforced_admission_limits_are_documented_and_observable; system_settings_show_the_session_value",
       "id": "CH-OPS-009"
     },
     {
@@ -3780,8 +3780,8 @@
       "reference": "https://clickhouse.com/docs/operations/errors",
       "product_mapping": "new: error map",
       "wave": "W0",
-      "status": "INVESTIGATED",
-      "notes": "Per surface",
+      "status": "INTEGRATION TESTED",
+      "notes": "Each surface maps to a ClickHouse code plus a stable name: 164 READONLY, 243 NOT_ENOUGH_SPACE, 497 ACCESS_DENIED, 48 part_encryption, 1000 decryption_unavailable and 57 table_already_exists are asserted from the executed path, and a refusal names only the object, never the statement | test: ch_complete_errors::each_refusal_has_its_code_and_name_and_names_only_the_object; refused_ddl_is_audited_as_a_denial",
       "id": "CH-OPS-010"
     },
     {
@@ -3790,8 +3790,8 @@
       "reference": "https://clickhouse.com/docs/operations",
       "product_mapping": "drain/cancel/pause hooks",
       "wave": "W7",
-      "status": "NOT INVESTIGATED",
-      "notes": "Scope pending",
+      "status": "INTEGRATION TESTED",
+      "notes": "Runbook hooks (drain, cancel-all, pause/resume merges and replication) are callable only through a RunbookAuthorization issued by authorize_runbook; a non-operator is `497`, every call is audited, drain really flushes the memtable and a paused scheduler really stops | test: ch_complete_operability::runbook_hooks_require_authorization_and_pause_the_real_schedulers",
       "id": "CH-OPS-011"
     },
     {
@@ -3830,8 +3830,8 @@
       "reference": "https://clickhouse.com/docs/operations",
       "product_mapping": "existing conformance",
       "wave": "W7",
-      "status": "INVESTIGATED",
-      "notes": "With ch-* off/on",
+      "status": "INTEGRATION TESTED",
+      "notes": "The `ch-complete` profile folds `complete-product`, so the pre-existing `017`-`024` suites run in the same twice-repeated gate; the final W7 runs are recorded in docs/milestones/009-full-product.md | test: ch_complete_gate::t222_the_w7_advance_and_the_compatibility_report_agree",
       "id": "CH-OPS-015"
     },
     {
@@ -3840,8 +3840,8 @@
       "reference": "https://clickhouse.com/docs/operations",
       "product_mapping": "016 profile",
       "wave": "W7",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "First-binary non-regression is the `check-w1-gate.sh` run plus the default-feature workspace test recorded in docs/milestones/009-full-product.md; no W7 change touches the first-binary handler matrix | test: ch_complete_gate::t221_ledger_records_ch_complete_and_the_honest_residuals",
       "id": "CH-OPS-016"
     },
     {
@@ -3850,8 +3850,8 @@
       "reference": "https://clickhouse.com/docs/operations",
       "product_mapping": "existing fence",
       "wave": "W7",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "Handler-absent fence stays green with `ch-*` off: the default-feature workspace run executes the handlers_absent suites while the ClickHouse feature chain is unlinked, and the W7 gate proves the ledger records both profiles | test: ch_complete_gate::t221_ledger_records_ch_complete_and_the_honest_residuals",
       "id": "CH-OPS-017"
     },
     {
@@ -3861,7 +3861,7 @@
       "product_mapping": "dev-only ClickHouse harness",
       "wave": "W7",
       "status": "NOT INVESTIGATED",
-      "notes": "CI gap stated",
+      "notes": "Differential testing against a real ClickHouse server is optional and not run: no ClickHouse binary exists in CI, so no parity number is claimed (docs/clickhouse-performance.md §5)",
       "id": "CH-OPS-018"
     },
     {
@@ -3870,8 +3870,8 @@
       "reference": "https://clickhouse.com/docs/operations/optimizing-performance",
       "product_mapping": "W7 harness",
       "wave": "W7",
-      "status": "NOT INVESTIGATED",
-      "notes": "Workload/hardware TBD",
+      "status": "INTEGRATION TESTED",
+      "notes": "A reproducible method and recorded result exist: a fixed 36000-row/4-part/8-granule workload, six queries, deterministic counters plus an FNV-1a fingerprint, replayed twice and pinned in docs/clickhouse-performance.md; wall clock is a labelled non-gating observation | test: ch_complete_perf::t214_*; ch_complete_gate::t222_the_w7_advance_and_the_compatibility_report_agree",
       "id": "CH-OPS-019"
     },
     {
@@ -3891,7 +3891,7 @@
       "product_mapping": "specs/015 doc edit",
       "wave": "W7",
       "status": "INVESTIGATED",
-      "notes": "Explicit follow-up task",
+      "notes": "The `015` amendment follow-up remains an explicit follow-up task; W7 records it as a tracked residual instead of claiming the amendment closed",
       "id": "CH-OPS-021"
     }
   ]

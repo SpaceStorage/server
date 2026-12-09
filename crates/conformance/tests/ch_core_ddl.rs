@@ -55,7 +55,7 @@ async fn create_drop_and_if_exists_matrix() {
 
 /// T096: all 13 W1 types are accepted; anything else is refused by name.
 #[tokio::test]
-async fn every_w1_type_accepted_and_every_other_type_refused_by_name() {
+async fn w1_and_w3_types_accepted_and_unimplemented_types_refused_by_name() {
     let (engine, _dir) = ch::open_engine().await;
     let columns = "id UInt64, d Date, s String, i8 Int8, i16 Int16, i32 Int32, \
                    i64 Int64, u8 UInt8, u16 UInt16, u32 UInt32, f Float64, \
@@ -64,31 +64,24 @@ async fn every_w1_type_accepted_and_every_other_type_refused_by_name() {
         .await
         .unwrap();
 
-    for (sql, needle) in [
-        (
-            "CREATE TABLE t2 (id UInt128) ENGINE = MergeTree() ORDER BY id",
-            "UInt128",
-        ),
-        (
-            "CREATE TABLE t2 (id Decimal(10, 2)) ENGINE = MergeTree() ORDER BY id",
-            "Decimal",
-        ),
+    // W3 (`025` T169) adds the wider scalars and parameterised types; they are
+    // accepted by the same parser instead of being refused as non-W1.
+    for sql in [
+        "CREATE TABLE t2 (id UInt128) ENGINE = MergeTree() ORDER BY id",
+        "CREATE TABLE t2 (id Decimal(10, 2)) ENGINE = MergeTree() ORDER BY id",
+        "CREATE TABLE t2 (id Bool) ENGINE = MergeTree() ORDER BY id",
+        "CREATE TABLE t2 (id UUID) ENGINE = MergeTree() ORDER BY id",
     ] {
-        let error = spacestorage_chsql::parse(sql).unwrap_err();
-        assert!(
-            error.message.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()),
-            "{sql}: {:?} does not name {needle}",
-            error.message
-        );
+        spacestorage_chsql::parse(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
 
-    // Even a hand-built descriptor cannot smuggle a non-W1 domain past the
-    // engine validator.
+    // Even a hand-built descriptor cannot smuggle a domain outside the
+    // implemented inventory past the engine validator.
     let mut bad = ch::stub("t2");
-    bad.columns[0].domain = spacestorage_types::ValueDomain::Uuid;
+    bad.columns[0].domain = spacestorage_types::ValueDomain::Jsonb;
     let error = spacestorage_columnar::exec::ddl::validate_create(&bad).unwrap_err();
     assert_eq!(error.code(), 48);
-    assert!(format!("{error}").to_ascii_lowercase().contains("uuid"), "{error}");
+    assert!(format!("{error}").to_ascii_lowercase().contains("jsonb"), "{error}");
 }
 
 /// T096: duplicate columns and `FixedString(0)` are refused `36`.

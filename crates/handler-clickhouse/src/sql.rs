@@ -808,38 +808,60 @@ pub enum StatementRoute {
     Legacy,
 }
 
-/// Decide a statement's owner. `classify_timeseries` is always consulted first,
-/// so a `021` `MergeTree` statement keeps its precedence; only a statement it
+/// Decide a statement's owner. `classify_timeseries` is consulted first, so a
+/// `021` `MergeTree` statement keeps its precedence. Only a statement it
 /// declines is parsed by `chsql`, and only when a columnar engine is wired.
+///
+/// A statement the `021` classifier *refuses* (`Err`) is not automatically a
+/// timeseries statement: a §8 refusal (`FINAL`, `ALTER … UPDATE/DELETE`,
+/// non-`MergeTree` engines, `JOIN` …) names a construct the columnar front end
+/// now owns. With a columnar engine wired and the front end accepting (or
+/// naming its own refusal for) the statement, `chsql` takes it. The classifier's
+/// own shape refusals (an unsupported `ORDER BY`/`PARTITION BY`) stay on the
+/// timeseries path.
 pub fn route_statement(
     sql: &str,
     columnar_available: bool,
 ) -> StatementRoute {
-    match classify_timeseries(sql) {
-        Ok(Some(_)) | Err(_) => StatementRoute::Timeseries,
-        Ok(None) => {
-            #[cfg(feature = "clickhouse")]
-            {
-                if columnar_available {
-                    match spacestorage_chsql::parse(sql) {
-                        // A statement the W1 grammar accepts belongs to `chsql`.
-                        Ok(_) => return StatementRoute::Columnar,
-                        // A documented refusal (`46`/`48`/`53`/`36` …) is also a
-                        // ClickHouse answer: the client must see that code, not
-                        // the legacy dialect's error. `62` alone means the text
-                        // did not even look like a CH statement, so the legacy
-                        // path keeps its own grammar (`CREATE DATABASE`, `USE`).
-                        Err(error) if error.code != spacestorage_chsql::refusal::SYNTAX_ERROR => {
-                            return StatementRoute::Columnar
-                        }
-                        Err(_) => {}
-                    }
-                }
+    let timeseries = classify_timeseries(sql);
+    match &timeseries {
+        // The `021` subset owns a statement it accepts.
+        Ok(Some(_)) => return StatementRoute::Timeseries,
+        Ok(None) => {}
+        Err(_) => {
+            // The `021` classifier also refuses its own shape (an unsupported
+            // `ORDER BY`, a `PARTITION BY` outside the series subset …). Those
+            // refusals stay `1000` on the timeseries path. Only a §8 construct
+            // the classifier names (`FINAL`, `JOIN`, `ALTER … UPDATE/DELETE`, a
+            // non-`MergeTree` engine …) can now belong to `chsql`.
+            if clickhouse_wire_refusal(sql).is_none() {
+                return StatementRoute::Timeseries;
             }
-            let _ = columnar_available;
-            StatementRoute::Legacy
         }
     }
+    #[cfg(feature = "clickhouse")]
+    {
+        if columnar_available {
+            match spacestorage_chsql::parse(sql) {
+                // A statement the W1 grammar accepts belongs to `chsql`.
+                Ok(_) => return StatementRoute::Columnar,
+                // A documented refusal (`46`/`48`/`53`/`36` …) is also a
+                // ClickHouse answer: the client must see that code, not the
+                // legacy dialect's error. `62` alone means the text did not
+                // even look like a CH statement, so the legacy path keeps its
+                // own grammar (`CREATE DATABASE`, `USE`).
+                Err(error) if error.code != spacestorage_chsql::refusal::SYNTAX_ERROR => {
+                    return StatementRoute::Columnar
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let _ = columnar_available;
+    if timeseries.is_err() {
+        return StatementRoute::Timeseries;
+    }
+    StatementRoute::Legacy
 }
 
 /// One SQL entry point for the handlers (`021` T176): the time-series subset is
@@ -849,6 +871,132 @@ pub async fn execute_sql_async(session: &mut SessionState, sql: &str) -> ClickHo
     execute_sql_with_format(session, sql, None).await
 }
 
+/// Execute a multi-statement script (`FR-CH-023`).
+///
+/// Every statement is parsed before the first executes: `split_statements`
+/// lexes the whole script, so a syntax error anywhere refuses the batch before
+/// any side effect. Execution is then sequential, and a failure stops the batch
+/// — the failed reply is the last element, so no later statement runs and no
+/// statement's text leaks into another result.
+pub async fn execute_batch(
+    session: &mut SessionState,
+    statements: &[String],
+    default_format: Option<spacestorage_query::columnar_ir::OutputFormat>,
+) -> ClickHouseReply {
+    // Validate every statement before executing any of them (`FR-CH-023`: an
+    // unsupported statement anywhere in the batch refuses before partial
+    // execution). Each route keeps its own validator: `chsql::parse` for the
+    // columnar front end, `classify_timeseries` for the `021` subset, and the
+    // historical grammar only for the statements it owns outright.
+    #[cfg(feature = "clickhouse")]
+    for text in statements {
+        match route_statement(text, session.columnar.is_some()) {
+            StatementRoute::Columnar => {
+                if let Err(error) = spacestorage_chsql::parse(text) {
+                    return batch_failure(ClickHouseReply::Exception(
+                        crate::dispatch::WireException::new(error.code, error.name, error.message),
+                    ));
+                }
+            }
+            StatementRoute::Timeseries => {
+                if let Err(refusal) = classify_timeseries(text) {
+                    return batch_failure(timeseries_refusal(text, refusal));
+                }
+            }
+            StatementRoute::Legacy => {
+                // `chsql` refuses these with `62 SYNTAX_ERROR`: they are not
+                // ClickHouse statements it owns. `USE` / `CREATE DATABASE` /
+                // `RENAME DATABASE` still belong to the historical grammar;
+                // anything else would have been a fabricated legacy answer
+                // after a good statement already ran.
+                if !legacy_grammar_statement(text) {
+                    if let Err(error) = spacestorage_chsql::parse(text) {
+                        return batch_failure(ClickHouseReply::Exception(
+                            crate::dispatch::WireException::new(
+                                error.code,
+                                error.name,
+                                error.message,
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut replies = Vec::with_capacity(statements.len());
+    for text in statements {
+        let reply =
+            Box::pin(execute_sql_with_format(session, text, default_format)).await;
+        let failed = matches!(
+            reply,
+            ClickHouseReply::Error { .. } | ClickHouseReply::Exception(_)
+        );
+        match reply {
+            ClickHouseReply::Batch(nested) => replies.extend(nested),
+            other => replies.push(other),
+        }
+        if failed {
+            break;
+        }
+    }
+    ClickHouseReply::Batch(replies)
+}
+
+/// Frame a pre-execution batch refusal as a one-element batch, so the client
+/// always receives per-statement result framing (`FR-CH-023`), even when the
+/// batch stopped before its first statement.
+fn batch_failure(reply: ClickHouseReply) -> ClickHouseReply {
+    match reply {
+        ClickHouseReply::Batch(replies) => ClickHouseReply::Batch(replies),
+        other => ClickHouseReply::Batch(vec![other]),
+    }
+}
+
+/// The reply a `021` time-series refusal produces: the wire `48` for a
+/// ClickHouse `§8` construct, the dialect refusal (`1000`) otherwise.
+fn timeseries_refusal(sql: &str, refusal: DialectElementRefusal) -> ClickHouseReply {
+    match clickhouse_wire_refusal(sql) {
+        Some(exception) => ClickHouseReply::Exception(exception),
+        None => crate::timeseries::refusal_reply(refusal),
+    }
+}
+
+/// The statements the historical `022`/`015` grammar owns outright; `chsql`
+/// does not parse them, so their `62` is not a batch refusal.
+fn legacy_grammar_statement(sql: &str) -> bool {
+    let text = sql.trim().trim_end_matches(';').trim();
+    let upper = text.to_ascii_uppercase();
+    upper.is_empty()
+        || upper == "USE"
+        || upper.starts_with("USE ")
+        || upper.starts_with("CREATE DATABASE")
+        || upper.starts_with("RENAME DATABASE")
+}
+
+/// `T173`: true when `sql` is a single `INSERT … FORMAT <name>` statement, so
+/// the HTTP transport can attach the request body as its payload instead of
+/// refusing a dual-SQL request.
+pub fn is_insert_format_sql(sql: &str) -> bool {
+    #[cfg(feature = "clickhouse")]
+    {
+        use spacestorage_chsql::ast::{InsertSource, StatementKind};
+        match spacestorage_chsql::parse(sql) {
+            Ok(parsed) => match &parsed.node {
+                StatementKind::Insert(insert) => {
+                    matches!(insert.source, InsertSource::Format { .. })
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(feature = "clickhouse"))]
+    {
+        let _ = sql;
+        false
+    }
+}
+
 /// The same entry point with the transport's default output format (`025`
 /// T124/T125; HTTP `default_format`, native always `Native`).
 pub async fn execute_sql_with_format(
@@ -856,15 +1004,47 @@ pub async fn execute_sql_with_format(
     sql: &str,
     default_format: Option<spacestorage_query::columnar_ir::OutputFormat>,
 ) -> ClickHouseReply {
+    execute_sql_with_payload(session, sql, default_format, None).await
+}
+
+/// The same entry point with an out-of-band payload (`025` T173). The HTTP
+/// transport passes the request body here when the statement is
+/// `INSERT … FORMAT <name>`; every other caller passes `None`.
+pub async fn execute_sql_with_payload(
+    session: &mut SessionState,
+    sql: &str,
+    default_format: Option<spacestorage_query::columnar_ir::OutputFormat>,
+    payload: Option<&[u8]>,
+) -> ClickHouseReply {
+    // `FR-CH-023`: a script with more than one statement is split and executed
+    // one statement at a time. Each statement keeps its own routing, plan and
+    // result, so a batch is not a second execution path. A payload belongs to
+    // exactly one statement, so it cannot accompany a batch.
+    #[cfg(feature = "clickhouse")]
+    {
+        match spacestorage_chsql::split_statements(sql) {
+            Ok(statements) if statements.len() > 1 => {
+                if payload.is_some() {
+                    return ClickHouseReply::Exception(crate::dispatch::WireException::new(
+                        36,
+                        "BAD_ARGUMENTS",
+                        "an INSERT FORMAT payload requires exactly one statement",
+                    ));
+                }
+                return execute_batch(session, &statements, default_format).await;
+            }
+            Ok(_) => {}
+            // A lexer failure is reported by the single-statement path below,
+            // which owns the code and span.
+            Err(_) => {}
+        }
+    }
     match route_statement(sql, session.columnar.is_some()) {
         StatementRoute::Timeseries => match classify_timeseries(sql) {
             // `T231`: a ClickHouse `§8` construct answers `48 NOT_IMPLEMENTED`
             // on both transports; the `021` dialect-only refusals keep
             // `dialect_unsupported` (`1000`).
-            Err(refusal) => match clickhouse_wire_refusal(sql) {
-                Some(exception) => ClickHouseReply::Exception(exception),
-                None => crate::timeseries::refusal_reply(refusal),
-            },
+            Err(refusal) => timeseries_refusal(sql, refusal),
             Ok(Some(statement)) => {
                 if let Err(e) = session
                     .limit_services
@@ -900,11 +1080,11 @@ pub async fn execute_sql_with_format(
             }
             #[cfg(feature = "clickhouse")]
             {
-                crate::chsql_bridge::execute(session, sql, default_format).await
+                crate::chsql_bridge::execute(session, sql, default_format, payload).await
             }
             #[cfg(not(feature = "clickhouse"))]
             {
-                let _ = default_format;
+                let _ = (default_format, payload);
                 execute_sql(session, sql)
             }
         }
@@ -1246,6 +1426,8 @@ mod tests {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            settings: Default::default(),
+            parameters: Default::default(),
         };
         match execute_sql(&mut s, "SELECT 1") {
             ClickHouseReply::Error { message, .. } => {
@@ -1314,6 +1496,8 @@ mod tests {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            settings: Default::default(),
+            parameters: Default::default(),
         };
         assert!(matches!(
             execute_sql(&mut s, "CREATE TABLE t (id String, v String)"),

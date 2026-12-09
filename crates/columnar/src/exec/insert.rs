@@ -15,7 +15,7 @@ use spacestorage_query::{CancelToken, ExecError};
 
 use crate::engine::{default_value, partition_id, ColumnarEngine};
 use crate::error::ColumnarError;
-use crate::plain::{decode_column, encode_column, BlockColumn};
+use crate::plain::{decode_column_data, encode_column_data, BlockColumn};
 
 /// The ClickHouse syntax code for a wrong VALUES/field count.
 const SYNTAX_ERROR: u16 = 62;
@@ -39,7 +39,29 @@ pub async fn execute(
     let descriptor = engine
         .catalog()
         .lookup(&plan.namespace, Some(&database), &insert.target.table)?;
-    let runtime = engine.runtime(&descriptor).await?;
+    if spacestorage_query::columnar_ir::is_dictionary_engine(&descriptor.engine) {
+        return Err(ColumnarError::not_implemented(
+            "insert_dictionary",
+            format!(
+                "dictionary {} is loaded only by its declared source",
+                descriptor.name
+            ),
+        )
+        .into());
+    }
+    // `025` W4 `T179`: a `Distributed` target has no local parts. Route every
+    // row to its shard and only report success after the per-shard insert
+    // quorum is durable; nothing is written locally.
+    if spacestorage_query::distributed::DistributedDeclaration::is_distributed(&descriptor.engine) {
+        return crate::distributed::execute_insert(engine, plan, insert, &descriptor, cancel).await;
+    }
+    // `T157`: the `Null` engine accepts the batch and stores nothing.
+    let is_null = descriptor.engine.eq_ignore_ascii_case("Null");
+    let runtime = if is_null {
+        None
+    } else {
+        Some(engine.runtime(&descriptor).await?)
+    };
 
     let target_columns = target_columns(&descriptor, insert)?;
 
@@ -49,6 +71,30 @@ pub async fn execute(
     };
 
     let columns = complete_rows(&descriptor, provided, row_count)?;
+    if is_null {
+        return Ok(ColumnarResult {
+            schema: Vec::new(),
+            batches: Vec::new(),
+            tag: "insert".into(),
+            rows: row_count as u64,
+            counters: Default::default(),
+        });
+    }
+    let runtime = runtime.expect("non-Null engine has a runtime");
+    // `T157`: in-memory engines never touch the WAL or a part. `Set`/`Join`
+    // deduplicate here; `Buffer` may flush into its target.
+    if ColumnarEngine::is_memory_engine(&descriptor) {
+        let acknowledged = engine
+            .insert_memory(&runtime, &descriptor, &columns, row_count)
+            .await?;
+        return Ok(ColumnarResult {
+            schema: Vec::new(),
+            batches: Vec::new(),
+            tag: "insert".into(),
+            rows: acknowledged,
+            counters: Default::default(),
+        });
+    }
     // T229: the INSERT row/block build is CPU + blocking work (partitioning,
     // value encoding), so it runs on the same seam as the part write.
     let seam = engine.seam_log().clone();
@@ -60,16 +106,61 @@ pub async fn execute(
     .await
     .map_err(ColumnarError::from)??;
 
+    // `T193`: every materialized view whose single source is this table. The
+    // trigger is computed for every source block *before* the first durable
+    // append, so a failed trigger leaves the whole statement with nothing
+    // durable instead of a source row whose derived row is missing.
+    let triggers = source_triggers(engine, plan, &descriptor).await?;
+    let mut prepared: Vec<(crate::wal::InsertBlock, Vec<TriggerWrite>)> =
+        Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let derived = if triggers.is_empty() {
+            Vec::new()
+        } else {
+            derive_for_block(
+                engine,
+                plan,
+                &descriptor,
+                &block,
+                &triggers,
+                cancel,
+            )
+            .await?
+        };
+        prepared.push((block, derived));
+    }
+
+    let mut touched_targets: Vec<std::sync::Arc<crate::engine::TableRuntime>> = Vec::new();
+    for trigger in &triggers {
+        if !touched_targets
+            .iter()
+            .any(|runtime| runtime.descriptor.table_id == trigger.runtime.descriptor.table_id)
+        {
+            touched_targets.push(std::sync::Arc::clone(&trigger.runtime));
+        }
+    }
+
     let mut last_lsn = 0u64;
     let mut acknowledged = 0u64;
     let mut failure: Option<ColumnarError> = None;
-    for block in blocks {
+    for (block, derived) in prepared {
         if cancel.is_cancelled() {
             failure = Some(ColumnarError::Cancelled);
             break;
         }
         let rows = block.row_count as u64;
-        match engine.append_insert(&runtime, block).await {
+        let append = if derived.is_empty() {
+            engine.append_insert(&runtime, block).await
+        } else {
+            let derived = derived
+                .into_iter()
+                .map(|write| (write.runtime, write.block))
+                .collect();
+            engine
+                .append_insert_transaction(&runtime, block, derived)
+                .await
+        };
+        match append {
             Ok(lsn) => {
                 last_lsn = lsn;
                 acknowledged += rows;
@@ -87,6 +178,13 @@ pub async fn execute(
         if let Err(error) = engine.flush_table(&runtime, last_lsn).await {
             if failure.is_none() {
                 failure = Some(error);
+            }
+        }
+        for target in &touched_targets {
+            if let Err(error) = engine.flush_table(target, last_lsn).await {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
             }
         }
     }
@@ -154,27 +252,63 @@ fn values_rows(
             ));
         }
         for (ordinal, expr) in columns.iter().zip(row) {
-            let value = match expr {
-                Expr::Literal(value) => value.clone(),
-                other => {
-                    return Err(ColumnarError::refused(
-                        BAD_ARGUMENT,
-                        "insert_values_expr",
-                        format!("{} is not a literal", expr_kind(other)),
-                    ))
-                }
-            };
-            out.entry(*ordinal).or_default().push(value);
+            out.entry(*ordinal).or_default().push(constant_value(expr)?);
         }
     }
     Ok((out, values.rows.len()))
+}
+
+/// `T172`: a `VALUES` cell is a constant expression. Scalar function calls on
+/// literals (`toDate('2024-03-15')`, `-2.5`) evaluate once here, so the insert
+/// path shares the one function registry instead of demanding a bare literal.
+/// A cell that reads a column, an aggregate, a window or a subquery is still
+/// refused `36` by name and never evaluated.
+pub(crate) fn constant_value(expr: &Expr) -> Result<LiteralValue, ColumnarError> {
+    if !is_constant(expr) {
+        return Err(ColumnarError::refused(
+            BAD_ARGUMENT,
+            "insert_values_expr",
+            format!("{} is not a literal", expr_kind(expr)),
+        ));
+    }
+    let data = crate::exec::DataSet {
+        rows: 1,
+        ..Default::default()
+    };
+    crate::exec::filter::evaluate(&data, 0, expr)
+}
+
+fn is_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_)
+        | Expr::GroupKey(_)
+        | Expr::AggregateRef(_)
+        | Expr::WindowRef(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Exists { .. } => false,
+        Expr::Literal(_) => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => is_constant(expr),
+        Expr::Call { args, .. } => args.iter().all(is_constant),
+        Expr::Binary { left, right, .. } => is_constant(left) && is_constant(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => is_constant(expr) && is_constant(low) && is_constant(high),
+        Expr::InList { expr, list, .. } => is_constant(expr) && list.iter().all(is_constant),
+    }
 }
 
 fn expr_kind(expr: &Expr) -> &'static str {
     match expr {
         Expr::Column(_) => "column reference",
         Expr::Literal(_) => "literal",
+        Expr::GroupKey(_) => "group key",
+        Expr::AggregateRef(_) => "aggregate reference",
+        Expr::WindowRef(_) => "window reference",
+        Expr::ScalarSubquery(_) => "scalar subquery",
+        Expr::Exists { .. } => "EXISTS subquery",
         Expr::Unary { .. } => "unary expression",
+        Expr::Cast { .. } => "CAST expression",
+        Expr::Call { .. } => "function call",
         Expr::Binary { .. } => "binary expression",
         Expr::Between { .. } => "BETWEEN",
         Expr::InList { .. } => "IN",
@@ -209,6 +343,7 @@ async fn select_rows(
     let snapshot = crate::exec::ReadSnapshot {
         manifest: runtime.manifest.pin(),
         dir: runtime.dir.clone(),
+        cipher: engine.cipher_for(&source),
     };
     let seam = engine.seam_log().clone();
     let admission = engine.admission().clone();
@@ -217,6 +352,7 @@ async fn select_rows(
     let result_max_bytes = engine.config().read_result_max_bytes;
     let source_plan_for_read = source_plan;
     let cancel_for_read = cancel.clone();
+    let dictionaries = engine.dictionary_snapshot();
     let result = spacestorage_storage::blocking::offload(&seam, "columnar_scan", move || {
         let read = crate::exec::ReadContext {
             snapshot: &snapshot,
@@ -224,6 +360,12 @@ async fn select_rows(
             prune: &prune,
             cancel: &cancel_for_read,
             system: None,
+            sources: &[],
+            join_max_bytes: 0,
+            progress: None,
+            inline: None,
+            dictionaries: Some(dictionaries),
+            settings: None,
         };
         crate::exec::execute_plan(
             &read,
@@ -255,7 +397,15 @@ async fn select_rows(
         for (position, column) in batch.columns.iter().enumerate() {
             let meta: &ColumnMeta = &result.schema[position];
             let target = target_for(engine, plan, insert, position)?;
-            if target.domain != meta.domain {
+            // A `SimpleAggregateFunction(func, T)` column stores a plain `T`
+            // (`T168`), so a plain `T` SELECT column is the exact stored value.
+            let compatible = target.domain == meta.domain
+                || matches!(
+                    &target.domain,
+                    spacestorage_types::ValueDomain::SimpleAggregateFunction { arg, .. }
+                        if **arg == meta.domain
+                );
+            if !compatible {
                 return Err(ColumnarError::type_mismatch(
                     "insert_select_type",
                     format!(
@@ -268,7 +418,12 @@ async fn select_rows(
                 )
                 .into());
             }
-            let values = decode_column(meta.domain, &column.plain, batch.rows as usize)?;
+            let values = decode_column_data(
+                &meta.domain,
+                &column.plain,
+                column.nulls.as_deref(),
+                batch.rows as usize,
+            )?;
             out.entry(insert.columns[position].ordinal)
                 .or_default()
                 .extend(values);
@@ -299,6 +454,243 @@ fn target_for(
         .ok_or_else(|| ColumnarError::bad_argument("insert_column", "target ordinal vanished"))
 }
 
+/// One materialized view bound to the table being inserted into.
+struct Trigger {
+    runtime: std::sync::Arc<crate::engine::TableRuntime>,
+    descriptor: ColumnarTableInfo,
+    plan: RelationalNode,
+}
+
+/// One target block a trigger produced for a source block.
+struct TriggerWrite {
+    runtime: std::sync::Arc<crate::engine::TableRuntime>,
+    block: crate::wal::InsertBlock,
+}
+
+/// The materialized views whose single source is `source`. The definition was
+/// validated at `CREATE`; the target is re-resolved here so a target dropped
+/// after the view was created refuses the insert by name instead of silently
+/// discarding derived rows.
+async fn source_triggers(
+    engine: &ColumnarEngine,
+    plan: &RelationalPlan,
+    source: &ColumnarTableInfo,
+) -> Result<Vec<Trigger>, ExecError> {
+    let source_key = format!("{}.{}", source.database, source.name);
+    let mut triggers = Vec::new();
+    for view in engine.catalog().list(&plan.namespace) {
+        if !spacestorage_query::columnar_ir::is_materialized_view_engine(&view.engine) {
+            continue;
+        }
+        // `FR-CH-157`: a refreshable view has no insert trigger; the bounded
+        // scheduler replaces its target. Only a trigger view may fire here.
+        if view.mv_refresh_seconds().is_some() {
+            continue;
+        }
+        if view.mv_source() != Some(source_key.as_str()) {
+            continue;
+        }
+        let target_name = view.mv_target().ok_or_else(|| {
+            ColumnarError::not_implemented(
+                "materialized_view_target",
+                format!("materialized view {} has no TO target", view.name),
+            )
+        })?;
+        let (target_database, target_table) = split_qualified(target_name);
+        let descriptor = engine
+            .catalog()
+            .lookup(&plan.namespace, Some(target_database), target_table)?;
+        if spacestorage_query::columnar_ir::is_virtual_engine(&descriptor.engine) {
+            return Err(ColumnarError::not_implemented(
+                "materialized_view_target",
+                format!(
+                    "materialized view {} target {target_name} is a {}",
+                    view.name, descriptor.engine
+                ),
+            )
+            .into());
+        }
+        let raw = view.mv_plan().ok_or_else(|| {
+            ColumnarError::not_implemented(
+                "materialized_view_plan",
+                format!("materialized view {} has no lowered trigger plan", view.name),
+            )
+        })?;
+        let plan_node: RelationalNode = serde_json::from_str(raw).map_err(|error| {
+            ColumnarError::not_implemented(
+                "materialized_view_plan",
+                format!("materialized view {} has an invalid stored plan: {error}", view.name),
+            )
+        })?;
+        let runtime = engine.runtime(&descriptor).await?;
+        triggers.push(Trigger {
+            runtime,
+            descriptor,
+            plan: plan_node,
+        });
+    }
+    Ok(triggers)
+}
+
+/// Execute every trigger over one source block, exactly through the shared
+/// planner/executor. The source block is an inline data set, so the plan sees
+/// only the rows being inserted, never the table's earlier parts.
+async fn derive_for_block(
+    engine: &ColumnarEngine,
+    plan: &RelationalPlan,
+    source: &ColumnarTableInfo,
+    block: &crate::wal::InsertBlock,
+    triggers: &[Trigger],
+    cancel: &CancelToken,
+) -> Result<Vec<TriggerWrite>, ExecError> {
+    let seam = engine.seam_log().clone();
+    let admission = engine.admission().clone();
+    let namespace = plan.namespace.clone();
+    let sort_max_bytes = engine.config().sort_max_bytes;
+    let result_max_bytes = engine.config().read_result_max_bytes;
+    let source = source.clone();
+    let block = block.clone();
+    let cancel = cancel.clone();
+    let owned: Vec<(
+        std::sync::Arc<crate::engine::TableRuntime>,
+        ColumnarTableInfo,
+        RelationalNode,
+    )> = triggers
+        .iter()
+        .map(|trigger| {
+            (
+                std::sync::Arc::clone(&trigger.runtime),
+                trigger.descriptor.clone(),
+                trigger.plan.clone(),
+            )
+        })
+        .collect();
+
+    let dictionaries = engine.dictionary_snapshot();
+    Ok(spacestorage_storage::blocking::offload(&seam, "columnar_mv_trigger", move || {
+        let rows = block.row_count as usize;
+        let mut inline = crate::exec::DataSet {
+            rows,
+            ..Default::default()
+        };
+        inline.env.dictionaries = Some(dictionaries);
+        for (ordinal, column) in &block.columns {
+            let values = decode_column_data(
+                &column.domain,
+                &column.plain,
+                column.nulls.as_deref(),
+                rows,
+            )?;
+            inline.domains.insert(*ordinal as usize, column.domain.clone());
+            inline.columns.insert(*ordinal, values);
+        }
+
+        let mut writes = Vec::new();
+        for (runtime, target, root) in owned {
+            let source_plan = RelationalPlan {
+                ir_version: spacestorage_query::relational::IR_VERSION,
+                namespace: namespace.clone(),
+                database: Some(source.database.clone()),
+                table: source.name.clone(),
+                root,
+                read_consistency: spacestorage_query::columnar_ir::ReadConsistency::Local,
+                settings: BTreeMap::new(),
+            };
+            let prune = spacestorage_query::columnar_ir::analyze(&source_plan, &source)
+                .map_err(trigger_error)?;
+            // The source block is the only input: an empty manifest guarantees
+            // the trigger never reads parts written by earlier statements.
+            let snapshot = crate::exec::ReadSnapshot {
+                manifest: std::sync::Arc::new(crate::manifest::ManifestFile {
+                    version: crate::manifest::MANIFEST_VERSION,
+                    generation: 1,
+                    table_id: source.table_id,
+                    schema_version: source.schema_version,
+                    next_part_seq: 1,
+                    next_block_seq: 1,
+                    flushed_lsn: 0,
+                    parts: Vec::new(),
+                }),
+                dir: std::path::PathBuf::new(),
+                cipher: None,
+            };
+            let read = crate::exec::ReadContext {
+                snapshot: &snapshot,
+                descriptor: &source,
+                prune: &prune,
+                cancel: &cancel,
+                system: None,
+                sources: &[],
+                join_max_bytes: 0,
+                progress: None,
+                inline: Some(&inline),
+                dictionaries: None,
+                settings: None,
+            };
+            let result = crate::exec::execute_plan(
+                &read,
+                &source_plan,
+                Some(&admission),
+                &namespace,
+                sort_max_bytes,
+                result_max_bytes,
+            )
+            .map_err(trigger_error)?;
+            if result.schema.len() != target.columns.len() {
+                return Err(ColumnarError::not_implemented(
+                    "materialized_view_trigger",
+                    format!(
+                        "materialized view trigger returned {} columns but target {} has {}",
+                        result.schema.len(),
+                        target.name,
+                        target.columns.len()
+                    ),
+                ));
+            }
+            let mut provided: BTreeMap<u16, Vec<LiteralValue>> = BTreeMap::new();
+            for batch in &result.batches {
+                for (position, column) in batch.columns.iter().enumerate() {
+                    let meta = &result.schema[position];
+                    let values = decode_column_data(
+                        &meta.domain,
+                        &column.plain,
+                        column.nulls.as_deref(),
+                        batch.rows as usize,
+                    )?;
+                    provided
+                        .entry(target.columns[position].ordinal)
+                        .or_default()
+                        .extend(values);
+                }
+            }
+            let columns = complete_rows(&target, provided, result.rows as usize)?;
+            for target_block in build_blocks(&target, &columns, result.rows as usize)? {
+                writes.push(TriggerWrite {
+                    runtime: std::sync::Arc::clone(&runtime),
+                    block: target_block,
+                });
+            }
+        }
+        Ok(writes)
+    })
+    .await
+    .map_err(ColumnarError::from)??)
+}
+
+/// A trigger failure is the source insert's failure. The message names the
+/// materialized-view path and keeps the executor's own text.
+fn trigger_error(error: ExecError) -> ColumnarError {
+    ColumnarError::not_implemented("materialized_view_trigger", error.to_string())
+}
+
+/// Split a canonical `db.table` name. The binder only stores canonical names.
+pub(crate) fn split_qualified(name: &str) -> (&str, &str) {
+    match name.split_once('.') {
+        Some((database, table)) => (database, table),
+        None => ("default", name),
+    }
+}
+
 fn source_of(node: &RelationalNode) -> Option<(&str, &str)> {
     match node {
         RelationalNode::Scan(scan) => match &scan.source {
@@ -312,6 +704,8 @@ fn source_of(node: &RelationalNode) -> Option<(&str, &str)> {
         RelationalNode::Sort(sort) => source_of(&sort.input),
         RelationalNode::Limit(limit) => source_of(&limit.input),
         RelationalNode::Explain(explain) => source_of(&explain.input),
+        RelationalNode::Aggregate(aggregate) => source_of(&aggregate.input),
+        RelationalNode::Window(window) => source_of(&window.input),
         _ => None,
     }
 }
@@ -341,7 +735,7 @@ fn complete_rows(
         let values = if row_count == 0 {
             Vec::new()
         } else {
-            let default = default_value(column.domain, column.default.as_deref()).map_err(
+            let default = default_value(column.domain.clone(), column.default.as_deref()).map_err(
                 |_| {
                     ColumnarError::refused(
                         BAD_ARGUMENT,
@@ -357,8 +751,45 @@ fn complete_rows(
     Ok(provided)
 }
 
+/// Enforce the declared per-column bounds that need the whole insert batch
+/// (`T167`). A `Dynamic(max_types=N)` column may carry at most N distinct
+/// per-value type tags in one write; an over-bound write is refused `36` by
+/// name, never truncated or re-tagged.
+fn validate_column_bounds(
+    descriptor: &ColumnarTableInfo,
+    columns: &BTreeMap<u16, Vec<LiteralValue>>,
+) -> Result<(), ColumnarError> {
+    use spacestorage_types::ValueDomain;
+    for column in &descriptor.columns {
+        let ValueDomain::Dynamic { max_types } = &column.domain else {
+            continue;
+        };
+        let Some(values) = columns.get(&column.ordinal) else {
+            continue;
+        };
+        let mut types = std::collections::BTreeSet::new();
+        for value in values {
+            if let LiteralValue::Dynamic { type_name, .. } = value {
+                types.insert(type_name.clone());
+            }
+        }
+        if types.len() as u64 > u64::from(*max_types) {
+            return Err(ColumnarError::refused(
+                BAD_ARGUMENT,
+                "dynamic_max_types",
+                format!(
+                    "Dynamic column {} stores {} value types but max_types is {max_types}",
+                    column.name,
+                    types.len()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Split rows at `index_granularity`, one partition per block.
-fn build_blocks(
+pub(crate) fn build_blocks(
     descriptor: &ColumnarTableInfo,
     columns: &BTreeMap<u16, Vec<LiteralValue>>,
     row_count: usize,
@@ -366,6 +797,7 @@ fn build_blocks(
     if row_count == 0 {
         return Ok(Vec::new());
     }
+    validate_column_bounds(descriptor, columns)?;
     let mut partitioned: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for row in 0..row_count {
         let partition = partition_id(descriptor, columns, row)?;
@@ -397,10 +829,14 @@ fn build_blocks(
                 }
                 encoded.insert(
                     column.ordinal,
-                    BlockColumn {
-                        column_id: column.ordinal,
-                        domain: column.domain,
-                        plain: encode_column(column.domain, &values)?,
+                    {
+                        let data = encode_column_data(&column.domain, &values)?;
+                        BlockColumn {
+                            column_id: column.ordinal,
+                            domain: column.domain.clone(),
+                            plain: data.plain,
+                            nulls: data.nulls,
+                        }
                     },
                 );
             }
@@ -443,6 +879,7 @@ mod tests {
                     nullable: false,
                     default: None,
                     comment: None,
+                    codec: None,
                 },
                 ColumnDef {
                     name: "d".into(),
@@ -451,6 +888,7 @@ mod tests {
                     nullable: false,
                     default: Some("0".into()),
                     comment: None,
+                    codec: None,
                 },
             ],
             order_by: vec!["id".into()],
@@ -460,6 +898,7 @@ mod tests {
             index_granularity: 2,
             settings: BTreeMap::new(),
             create_query: String::new(),
+            sample_by: None,
             source: TableSource::User {
                 database: "default".into(),
                 table: "t".into(),
@@ -559,6 +998,7 @@ mod tests {
         .unwrap();
         let descriptor = descriptor();
         let create = RelationalNode::Ddl(spacestorage_query::relational::DdlNode {
+            on_cluster: None,
             op: spacestorage_query::relational::DdlOp::Create {
                 info: descriptor.clone(),
                 if_not_exists: false,
@@ -606,6 +1046,7 @@ mod tests {
         let mut descriptor = descriptor();
         descriptor.index_granularity = 1;
         let create = RelationalNode::Ddl(spacestorage_query::relational::DdlNode {
+            on_cluster: None,
             op: spacestorage_query::relational::DdlOp::Create {
                 info: descriptor.clone(),
                 if_not_exists: false,

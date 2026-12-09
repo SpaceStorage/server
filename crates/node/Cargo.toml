@@ -9,6 +9,10 @@ publish = false
 [features]
 # 025 W0: forward the ClickHouse front end and fault injection to the handler.
 clickhouse = ["spacestorage-handler-clickhouse/clickhouse", "dep:spacestorage-columnar"]
+# `025` W6: the `/ui/ch` console. Kept separate from `clickhouse` so the
+# documented W0 feature graph (`ch_w0_wiring`) stays exact: the engine front end
+# and the admin UI are different optional surfaces.
+ch-ui = ["clickhouse", "spacestorage-admin-ui/ch-ui"]
 ch-failpoints = ["spacestorage-handler-clickhouse/ch-failpoints"]
 tenancy-quotas = [
     "spacestorage-tenancy/tenancy-quotas",

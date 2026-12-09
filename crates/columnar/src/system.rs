@@ -15,11 +15,13 @@ use spacestorage_query::capability::ColumnMeta;
 use spacestorage_query::columnar_ir::{
     ColumnDef, ColumnarTableInfo, PartitionSpec, SystemTable, TableSource,
 };
+use spacestorage_query::distributed::DistributedDdlTaskView;
 use spacestorage_query::relational::LiteralValue;
 use spacestorage_types::ValueDomain;
 use uuid::Uuid;
 
 use crate::error::ColumnarError;
+use crate::logs::{PartLogRow, ProcessRow, QueryLogRow};
 use crate::manifest::{ManifestFile, ManifestPart};
 use crate::plain::{encode_column, clickhouse_type_name};
 
@@ -28,28 +30,25 @@ use crate::plain::{encode_column, clickhouse_type_name};
 pub const W1_SYSTEM_TABLES: [&str; 4] = ["tables", "columns", "parts", "merges"];
 
 /// Known-but-unbuilt names from `contracts/wire-refusals.md` §6.2 (`48`).
-const UNBUILT_SYSTEM_TABLES: [&str; 18] = [
-    "databases",
-    "parts_columns",
-    "settings",
-    "functions",
-    "metrics",
-    "events",
-    "asynchronous_metrics",
-    "processes",
-    "query_log",
-    "part_log",
-    "mutations",
+const UNBUILT_SYSTEM_TABLES: [&str; 15] = [
+    "zookeeper",
     "disks",
     "storage_policies",
-    "replicas",
-    "replication_queue",
-    "distributed_ddl_queue",
-    "clusters",
-    "zookeeper",
+    "users",
+    "roles",
+    "grants",
+    "quotas",
+    "quota_usage",
+    "settings_profiles",
+    "row_policies",
+    "errors",
+    "stack_trace",
+    "text_log",
+    "trace_log",
+    "filesystem_cache",
 ];
 
-/// Resolve a `system.<name>` request: a W1 table, `48` for a known-but-unbuilt
+/// Resolve a `system.<name>` request: a built table, `48` for a known-but-unbuilt
 /// name, `60` for anything unknown.
 pub fn resolve(name: &str) -> Result<SystemTable, ColumnarError> {
     match name {
@@ -57,6 +56,25 @@ pub fn resolve(name: &str) -> Result<SystemTable, ColumnarError> {
         "columns" => Ok(SystemTable::Columns),
         "parts" => Ok(SystemTable::Parts),
         "merges" => Ok(SystemTable::Merges),
+        "settings" => Ok(SystemTable::Settings),
+        "query_log" => Ok(SystemTable::QueryLog),
+        "part_log" => Ok(SystemTable::PartLog),
+        "processes" => Ok(SystemTable::Processes),
+        "mutations" => Ok(SystemTable::Mutations),
+        "functions" => Ok(SystemTable::Functions),
+        "replicas" => Ok(SystemTable::Replicas),
+        "replication_queue" => Ok(SystemTable::ReplicationQueue),
+        "clusters" => Ok(SystemTable::Clusters),
+        "distributed_ddl_queue" => Ok(SystemTable::DistributedDdlQueue),
+        "dictionaries" => Ok(SystemTable::Dictionaries),
+        "view_refreshes" => Ok(SystemTable::ViewRefreshes),
+        "databases" => Ok(SystemTable::Databases),
+        "parts_columns" => Ok(SystemTable::PartsColumns),
+        "data_skipping_indices" => Ok(SystemTable::DataSkippingIndices),
+        "projections" => Ok(SystemTable::Projections),
+        "metrics" => Ok(SystemTable::Metrics),
+        "events" => Ok(SystemTable::Events),
+        "asynchronous_metrics" => Ok(SystemTable::AsynchronousMetrics),
         other if UNBUILT_SYSTEM_TABLES.contains(&other) => Err(ColumnarError::not_implemented(
             "system_table",
             format!("system.{other} is not built in W1"),
@@ -73,6 +91,7 @@ fn col(name: &str, ordinal: u16, domain: ValueDomain) -> ColumnDef {
         nullable: false,
         default: None,
         comment: None,
+        codec: None,
     }
 }
 
@@ -128,6 +147,211 @@ pub fn descriptor(table: SystemTable) -> ColumnarTableInfo {
             col("is_mutation", 7, ValueDomain::Uint8),
             col("memory_usage", 8, ValueDomain::Uint64),
         ],
+        SystemTable::Settings => spacestorage_query::clickhouse_settings::settings_columns()
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, (name, domain))| col(&name, ordinal as u16, domain))
+            .collect(),
+        SystemTable::QueryLog => vec![
+            col("type", 0, ValueDomain::Uint8),
+            col("event_date", 1, ValueDomain::Date),
+            col("event_time", 2, ValueDomain::DateTime),
+            col("query_start_time", 3, ValueDomain::DateTime),
+            col("query_duration_ms", 4, ValueDomain::Uint64),
+            col("query_id", 5, ValueDomain::Utf8),
+            col("query", 6, ValueDomain::Utf8),
+            col("user", 7, ValueDomain::Utf8),
+            col("tenant", 8, ValueDomain::Utf8),
+            col("is_initial_query", 9, ValueDomain::Uint8),
+            col("read_rows", 10, ValueDomain::Uint64),
+            col("read_bytes", 11, ValueDomain::Uint64),
+            col("written_rows", 12, ValueDomain::Uint64),
+            col("result_rows", 13, ValueDomain::Uint64),
+            col("memory_usage", 14, ValueDomain::Uint64),
+            col("exception_code", 15, ValueDomain::Uint32),
+            col("exception", 16, ValueDomain::Utf8),
+            col("settings", 17, ValueDomain::Utf8),
+            col("cancelled", 18, ValueDomain::Uint8),
+        ],
+        SystemTable::PartLog => vec![
+            col("event_type", 0, ValueDomain::Uint8),
+            col("event_date", 1, ValueDomain::Date),
+            col("event_time", 2, ValueDomain::DateTime),
+            col("duration_ms", 3, ValueDomain::Uint64),
+            col("database", 4, ValueDomain::Utf8),
+            col("table", 5, ValueDomain::Utf8),
+            col("part_name", 6, ValueDomain::Utf8),
+            col("partition_id", 7, ValueDomain::Utf8),
+            col("rows", 8, ValueDomain::Uint64),
+            col("size_in_bytes", 9, ValueDomain::Uint64),
+            col("merged_from", 10, ValueDomain::Utf8),
+            col("error", 11, ValueDomain::Utf8),
+        ],
+        SystemTable::Processes => vec![
+            col("query_id", 0, ValueDomain::Utf8),
+            col("user", 1, ValueDomain::Utf8),
+            col("tenant", 2, ValueDomain::Utf8),
+            col("address", 3, ValueDomain::Utf8),
+            col("elapsed", 4, ValueDomain::Float64),
+            col("read_rows", 5, ValueDomain::Uint64),
+            col("read_bytes", 6, ValueDomain::Uint64),
+            col("memory_usage", 7, ValueDomain::Uint64),
+            col("is_cancelled", 8, ValueDomain::Uint8),
+            col("query", 9, ValueDomain::Utf8),
+        ],
+        SystemTable::Mutations => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("table", 1, ValueDomain::Utf8),
+            col("mutation_id", 2, ValueDomain::Utf8),
+            col("command", 3, ValueDomain::Utf8),
+            col("create_time", 4, ValueDomain::DateTime),
+            col("parts_to_do", 5, ValueDomain::Uint64),
+            col("parts_to_do_names", 6, ValueDomain::Utf8),
+            col("is_done", 7, ValueDomain::Uint8),
+            col("latest_failed_part", 8, ValueDomain::Utf8),
+            col("latest_fail_time", 9, ValueDomain::DateTime),
+            col("latest_fail_reason", 10, ValueDomain::Utf8),
+        ],
+        SystemTable::Functions => vec![
+            col("name", 0, ValueDomain::Utf8),
+            col("is_aggregate", 1, ValueDomain::Uint8),
+            col("case_insensitive", 2, ValueDomain::Uint8),
+            col("alias_to", 3, ValueDomain::Utf8),
+        ],
+        SystemTable::Replicas => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("table", 1, ValueDomain::Utf8),
+            col("engine", 2, ValueDomain::Utf8),
+            col("replica_name", 3, ValueDomain::Utf8),
+            col("is_leader", 4, ValueDomain::Uint8),
+            col("is_readonly", 5, ValueDomain::Uint8),
+            col("is_session_expired", 6, ValueDomain::Uint8),
+            col("queue_size", 7, ValueDomain::Uint64),
+            col("absolute_delay", 8, ValueDomain::Float64),
+            col("total_replicas", 9, ValueDomain::Uint64),
+            col("active_replicas", 10, ValueDomain::Uint64),
+            col("log_max_index", 11, ValueDomain::Uint64),
+            col("log_pointer", 12, ValueDomain::Uint64),
+            col("insert_quorum", 13, ValueDomain::Uint64),
+        ],
+        SystemTable::ReplicationQueue => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("table", 1, ValueDomain::Utf8),
+            col("type", 2, ValueDomain::Utf8),
+            col("part_name", 3, ValueDomain::Utf8),
+            col("source_replica", 4, ValueDomain::Utf8),
+            col("num_tries", 5, ValueDomain::Uint64),
+            col("last_exception", 6, ValueDomain::Utf8),
+            col("postpone_reason", 7, ValueDomain::Utf8),
+            col("create_time", 8, ValueDomain::DateTime),
+            col("last_attempt_time", 9, ValueDomain::DateTime),
+            col("is_currently_executing", 10, ValueDomain::Uint8),
+        ],
+        SystemTable::Clusters => vec![
+            col("cluster", 0, ValueDomain::Utf8),
+            col("shard_num", 1, ValueDomain::Uint32),
+            col("shard_weight", 2, ValueDomain::Uint32),
+            col("replica_num", 3, ValueDomain::Uint32),
+            col("host_name", 4, ValueDomain::Utf8),
+            col("host_address", 5, ValueDomain::Utf8),
+            col("port", 6, ValueDomain::Uint16),
+            col("is_local", 7, ValueDomain::Uint8),
+            col("default_database", 8, ValueDomain::Utf8),
+            col("errors_count", 9, ValueDomain::Uint32),
+            col("slowdowns_count", 10, ValueDomain::Uint32),
+            col("estimated_recovery_time", 11, ValueDomain::Uint32),
+        ],
+        SystemTable::DistributedDdlQueue => vec![
+            col("entry", 0, ValueDomain::Utf8),
+            col("entry_version", 1, ValueDomain::Uint64),
+            col("initiator_host", 2, ValueDomain::Utf8),
+            col("cluster", 3, ValueDomain::Utf8),
+            col("query", 4, ValueDomain::Utf8),
+            col("query_create_time", 5, ValueDomain::DateTime),
+            col("host", 6, ValueDomain::Utf8),
+            col("shard", 7, ValueDomain::Uint32),
+            col("replica", 8, ValueDomain::Utf8),
+            col("status", 9, ValueDomain::Utf8),
+            col("exception_code", 10, ValueDomain::Uint32),
+            col("exception_text", 11, ValueDomain::Utf8),
+            col("query_duration_ms", 12, ValueDomain::Uint64),
+        ],
+        SystemTable::Dictionaries => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("name", 1, ValueDomain::Utf8),
+            col("status", 2, ValueDomain::Utf8),
+            col("origin", 3, ValueDomain::Utf8),
+            col("key_names", 4, ValueDomain::Utf8),
+            col("attribute_names", 5, ValueDomain::Utf8),
+            col("source", 6, ValueDomain::Utf8),
+            col("layout", 7, ValueDomain::Utf8),
+            col("lifetime_min", 8, ValueDomain::Uint64),
+            col("lifetime_max", 9, ValueDomain::Uint64),
+            col("element_count", 10, ValueDomain::Uint64),
+            col("last_success_time", 11, ValueDomain::DateTime),
+            col("last_attempt_time", 12, ValueDomain::DateTime),
+            col("last_exception", 13, ValueDomain::Utf8),
+        ],
+        SystemTable::ViewRefreshes => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("view", 1, ValueDomain::Utf8),
+            col("status", 2, ValueDomain::Utf8),
+            col("refresh_seconds", 3, ValueDomain::Uint64),
+            col("last_success_time", 4, ValueDomain::DateTime),
+            col("last_attempt_time", 5, ValueDomain::DateTime),
+            col("rows_written", 6, ValueDomain::Uint64),
+            col("elapsed_ms", 7, ValueDomain::Uint64),
+            col("last_exception", 8, ValueDomain::Utf8),
+        ],
+        SystemTable::Databases => vec![
+            col("name", 0, ValueDomain::Utf8),
+            col("engine", 1, ValueDomain::Utf8),
+            col("data_path", 2, ValueDomain::Utf8),
+            col("tables", 3, ValueDomain::Uint64),
+            col("bytes", 4, ValueDomain::Uint64),
+        ],
+        SystemTable::PartsColumns => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("table", 1, ValueDomain::Utf8),
+            col("part_name", 2, ValueDomain::Utf8),
+            col("partition_id", 3, ValueDomain::Utf8),
+            col("column", 4, ValueDomain::Utf8),
+            col("type", 5, ValueDomain::Utf8),
+            col("rows", 6, ValueDomain::Uint64),
+            col("bytes_on_disk", 7, ValueDomain::Uint64),
+            col("active", 8, ValueDomain::Uint8),
+        ],
+        SystemTable::DataSkippingIndices => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("table", 1, ValueDomain::Utf8),
+            col("name", 2, ValueDomain::Utf8),
+            col("type", 3, ValueDomain::Utf8),
+            col("column", 4, ValueDomain::Utf8),
+            col("granularity", 5, ValueDomain::Uint64),
+            col("parts", 6, ValueDomain::Uint64),
+            col("bytes", 7, ValueDomain::Uint64),
+        ],
+        SystemTable::Projections => vec![
+            col("database", 0, ValueDomain::Utf8),
+            col("table", 1, ValueDomain::Utf8),
+            col("name", 2, ValueDomain::Utf8),
+            col("type", 3, ValueDomain::Utf8),
+            col("query", 4, ValueDomain::Utf8),
+            col("sorting_key", 5, ValueDomain::Utf8),
+            col("parts", 6, ValueDomain::Uint64),
+            col("rows", 7, ValueDomain::Uint64),
+            col("bytes", 8, ValueDomain::Uint64),
+        ],
+        SystemTable::Metrics | SystemTable::AsynchronousMetrics => vec![
+            col("metric", 0, ValueDomain::Utf8),
+            col("value", 1, ValueDomain::Float64),
+            col("description", 2, ValueDomain::Utf8),
+        ],
+        SystemTable::Events => vec![
+            col("event", 0, ValueDomain::Utf8),
+            col("value", 1, ValueDomain::Float64),
+            col("description", 2, ValueDomain::Utf8),
+        ],
     };
     ColumnarTableInfo {
         table_id: Uuid::from_u128(0x0255_0000_0000_0000 + table as u128),
@@ -143,6 +367,7 @@ pub fn descriptor(table: SystemTable) -> ColumnarTableInfo {
         index_granularity: 8192,
         settings: BTreeMap::new(),
         create_query: String::new(),
+        sample_by: None,
         source: TableSource::System(table),
     }
 }
@@ -153,6 +378,25 @@ pub fn system_name(table: SystemTable) -> &'static str {
         SystemTable::Columns => "columns",
         SystemTable::Parts => "parts",
         SystemTable::Merges => "merges",
+        SystemTable::Settings => "settings",
+        SystemTable::QueryLog => "query_log",
+        SystemTable::PartLog => "part_log",
+        SystemTable::Processes => "processes",
+        SystemTable::Mutations => "mutations",
+        SystemTable::Functions => "functions",
+        SystemTable::Replicas => "replicas",
+        SystemTable::ReplicationQueue => "replication_queue",
+        SystemTable::Clusters => "clusters",
+        SystemTable::DistributedDdlQueue => "distributed_ddl_queue",
+        SystemTable::Dictionaries => "dictionaries",
+        SystemTable::ViewRefreshes => "view_refreshes",
+        SystemTable::Databases => "databases",
+        SystemTable::PartsColumns => "parts_columns",
+        SystemTable::DataSkippingIndices => "data_skipping_indices",
+        SystemTable::Projections => "projections",
+        SystemTable::Metrics => "metrics",
+        SystemTable::Events => "events",
+        SystemTable::AsynchronousMetrics => "asynchronous_metrics",
     }
 }
 
@@ -183,6 +427,183 @@ pub struct SystemInput {
     pub namespace: String,
     pub tables: Vec<TableView>,
     pub merges: Vec<MergeView>,
+    pub mutations: Vec<crate::mutation::MutationState>,
+    pub query_log: Vec<QueryLogRow>,
+    pub part_log: Vec<PartLogRow>,
+    pub processes: Vec<ProcessRow>,
+    /// One row per replica of every group visible to this node (`FR-CH-149`).
+    pub replicas: Vec<ReplicaView>,
+    /// The live durable queue (`FR-CH-143/210`).
+    pub replication_queue: Vec<QueueView>,
+    /// Every declared cluster topology (`FR-CH-217`). Cluster metadata is
+    /// shared across tenants and names no tenant object.
+    pub clusters: Vec<ClusterView>,
+    /// Durable `ON CLUSTER` DDL tasks, already filtered to this namespace
+    /// (`FR-CH-136/211`).
+    pub distributed_ddl_queue: Vec<DistributedDdlTaskView>,
+    /// Every dictionary visible to this namespace with its last refresh status
+    /// (`FR-CH-163/218`).
+    pub dictionaries: Vec<DictionaryView>,
+    /// Every refreshable materialized view with its live refresh status
+    /// (`FR-CH-157`).
+    pub view_refreshes: Vec<ViewRefreshView>,
+    /// The engine data directory, so `system.databases.data_path` names the real
+    /// location instead of a synthesized string (`FR-CH-215`).
+    pub data_dir: String,
+    /// One row per stored column of every live part, assembled by opening the
+    /// parts off the worker pool (`FR-CH-219`). Only `system.parts_columns`
+    /// reads it; the other tables never pay for it.
+    pub part_columns: Vec<PartColumnView>,
+    /// Every declared data-skipping index with its per-part footprint
+    /// (`FR-CH-220`).
+    pub skipping_indices: Vec<SkipIndexView>,
+    /// Every declared projection with its real materialized-part footprint
+    /// (`025` W5 `T200`, `FR-CH-084`).
+    pub projections: Vec<ProjectionView>,
+    /// `025` W7 `T219` (`FR-CH-254`): the node's readiness/degraded view,
+    /// derived from the same mode bits the write path reads.
+    pub health: crate::operability::NodeHealth,
+    /// Writes refused by a degraded mode since start (`system.events`).
+    pub refused_writes: u64,
+}
+
+/// One `system.databases` row, computed from the live catalog.
+#[derive(Debug, Clone)]
+pub struct DatabaseView {
+    pub name: String,
+    pub engine: String,
+    pub data_path: String,
+    pub tables: u64,
+    pub bytes: u64,
+}
+
+/// One `system.parts_columns` row: a real column of a real part.
+#[derive(Debug, Clone)]
+pub struct PartColumnView {
+    pub database: String,
+    pub table: String,
+    pub part_name: String,
+    pub partition_id: String,
+    pub column: String,
+    pub domain: ValueDomain,
+    pub rows: u64,
+    pub bytes_on_disk: u64,
+    pub active: bool,
+}
+
+/// One `system.data_skipping_indices` row, computed from the declared index and
+/// the index data the parts actually carry.
+#[derive(Debug, Clone)]
+pub struct SkipIndexView {
+    pub database: String,
+    pub table: String,
+    pub name: String,
+    pub kind: String,
+    pub column: String,
+    pub granularity: u64,
+    pub parts: u64,
+    pub bytes: u64,
+}
+
+/// One `system.projections` row, computed from the durable definition and the
+/// projection parts the base parts actually carry.
+#[derive(Debug, Clone)]
+pub struct ProjectionView {
+    pub database: String,
+    pub table: String,
+    pub name: String,
+    pub kind: String,
+    pub query: String,
+    pub sorting_key: String,
+    pub parts: u64,
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// One `system.dictionaries` row, computed from the durable descriptor.
+#[derive(Debug, Clone)]
+pub struct DictionaryView {
+    pub database: String,
+    pub name: String,
+    pub status: String,
+    pub key_names: String,
+    pub attribute_names: String,
+    pub source: String,
+    pub layout: String,
+    pub lifetime_min: u64,
+    pub lifetime_max: u64,
+    pub element_count: u64,
+    pub last_success_time: i64,
+    pub last_attempt_time: i64,
+    pub last_exception: String,
+}
+
+/// One `system.view_refreshes` row for a schedule-driven materialized view.
+#[derive(Debug, Clone)]
+pub struct ViewRefreshView {
+    pub database: String,
+    pub view: String,
+    pub status: String,
+    pub refresh_seconds: u64,
+    pub last_success_time: i64,
+    pub last_attempt_time: i64,
+    pub rows_written: u64,
+    pub elapsed_ms: u64,
+    pub last_exception: String,
+}
+
+/// One `system.clusters` row: one replica of one shard.
+#[derive(Debug, Clone)]
+pub struct ClusterView {
+    pub cluster: String,
+    pub shard_num: u32,
+    pub shard_weight: u32,
+    pub replica_num: u32,
+    pub host_name: String,
+    pub host_address: String,
+    pub port: u16,
+    pub is_local: bool,
+    pub default_database: String,
+    pub errors_count: u32,
+    pub slowdowns_count: u32,
+    pub estimated_recovery_time: u32,
+}
+
+/// One replica's live health and lag for `system.replicas`.
+#[derive(Debug, Clone)]
+pub struct ReplicaView {
+    pub database: String,
+    pub table: String,
+    pub engine: String,
+    pub replica_name: String,
+    pub is_leader: bool,
+    pub is_readonly: bool,
+    pub is_session_expired: bool,
+    pub queue_size: u64,
+    /// Committed group position minus this replica's applied position. Never
+    /// negative (a replica ahead of the last report is simply not behind).
+    pub absolute_delay: f64,
+    pub total_replicas: u64,
+    pub active_replicas: u64,
+    pub log_max_index: u64,
+    pub log_pointer: u64,
+    pub insert_quorum: u64,
+}
+
+/// One pending part pull for `system.replication_queue`.
+#[derive(Debug, Clone)]
+pub struct QueueView {
+    pub database: String,
+    pub table: String,
+    pub kind: String,
+    pub part_name: String,
+    pub source_replica: String,
+    pub num_tries: u64,
+    pub last_exception: String,
+    pub postpone_reason: String,
+    pub create_time: i64,
+    pub last_attempt_time: i64,
+    pub is_currently_executing: bool,
 }
 
 /// Decoded rows in the descriptor's ordinal space.
@@ -244,19 +665,21 @@ impl RowSet {
 }
 
 fn infer_domain(values: &[LiteralValue]) -> Option<ValueDomain> {
-    match values.first()? {
-        LiteralValue::UInt(_) => Some(ValueDomain::Uint64),
-        LiteralValue::Int(_) => Some(ValueDomain::Int64),
-        LiteralValue::Float(_) => Some(ValueDomain::Float64),
-        LiteralValue::String(_) => Some(ValueDomain::Utf8),
-        LiteralValue::FixedString(_) => Some(ValueDomain::FixedString { len: 4 }),
-        LiteralValue::Date(_) => Some(ValueDomain::Date),
-        LiteralValue::DateTime(_) => Some(ValueDomain::DateTime),
-    }
+    values.first().map(LiteralValue::domain)
 }
 
 /// Build the live row set for one system table from `input`.
 pub fn build(input: &SystemInput, table: SystemTable) -> RowSet {
+    build_with_settings(input, table, &BTreeMap::new())
+}
+
+/// Build the live row set, using the plan's effective `settings` for
+/// `system.settings`/`SHOW SETTINGS`. Other tables ignore it.
+pub fn build_with_settings(
+    input: &SystemInput,
+    table: SystemTable,
+    settings: &BTreeMap<String, String>,
+) -> RowSet {
     let info = descriptor(table);
     let mut set = RowSet {
         granularity: info.index_granularity,
@@ -315,13 +738,13 @@ pub fn build(input: &SystemInput, table: SystemTable) -> RowSet {
                             LiteralValue::String(view.info.database.clone()),
                             LiteralValue::String(view.info.name.clone()),
                             LiteralValue::String(column.name.clone()),
-                            LiteralValue::String(clickhouse_type_name(column.domain)),
+                            LiteralValue::String(clickhouse_type_name(column.domain.clone())),
                             LiteralValue::UInt(column.ordinal as u64 + 1),
                             LiteralValue::String(
                                 if column.default.is_some() { "DEFAULT".into() } else { String::new() },
                             ),
                             LiteralValue::String(column.default.clone().unwrap_or_default()),
-                            LiteralValue::String(String::new()),
+                            LiteralValue::String(column.codec_sql()),
                         ],
                     );
                 }
@@ -355,6 +778,519 @@ pub fn build(input: &SystemInput, table: SystemTable) -> RowSet {
                         LiteralValue::String(merge.result_part_name.clone()),
                         LiteralValue::UInt(0),
                         LiteralValue::UInt(merge.memory_usage),
+                    ],
+                );
+            }
+        }
+        SystemTable::Settings => {
+            for row in spacestorage_query::clickhouse_settings::settings_rows(settings) {
+                push_row(&mut set, row);
+            }
+        }
+        SystemTable::Functions => {
+            for (name, is_aggregate, case_insensitive, alias_to) in
+                spacestorage_query::functions::system_rows()
+            {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(name),
+                        LiteralValue::UInt(u64::from(is_aggregate)),
+                        LiteralValue::UInt(u64::from(case_insensitive)),
+                        LiteralValue::String(alias_to),
+                    ],
+                );
+            }
+        }
+        SystemTable::Replicas => {
+            for view in &input.replicas {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.database.clone()),
+                        LiteralValue::String(view.table.clone()),
+                        LiteralValue::String(view.engine.clone()),
+                        LiteralValue::String(view.replica_name.clone()),
+                        LiteralValue::UInt(u64::from(view.is_leader)),
+                        LiteralValue::UInt(u64::from(view.is_readonly)),
+                        LiteralValue::UInt(u64::from(view.is_session_expired)),
+                        LiteralValue::UInt(view.queue_size),
+                        LiteralValue::Float(view.absolute_delay),
+                        LiteralValue::UInt(view.total_replicas),
+                        LiteralValue::UInt(view.active_replicas),
+                        LiteralValue::UInt(view.log_max_index),
+                        LiteralValue::UInt(view.log_pointer),
+                        LiteralValue::UInt(view.insert_quorum),
+                    ],
+                );
+            }
+        }
+        SystemTable::ReplicationQueue => {
+            for view in &input.replication_queue {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.database.clone()),
+                        LiteralValue::String(view.table.clone()),
+                        LiteralValue::String(view.kind.clone()),
+                        LiteralValue::String(view.part_name.clone()),
+                        LiteralValue::String(view.source_replica.clone()),
+                        LiteralValue::UInt(view.num_tries),
+                        LiteralValue::String(view.last_exception.clone()),
+                        LiteralValue::String(view.postpone_reason.clone()),
+                        LiteralValue::DateTime(view.create_time),
+                        LiteralValue::DateTime(view.last_attempt_time),
+                        LiteralValue::UInt(u64::from(view.is_currently_executing)),
+                    ],
+                );
+            }
+        }
+        SystemTable::Clusters => {
+            for view in &input.clusters {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.cluster.clone()),
+                        LiteralValue::UInt(u64::from(view.shard_num)),
+                        LiteralValue::UInt(u64::from(view.shard_weight)),
+                        LiteralValue::UInt(u64::from(view.replica_num)),
+                        LiteralValue::String(view.host_name.clone()),
+                        LiteralValue::String(view.host_address.clone()),
+                        LiteralValue::UInt(u64::from(view.port)),
+                        LiteralValue::UInt(u64::from(view.is_local)),
+                        LiteralValue::String(view.default_database.clone()),
+                        LiteralValue::UInt(u64::from(view.errors_count)),
+                        LiteralValue::UInt(u64::from(view.slowdowns_count)),
+                        LiteralValue::UInt(u64::from(view.estimated_recovery_time)),
+                    ],
+                );
+            }
+        }
+        SystemTable::DistributedDdlQueue => {
+            for task in &input.distributed_ddl_queue {
+                for shard in &task.shards {
+                    push_row(
+                        &mut set,
+                        vec![
+                            LiteralValue::String(format!("{}-{}", task.task_id, shard.entry)),
+                            LiteralValue::UInt(shard.entry),
+                            LiteralValue::String(task.initiator_host.clone()),
+                            LiteralValue::String(task.cluster.clone()),
+                            LiteralValue::String(task.query.clone()),
+                            LiteralValue::DateTime(
+                                (task.query_create_time_ms / 1000) as i64,
+                            ),
+                            LiteralValue::String(shard.host.clone()),
+                            LiteralValue::UInt(u64::from(shard.shard)),
+                            LiteralValue::String(shard.replica.clone()),
+                            LiteralValue::String(shard.status.as_str().to_string()),
+                            LiteralValue::UInt(u64::from(shard.exception_code)),
+                            LiteralValue::String(shard.exception_text.clone()),
+                            LiteralValue::UInt(shard.query_duration_ms),
+                        ],
+                    );
+                }
+            }
+        }
+        SystemTable::Dictionaries => {
+            for view in &input.dictionaries {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.database.clone()),
+                        LiteralValue::String(view.name.clone()),
+                        LiteralValue::String(view.status.clone()),
+                        LiteralValue::String("ClickHouse".into()),
+                        LiteralValue::String(view.key_names.clone()),
+                        LiteralValue::String(view.attribute_names.clone()),
+                        LiteralValue::String(view.source.clone()),
+                        LiteralValue::String(view.layout.clone()),
+                        LiteralValue::UInt(view.lifetime_min),
+                        LiteralValue::UInt(view.lifetime_max),
+                        LiteralValue::UInt(view.element_count),
+                        LiteralValue::DateTime(view.last_success_time),
+                        LiteralValue::DateTime(view.last_attempt_time),
+                        LiteralValue::String(view.last_exception.clone()),
+                    ],
+                );
+            }
+        }
+        SystemTable::ViewRefreshes => {
+            for view in &input.view_refreshes {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.database.clone()),
+                        LiteralValue::String(view.view.clone()),
+                        LiteralValue::String(view.status.clone()),
+                        LiteralValue::UInt(view.refresh_seconds),
+                        LiteralValue::DateTime(view.last_success_time),
+                        LiteralValue::DateTime(view.last_attempt_time),
+                        LiteralValue::UInt(view.rows_written),
+                        LiteralValue::UInt(view.elapsed_ms),
+                        LiteralValue::String(view.last_exception.clone()),
+                    ],
+                );
+            }
+        }
+        SystemTable::Databases => {
+            // One row per database that holds an object in this tenant. The
+            // table count and byte total are the live manifest totals, so an
+            // empty database is not invented and a dropped table disappears.
+            let mut databases: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+            for view in &input.tables {
+                let bytes = view
+                    .manifest
+                    .as_ref()
+                    .map(|manifest| manifest.parts.iter().map(|part| part.bytes).sum::<u64>())
+                    .unwrap_or(0);
+                let entry = databases
+                    .entry(view.info.database.clone())
+                    .or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += bytes;
+            }
+            for (name, (tables, bytes)) in databases {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(name.clone()),
+                        LiteralValue::String("ColumnarCatalog".into()),
+                        LiteralValue::String(format!(
+                            "{}/{}",
+                            input.data_dir.trim_end_matches('/'),
+                            name
+                        )),
+                        LiteralValue::UInt(tables),
+                        LiteralValue::UInt(bytes),
+                    ],
+                );
+            }
+        }
+        SystemTable::PartsColumns => {
+            for view in &input.part_columns {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.database.clone()),
+                        LiteralValue::String(view.table.clone()),
+                        LiteralValue::String(view.part_name.clone()),
+                        LiteralValue::String(view.partition_id.clone()),
+                        LiteralValue::String(view.column.clone()),
+                        LiteralValue::String(clickhouse_type_name(view.domain.clone())),
+                        LiteralValue::UInt(view.rows),
+                        LiteralValue::UInt(view.bytes_on_disk),
+                        LiteralValue::UInt(u64::from(view.active)),
+                    ],
+                );
+            }
+        }
+        SystemTable::DataSkippingIndices => {
+            for view in &input.skipping_indices {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.database.clone()),
+                        LiteralValue::String(view.table.clone()),
+                        LiteralValue::String(view.name.clone()),
+                        LiteralValue::String(view.kind.clone()),
+                        LiteralValue::String(view.column.clone()),
+                        LiteralValue::UInt(view.granularity),
+                        LiteralValue::UInt(view.parts),
+                        LiteralValue::UInt(view.bytes),
+                    ],
+                );
+            }
+        }
+        SystemTable::Projections => {
+            for view in &input.projections {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(view.database.clone()),
+                        LiteralValue::String(view.table.clone()),
+                        LiteralValue::String(view.name.clone()),
+                        LiteralValue::String(view.kind.clone()),
+                        LiteralValue::String(view.query.clone()),
+                        LiteralValue::String(view.sorting_key.clone()),
+                        LiteralValue::UInt(view.parts),
+                        LiteralValue::UInt(view.rows),
+                        LiteralValue::UInt(view.bytes),
+                    ],
+                );
+            }
+        }
+        SystemTable::Metrics => {
+            let parts: u64 = input
+                .tables
+                .iter()
+                .map(|view| view.manifest.as_ref().map(|m| m.parts.len() as u64).unwrap_or(0))
+                .sum();
+            let rows: u64 = input
+                .tables
+                .iter()
+                .map(|view| {
+                    view.manifest
+                        .as_ref()
+                        .map(|m| m.parts.iter().map(|part| part.rows).sum::<u64>())
+                        .unwrap_or(0)
+                })
+                .sum();
+            let bytes: u64 = input
+                .tables
+                .iter()
+                .map(|view| {
+                    view.manifest
+                        .as_ref()
+                        .map(|m| m.parts.iter().map(|part| part.bytes).sum::<u64>())
+                        .unwrap_or(0)
+                })
+                .sum();
+            let metrics = [
+                ("Tables", input.tables.len() as u64, "Number of tables in this tenant"),
+                ("Parts", parts, "Number of active parts in this tenant"),
+                ("Rows", rows, "Rows stored in active parts"),
+                ("Bytes", bytes, "Bytes stored in active parts"),
+                ("Merges", input.merges.len() as u64, "Merges running on this node"),
+                ("Dictionaries", input.dictionaries.len() as u64, "Declared dictionaries"),
+                ("ViewRefreshes", input.view_refreshes.len() as u64, "Refreshable materialized views"),
+                ("QueryLogRows", input.query_log.len() as u64, "Rows in the bounded query log"),
+                ("PartLogRows", input.part_log.len() as u64, "Rows in the bounded part log"),
+                ("Processes", input.processes.len() as u64, "Statements executing now"),
+                ("Replicas", input.replicas.len() as u64, "Replicas visible to this tenant"),
+                (
+                    "EncryptedTables",
+                    input.health.encrypted_tables,
+                    "Tables declared with SETTINGS encrypted = 1",
+                ),
+                (
+                    "Ready",
+                    u64::from(input.health.ready),
+                    "1 when the node can honour its write path",
+                ),
+                (
+                    "ReadonlyNode",
+                    u64::from(input.health.modes.contains(&crate::operability::DegradedMode::ReadOnly)),
+                    "1 when read_only mode is active",
+                ),
+                (
+                    "ReplicationPaused",
+                    u64::from(input.health.modes.contains(&crate::operability::DegradedMode::ReplicationPaused)),
+                    "1 when replication pulling is paused",
+                ),
+                (
+                    "DiskLow",
+                    u64::from(input.health.modes.contains(&crate::operability::DegradedMode::DiskLow)),
+                    "1 when disk_low mode refuses writes",
+                ),
+            ];
+            for (metric, value, description) in metrics {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(metric.into()),
+                        LiteralValue::Float(value as f64),
+                        LiteralValue::String(description.into()),
+                    ],
+                );
+            }
+        }
+        SystemTable::Events => {
+            // Every event is an accumulated count the logs observed; an event
+            // that never happened is a zero, not an omitted row.
+            let mut inserted_rows = 0u64;
+            for row in &input.query_log {
+                inserted_rows += row.written_rows;
+            }
+            let mut created = 0u64;
+            let mut merged = 0u64;
+            let mut removed = 0u64;
+            for row in &input.part_log {
+                match crate::logs::part_event_name(row.kind) {
+                    "NewPart" => created += 1,
+                    "MergeParts" => merged += 1,
+                    "RemovePart" => removed += 1,
+                    _ => {}
+                }
+            }
+            let events = [
+                ("Query", input.query_log.len() as u64, "Statements that reached the log"),
+                ("InsertedRows", inserted_rows, "Rows written by finished inserts"),
+                ("CreatedParts", created, "Parts created in the log window"),
+                ("MergedParts", merged, "Merge results created in the log window"),
+                ("RemovedParts", removed, "Parts removed in the log window"),
+                ("Mutations", input.mutations.len() as u64, "Mutation commands observed"),
+                (
+                    "WriteRefused",
+                    input.refused_writes,
+                    "Writes refused by a degraded mode",
+                ),
+                (
+                    "MergesPaused",
+                    u64::from(input.health.merges_paused),
+                    "1 when merge execution is paused by an operator hook",
+                ),
+            ];
+            for (event, value, description) in events {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(event.into()),
+                        LiteralValue::Float(value as f64),
+                        LiteralValue::String(description.into()),
+                    ],
+                );
+            }
+        }
+        SystemTable::AsynchronousMetrics => {
+            let parts: u64 = input
+                .tables
+                .iter()
+                .map(|view| view.manifest.as_ref().map(|m| m.parts.len() as u64).unwrap_or(0))
+                .sum();
+            let rows: u64 = input
+                .tables
+                .iter()
+                .map(|view| {
+                    view.manifest
+                        .as_ref()
+                        .map(|m| m.parts.iter().map(|part| part.rows).sum::<u64>())
+                        .unwrap_or(0)
+                })
+                .sum();
+            let bytes: u64 = input
+                .tables
+                .iter()
+                .map(|view| {
+                    view.manifest
+                        .as_ref()
+                        .map(|m| m.parts.iter().map(|part| part.bytes).sum::<u64>())
+                        .unwrap_or(0)
+                })
+                .sum();
+            let metrics = [
+                ("NumberOfTables", input.tables.len() as u64, "Tables in this tenant"),
+                ("NumberOfParts", parts, "Active parts in this tenant"),
+                ("TotalRows", rows, "Rows in active parts"),
+                ("TotalBytes", bytes, "Bytes in active parts"),
+                ("NumberOfDictionaries", input.dictionaries.len() as u64, "Declared dictionaries"),
+                ("NumberOfReplicas", input.replicas.len() as u64, "Replicas visible to this tenant"),
+                ("NumberOfClusters", input.clusters.len() as u64, "Cluster replicas visible to this node"),
+                (
+                    "NumberOfEncryptedTables",
+                    input.health.encrypted_tables,
+                    "Tables declared with SETTINGS encrypted = 1",
+                ),
+                (
+                    "NodeReady",
+                    u64::from(input.health.ready),
+                    "1 when the node can honour its write path",
+                ),
+            ];
+            for (metric, value, description) in metrics {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(metric.into()),
+                        LiteralValue::Float(value as f64),
+                        LiteralValue::String(description.into()),
+                    ],
+                );
+            }
+        }
+        SystemTable::QueryLog => {
+            for row in &input.query_log {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::UInt(row.kind as u64),
+                        LiteralValue::Date(row.event_date),
+                        LiteralValue::DateTime(row.event_time as i64 / 1000),
+                        LiteralValue::DateTime(row.query_start_time as i64 / 1000),
+                        LiteralValue::UInt(row.query_duration_ms),
+                        LiteralValue::String(row.query_id.clone()),
+                        LiteralValue::String(row.query.clone()),
+                        LiteralValue::String(row.user.clone()),
+                        LiteralValue::String(row.tenant.clone()),
+                        LiteralValue::UInt(row.is_initial_query as u64),
+                        LiteralValue::UInt(row.read_rows),
+                        LiteralValue::UInt(row.read_bytes),
+                        LiteralValue::UInt(row.written_rows),
+                        LiteralValue::UInt(row.result_rows),
+                        LiteralValue::UInt(row.memory_usage),
+                        LiteralValue::UInt(row.exception_code as u64),
+                        LiteralValue::String(row.exception.clone()),
+                        LiteralValue::String(row.settings.clone()),
+                        LiteralValue::UInt(row.cancelled as u64),
+                    ],
+                );
+            }
+        }
+        SystemTable::PartLog => {
+            for row in &input.part_log {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::UInt(row.kind as u64),
+                        LiteralValue::Date(row.event_date),
+                        LiteralValue::DateTime(row.event_time as i64 / 1000),
+                        LiteralValue::UInt(row.duration_ms),
+                        LiteralValue::String(row.database.clone()),
+                        LiteralValue::String(row.table.clone()),
+                        LiteralValue::String(row.part_name.clone()),
+                        LiteralValue::String(row.partition_id.clone()),
+                        LiteralValue::UInt(row.rows),
+                        LiteralValue::UInt(row.size_in_bytes),
+                        LiteralValue::String(row.merged_from.clone()),
+                        LiteralValue::String(row.error.clone()),
+                    ],
+                );
+            }
+        }
+        SystemTable::Processes => {
+            for row in &input.processes {
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(row.query_id.clone()),
+                        LiteralValue::String(row.user.clone()),
+                        LiteralValue::String(row.tenant.clone()),
+                        LiteralValue::String(row.address.clone()),
+                        LiteralValue::Float(row.elapsed),
+                        LiteralValue::UInt(row.read_rows),
+                        LiteralValue::UInt(row.read_bytes),
+                        LiteralValue::UInt(row.memory_usage),
+                        LiteralValue::UInt(row.is_cancelled as u64),
+                        LiteralValue::String(row.query.clone()),
+                    ],
+                );
+            }
+        }
+        SystemTable::Mutations => {
+            for state in &input.mutations {
+                let reason = state.failure_reason().unwrap_or_default();
+                push_row(
+                    &mut set,
+                    vec![
+                        LiteralValue::String(state.database.clone()),
+                        LiteralValue::String(state.table.clone()),
+                        LiteralValue::String(state.command.mutation_id.to_string()),
+                        LiteralValue::String(state.command.command.clone()),
+                        LiteralValue::DateTime((state.command.create_time_ms / 1000) as i64),
+                        LiteralValue::UInt(state.parts_to_do.len() as u64),
+                        LiteralValue::String(state.parts_to_do.join(", ")),
+                        LiteralValue::UInt(u64::from(state.is_done())),
+                        LiteralValue::String(
+                            state
+                                .parts_to_do
+                                .first()
+                                .cloned()
+                                .unwrap_or_default(),
+                        ),
+                        LiteralValue::DateTime(
+                            (state.failed_at_ms.unwrap_or(0) / 1000) as i64,
+                        ),
+                        LiteralValue::String(reason.to_string()),
                     ],
                 );
             }
@@ -459,6 +1395,7 @@ mod tests {
             index_granularity: 8192,
             settings: BTreeMap::new(),
             create_query: "CREATE TABLE events (id UInt64, d Date) ENGINE=MergeTree ORDER BY (d, id)".into(),
+            sample_by: None,
             source: TableSource::User {
                 database: "default".into(),
                 table: "events".into(),
@@ -477,6 +1414,7 @@ mod tests {
                 quarantined: Vec::new(),
             }],
             merges: Vec::new(),
+            ..SystemInput::default()
         };
         let parts = build(&input, SystemTable::Parts);
         assert_eq!(parts.rows, 0);
@@ -547,6 +1485,7 @@ mod tests {
                 }],
             }],
             merges: Vec::new(),
+            ..SystemInput::default()
         };
         let set = build(&input, SystemTable::Parts);
         assert_eq!(set.rows, 2);
@@ -574,6 +1513,7 @@ mod tests {
                 quarantined: Vec::new(),
             }],
             merges: Vec::new(),
+            ..SystemInput::default()
         };
         let tables = build(&input, SystemTable::Tables);
         assert_eq!(tables.rows, 1);
@@ -626,6 +1566,7 @@ mod tests {
                 quarantined: Vec::new(),
             }],
             merges: Vec::new(),
+            ..SystemInput::default()
         };
         let parts = build(&input, SystemTable::Parts);
         assert_eq!(parts.rows, 0, "the orphan file is not in the manifest");
@@ -642,6 +1583,10 @@ mod tests {
         )
         .await
         .unwrap();
+        // The node-wide merge registry is filtered to tables this namespace owns
+        // (`FR-CH-231/234`, `T210`), so the live registry test registers the
+        // real table the merge names.
+        engine.catalog().create("n", user_info()).unwrap();
         let job = Uuid::now_v7();
         engine.merge_started(
             job,
@@ -673,6 +1618,7 @@ mod tests {
                 quarantined: Vec::new(),
             }],
             merges: Vec::new(),
+            ..SystemInput::default()
         };
         let set = build(&input, SystemTable::Tables);
         let data = set.scan(&[0, 1, 7], None).unwrap();

@@ -224,7 +224,7 @@ async fn retry_after_a_lost_ack_may_duplicate_and_is_documented() {
     )
     .await
     .unwrap();
-    engine.flush("default", "t").await.unwrap();
+    engine.flush("default", Some("default"), "t").await.unwrap();
     let descriptor = engine
         .catalog()
         .lookup("default", Some("default"), "t")

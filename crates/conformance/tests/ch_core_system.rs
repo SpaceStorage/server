@@ -108,19 +108,13 @@ async fn system_tables_reflect_create_insert_flush_merge_in_order() {
     );
 }
 
-/// T107: every known-but-unbuilt system name is `48` and names itself; an
-/// unknown name is `60`.
+/// T107/T158/T198: every still-known-but-unbuilt system name is `48` and names
+/// itself; an unknown name is `60`. The log tables `T158` built and the W5 tables
+/// (`databases`, `parts_columns`, `metrics`, `events`, `asynchronous_metrics`)
+/// now resolve to their real sources and are no longer refusals.
 #[test]
-fn system_zookeeper_and_every_w4_w5_name_refuse_by_name() {
-    for name in [
-        "databases",
-        "part_log",
-        "query_log",
-        "processes",
-        "replicas",
-        "replication_queue",
-        "zookeeper",
-    ] {
+fn system_zookeeper_and_every_unbuilt_w4_w5_name_refuse_by_name() {
+    for name in ["zookeeper", "disks", "storage_policies"] {
         let error = system::resolve(name).unwrap_err();
         assert_eq!(error.code(), 48, "{name}");
         assert!(
@@ -128,6 +122,28 @@ fn system_zookeeper_and_every_w4_w5_name_refuse_by_name() {
             "{error} does not name system.{name}"
         );
     }
+    assert_eq!(system::resolve("databases").unwrap(), SystemTable::Databases);
+    assert_eq!(
+        system::resolve("parts_columns").unwrap(),
+        SystemTable::PartsColumns
+    );
+    assert_eq!(system::resolve("metrics").unwrap(), SystemTable::Metrics);
+    assert_eq!(system::resolve("events").unwrap(), SystemTable::Events);
+    assert_eq!(
+        system::resolve("asynchronous_metrics").unwrap(),
+        SystemTable::AsynchronousMetrics
+    );
+    assert_eq!(
+        system::resolve("query_log").unwrap(),
+        SystemTable::QueryLog
+    );
+    assert_eq!(system::resolve("part_log").unwrap(), SystemTable::PartLog);
+    assert_eq!(system::resolve("replicas").unwrap(), SystemTable::Replicas);
+    assert_eq!(
+        system::resolve("replication_queue").unwrap(),
+        SystemTable::ReplicationQueue
+    );
+    assert_eq!(system::resolve("processes").unwrap(), SystemTable::Processes);
     let error = system::resolve("nonsense").unwrap_err();
     assert_eq!(error.code(), 60);
     assert!(format!("{error}").contains("system.nonsense"));

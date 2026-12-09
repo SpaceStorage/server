@@ -20,9 +20,10 @@ use spacestorage_types::ValueDomain;
 
 use crate::error::{ColumnarError, QuarantineReason};
 use crate::index::sparse::{SparseEntry, SparseIndex};
+use crate::part::crypto::SharedPartCipher;
 use crate::part::footer::{decode_footer, PartFooter, PartHeader};
 use crate::part::{ColumnSummary, Mark};
-use crate::plain::{decode_column, fixed_row_width};
+use crate::plain::{decode_column_data, fixed_row_width};
 
 /// Largest `SSB1` payload the reader will allocate for (contract §8, §13).
 pub const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
@@ -85,6 +86,9 @@ pub struct PartReader {
     marks: Vec<Mark>,
     summaries: Vec<ColumnSummary>,
     counters: Counters,
+    /// `025` W7 `T219`: the table's cipher, when the part is encrypted. `None`
+    /// makes an encrypted block a named refusal, never a cleartext read.
+    cipher: Option<SharedPartCipher>,
 }
 
 impl PartReader {
@@ -94,8 +98,26 @@ impl PartReader {
         Self::from_bytes(bytes)
     }
 
+    /// Read a part with the table's cipher. A cleartext part is unaffected; an
+    /// encrypted part is decrypted per block.
+    pub fn open_with_cipher(
+        path: &Path,
+        cipher: Option<&SharedPartCipher>,
+    ) -> Result<Self, ColumnarError> {
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes_with_cipher(bytes, cipher)
+    }
+
     /// Validate an in-memory part image (used by recovery and tests).
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, ColumnarError> {
+        Self::from_bytes_with_cipher(bytes, None)
+    }
+
+    /// Validate an in-memory part image, decrypting with `cipher` when needed.
+    pub fn from_bytes_with_cipher(
+        bytes: Vec<u8>,
+        cipher: Option<&SharedPartCipher>,
+    ) -> Result<Self, ColumnarError> {
         let header = PartHeader::decode(&bytes)?;
         let label = header.part_name.clone();
         let footer = decode_footer(&bytes, &header, &label)?;
@@ -118,6 +140,7 @@ impl PartReader {
             marks,
             summaries,
             counters,
+            cipher: cipher.cloned(),
         })
     }
 
@@ -187,6 +210,16 @@ impl PartReader {
             .get(granule * self.footer.column_count as usize + column as usize)
     }
 
+    /// The codec recorded in one block header. `TTL … RECOMPRESS` uses this to
+    /// recognize a part it has already rewritten instead of rewriting forever.
+    pub fn mark_codec(&self, granule: usize, column: u16) -> Option<spacestorage_codec::Codec> {
+        let mark = self.mark(granule, column)?;
+        let end = (mark.offset as usize).checked_add(mark.block_len as usize)?;
+        let block = self.bytes.get(mark.offset as usize..end)?;
+        let (header, _) = spacestorage_codec::BlockHeader::parse(block).ok()?;
+        Some(header.codec)
+    }
+
     /// Decode exactly one granule for the projected ordinals.
     pub fn read_granule(
         &self,
@@ -204,7 +237,7 @@ impl PartReader {
 
         let mut columns = Vec::with_capacity(projection.len());
         for ordinal in projection {
-            let domain = domains.get(*ordinal as usize).copied().ok_or_else(|| {
+            let domain = domains.get(*ordinal as usize).cloned().ok_or_else(|| {
                 ColumnarError::bad_argument(
                     "domains",
                     format!("no domain for ordinal {ordinal}"),
@@ -216,12 +249,14 @@ impl PartReader {
                     format!("ordinal {ordinal} outside {} columns", self.footer.column_count),
                 )
             })?;
-            let plain = self.decode_block(mark, row.rows, domain)?;
+            let codec = self.footer.column_codec(*ordinal).map(str::to_string);
+            let (plain, nulls) =
+                self.decode_block(index, mark, row.rows, domain.clone(), codec.as_deref())?;
             columns.push(EncodedColumn {
                 ordinal: *ordinal,
-                domain,
+                domain: domain.clone(),
                 plain,
-                nulls: None,
+                nulls,
             });
         }
 
@@ -281,10 +316,12 @@ impl PartReader {
     /// Slice, verify and decode one `SSB1` block.
     fn decode_block(
         &self,
+        granule: usize,
         mark: &Mark,
         rows: u32,
         domain: ValueDomain,
-    ) -> Result<Vec<u8>, ColumnarError> {
+        column_codec: Option<&str>,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>), ColumnarError> {
         let file_len = self.bytes.len() as u64;
         let end = mark.offset.checked_add(u64::from(mark.block_len)).ok_or_else(|| {
             self.quarantine(QuarantineReason::BadOffsets, "mark offset overflow")
@@ -309,10 +346,19 @@ impl PartReader {
         let (header, header_len) = BlockHeader::parse(block).map_err(|error| {
             map_codec_error(&self.label, &error)
         })?;
-        if header.is_encrypted() {
+        let part_encrypted =
+            self.header.flags & crate::part::footer::FLAG_ENCRYPTED != 0;
+        if part_encrypted != header.is_encrypted() {
+            // `contracts/part-format.md` §11: a mixed part is invalid. Reading
+            // the cleartext blocks of a "partially encrypted" file would let a
+            // writer silently drop the seal.
             return Err(self.quarantine(
                 QuarantineReason::UnknownEncoding,
-                "encrypted block is W7; W1 reads cleartext only",
+                format!(
+                    "part encrypted={part_encrypted} but block at {} encrypted={}",
+                    mark.offset,
+                    header.is_encrypted()
+                ),
             ));
         }
         if header.encoding != Encoding::Plain {
@@ -346,7 +392,43 @@ impl PartReader {
                 ),
             ));
         }
-        let payload = &block[payload_start..payload_end];
+        let stored_payload = &block[payload_start..payload_end];
+        // `025` W7 `T219`: a sealed block is decrypted before the CRC is
+        // checked, because the CRC is over the pre-encryption bytes. No cipher
+        // and a wrong key are named refusals; neither ever yields plaintext.
+        let decrypted: Option<Vec<u8>>;
+        let payload: &[u8] = if header.is_encrypted() {
+            let Some(cipher) = &self.cipher else {
+                return Err(ColumnarError::refused(
+                    1000,
+                    "decryption_unavailable",
+                    format!(
+                        "part={} granule={granule} column={} is encrypted and this engine has no key",
+                        self.label, mark.column
+                    ),
+                ));
+            };
+            let Some(encryption) = header.encryption else {
+                return Err(self.quarantine(
+                    QuarantineReason::UnknownEncoding,
+                    format!(
+                        "block at {} is flagged encrypted but carries no AEAD header",
+                        mark.offset
+                    ),
+                ));
+            };
+            decrypted = Some(cipher.open(
+                &encryption,
+                stored_payload,
+                self.footer.table_id,
+                &self.label,
+                granule as u32,
+                mark.column,
+            )?);
+            decrypted.as_deref().unwrap_or_default()
+        } else {
+            stored_payload
+        };
         if crc32fast::hash(payload) != header.crc32 {
             return Err(self.quarantine(
                 QuarantineReason::BadCrc,
@@ -389,44 +471,81 @@ impl PartReader {
             ));
         }
         let block_rows = u32::from_le_bytes(uncompressed[0..4].try_into().unwrap());
-        let null_len = u32::from_le_bytes(uncompressed[4..8].try_into().unwrap());
+        let null_len = u32::from_le_bytes(uncompressed[4..8].try_into().unwrap()) as usize;
         if block_rows != rows {
             return Err(self.quarantine(
                 QuarantineReason::BadRows,
                 format!("block row_count={block_rows} granule rows={rows}"),
             ));
         }
-        if null_len != 0 {
+        let bitmap_end = 8usize.checked_add(null_len).ok_or_else(|| {
+            self.quarantine(QuarantineReason::BadLength, "null bitmap overflow")
+        })?;
+        if bitmap_end > uncompressed.len() {
             return Err(self.quarantine(
                 QuarantineReason::BadLength,
-                format!("null_len={null_len}; nullable columns are W3"),
+                format!("null_len={null_len} payload={}", uncompressed.len()),
             ));
         }
-        let encoded = &uncompressed[8..];
+        if null_len != 0 && null_len != rows as usize {
+            return Err(self.quarantine(
+                QuarantineReason::BadLength,
+                format!("null_len={null_len} rows={rows}; bitmap is one byte per row"),
+            ));
+        }
+        if null_len != 0 && !domain.is_nullable() {
+            return Err(self.quarantine(
+                QuarantineReason::BadLength,
+                format!(
+                    "null_len={null_len} on non-nullable domain={}",
+                    domain.report_name()
+                ),
+            ));
+        }
+        let nulls = (null_len != 0).then(|| uncompressed[8..bitmap_end].to_vec());
+        let encoded = &uncompressed[bitmap_end..];
+        let encoded = match column_codec {
+            Some(text) => {
+                let chain =
+                    spacestorage_query::codecs::CodecChain::parse(text).map_err(|error| {
+                        self.quarantine(
+                            QuarantineReason::BadLength,
+                            format!("recorded codec {:?}: {}", text, error.message()),
+                        )
+                    })?;
+                spacestorage_query::codecs::revert_transforms(
+                    &chain,
+                    &domain,
+                    encoded,
+                    rows as usize,
+                )
+                .map_err(|detail| self.quarantine(QuarantineReason::BadLength, detail))?
+            }
+            None => encoded.to_vec(),
+        };
 
         // A payload whose length disagrees with the domain/row count is a format
         // error, never a truncated read (contract §4.1).
-        if let Some(width) = fixed_row_width(domain) {
+        if let Some(width) = fixed_row_width(domain.clone()) {
             let expected = width * rows as usize;
             if encoded.len() != expected {
                 return Err(self.quarantine(
                     QuarantineReason::BadLength,
                     format!(
                         "domain={} rows={rows} expected={expected} got={}",
-                        domain.report_name(),
+                        domain.clone().report_name(),
                         encoded.len()
                     ),
                 ));
             }
-        } else {
-            decode_column(domain, encoded, rows as usize)
-                .map_err(|error| self.quarantine(QuarantineReason::BadLength, error.to_string()))?;
         }
+        decode_column_data(&domain, &encoded, nulls.as_deref(), rows as usize)
+            .map_err(|error| self.quarantine(QuarantineReason::BadLength, error.to_string()))?;
 
         self.counters
             .bytes_read
             .fetch_add(u64::from(mark.block_len), Ordering::Relaxed);
-        Ok(encoded.to_vec())
+        Ok((encoded, nulls))
     }
 }
 
@@ -812,6 +931,7 @@ mod tests {
                         column_id: 0,
                         domain: ValueDomain::Uint64,
                         plain: encode_column(ValueDomain::Uint64, &ids).unwrap(),
+                        nulls: None,
                     },
                 ),
                 (
@@ -820,9 +940,11 @@ mod tests {
                         column_id: 1,
                         domain: ValueDomain::Utf8,
                         plain: encode_column(ValueDomain::Utf8, &names).unwrap(),
+                        nulls: None,
                     },
                 ),
             ]),
+            column_codecs: vec![],
             min_ts: None,
             max_ts: None,
         }

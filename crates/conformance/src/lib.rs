@@ -22,6 +22,10 @@ use uuid::Uuid;
 /// `ch_w0_matrix` conformance test.
 pub mod ch_matrix;
 
+/// `025` T214 performance method: dataset, fixed query set, recorded metrics and
+/// the rendered method document.
+pub mod ch_perf;
+
 /// Compile-time / status hint for the default build.
 pub const RELEASE_PROFILE: &str = "complete-product";
 

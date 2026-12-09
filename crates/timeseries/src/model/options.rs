@@ -514,7 +514,7 @@ impl TimeSeriesOptions {
                 format!(
                     "{}={}",
                     field.name,
-                    self.encoding_for(&field.name, field.domain)
+                    self.encoding_for(&field.name, field.domain.clone())
                 )
             })
             .collect::<Vec<_>>()

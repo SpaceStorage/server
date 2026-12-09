@@ -26,14 +26,14 @@ where
                     format!("column {position} has no schema entry"),
                 )
             })?;
-            decoded.push((meta.name.clone(), decode_batch_column(column, batch.rows as usize)?));
+            decoded.push((meta.name.clone(), meta.domain.clone(), decode_batch_column(column, batch.rows as usize)?));
         }
         for row in 0..batch.rows as usize {
             if cancel.is_cancelled() {
                 return Err(ColumnarError::Cancelled);
             }
             out.push_byte(b'{')?;
-            for (position, (name, values)) in decoded.iter().enumerate() {
+            for (position, (name, domain, values)) in decoded.iter().enumerate() {
                 if position > 0 {
                     out.push_byte(b',')?;
                 }
@@ -43,7 +43,7 @@ where
                 })?;
                 out.push(key.as_bytes())?;
                 out.push_byte(b':')?;
-                write_value(&values[row], out)?;
+                write_value(domain, &values[row], out)?;
             }
             out.push(b"}\n")?;
         }
@@ -51,11 +51,16 @@ where
     Ok(())
 }
 
-fn write_value<F>(value: &LiteralValue, out: &mut BufferedSink<'_, F>) -> Result<(), ColumnarError>
+fn write_value<F>(
+    domain: &spacestorage_types::ValueDomain,
+    value: &LiteralValue,
+    out: &mut BufferedSink<'_, F>,
+) -> Result<(), ColumnarError>
 where
     F: FnMut(&[u8]) -> Result<(), ColumnarError>,
 {
     match value {
+        LiteralValue::Null => out.push(b"null"),
         LiteralValue::UInt(v) => out.push(v.to_string().as_bytes()),
         LiteralValue::Int(v) => out.push(v.to_string().as_bytes()),
         LiteralValue::Float(v) => {
@@ -93,7 +98,131 @@ where
             let text = serde_json::to_string(&datetime_text(*seconds)).unwrap_or_default();
             out.push(text.as_bytes())
         }
+        LiteralValue::UInt128(v) => out.push(v.to_string().as_bytes()),
+        LiteralValue::Int128(v) => out.push(v.to_string().as_bytes()),
+        LiteralValue::UInt256(v) => out.push(v.to_decimal_string().as_bytes()),
+        LiteralValue::Int256(v) => out.push(v.to_decimal_string().as_bytes()),
+        LiteralValue::Float32(v) => {
+            if !v.is_finite() {
+                return Err(ColumnarError::Format {
+                    what: "json_number".into(),
+                    detail: format!("{v} is not representable in JSON"),
+                });
+            }
+            out.push(format!("{v}").as_bytes())
+        }
+        LiteralValue::Bool(v) => out.push(if *v { b"true" } else { b"false" }),
+        LiteralValue::Uuid(_)
+        | LiteralValue::Ipv4(_)
+        | LiteralValue::Ipv6(_)
+        | LiteralValue::Date32(_)
+        | LiteralValue::DateTime64 { .. }
+        | LiteralValue::Decimal(_)
+        | LiteralValue::Enum { .. }
+        | LiteralValue::Point(_)
+        | LiteralValue::Ring(_)
+        | LiteralValue::Polygon(_)
+        | LiteralValue::MultiPolygon(_) => {
+            let text = super::value_text(domain.clone(), value)?;
+            let json = serde_json::to_string(&text).map_err(|error| ColumnarError::Format {
+                what: "json_string".into(),
+                detail: error.to_string(),
+            })?;
+            out.push(json.as_bytes())
+        }
+        LiteralValue::Array(items) => {
+            write_composite_sequence(domain, items, b'[', b']', out)
+        }
+        LiteralValue::Json(value) => {
+            let text = serde_json::to_vec(value).map_err(|error| ColumnarError::Format {
+                what: "json_value".into(),
+                detail: error.to_string(),
+            })?;
+            out.push(&text)
+        }
+        LiteralValue::Variant { value, .. } | LiteralValue::Dynamic { value, .. } => {
+            write_value(&value.domain(), value, out)
+        }
+        LiteralValue::AggregateState { .. } => {
+            let text = super::value_text(domain.clone(), value)?;
+            let json = serde_json::to_string(&text).map_err(|error| ColumnarError::Format {
+                what: "json_string".into(),
+                detail: error.to_string(),
+            })?;
+            out.push(json.as_bytes())
+        }
+        LiteralValue::Tuple(items) => {
+            write_composite_sequence(domain, items, b'[', b']', out)
+        }
+        LiteralValue::Map(pairs) => {
+            out.push_byte(b'{')?;
+            let (key_domain, value_domain) = match domain {
+                spacestorage_types::ValueDomain::Map { key, value, .. } => (key.as_ref(), value.as_ref()),
+                _ => (domain, domain),
+            };
+            for (index, (key, value)) in pairs.iter().enumerate() {
+                if index > 0 {
+                    out.push_byte(b',')?;
+                }
+                let key_text = super::value_text(key_domain.clone(), key)?;
+                let json = serde_json::to_string(&key_text).map_err(|error| {
+                    ColumnarError::Format {
+                        what: "json_string".into(),
+                        detail: error.to_string(),
+                    }
+                })?;
+                out.push(json.as_bytes())?;
+                out.push_byte(b':')?;
+                write_value(value_domain, value, out)?;
+            }
+            out.push_byte(b'}')
+        }
     }
+}
+
+fn write_composite_sequence<F>(
+    domain: &spacestorage_types::ValueDomain,
+    items: &[LiteralValue],
+    open: u8,
+    close: u8,
+    out: &mut BufferedSink<'_, F>,
+) -> Result<(), ColumnarError>
+where
+    F: FnMut(&[u8]) -> Result<(), ColumnarError>,
+{
+    let element = match domain {
+        spacestorage_types::ValueDomain::Array { inner, .. } => inner.as_ref(),
+        spacestorage_types::ValueDomain::Tuple { fields, .. } => {
+            return write_tuple_sequence(fields, items, out);
+        }
+        other => other,
+    };
+    out.push_byte(open)?;
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push_byte(b',')?;
+        }
+        write_value(element, item, out)?;
+    }
+    out.push_byte(close)
+}
+
+fn write_tuple_sequence<F>(
+    fields: &[spacestorage_types::ValueDomain],
+    items: &[LiteralValue],
+    out: &mut BufferedSink<'_, F>,
+) -> Result<(), ColumnarError>
+where
+    F: FnMut(&[u8]) -> Result<(), ColumnarError>,
+{
+    out.push_byte(b'[')?;
+    for (index, (field, item)) in fields.iter().zip(items.iter()).enumerate() {
+        if index > 0 {
+            out.push_byte(b',')?;
+        }
+        write_value(field, item, out)?;
+    }
+    out.push_byte(b']')
 }
 
 #[cfg(test)]
@@ -122,16 +251,16 @@ mod tests {
         let names = ["b", "f", "d", "dt", "s"];
         let mut columns = Vec::new();
         let mut schema = Vec::new();
-        for (ordinal, domain) in domains.iter().copied().enumerate() {
+        for (ordinal, domain) in domains.iter().cloned().enumerate() {
             columns.push(EncodedColumn {
                 ordinal: ordinal as u16,
-                domain,
-                plain: crate::plain::encode_column(domain, &values[ordinal]).unwrap(),
+                domain: domain.clone(),
+                plain: crate::plain::encode_column(domain.clone(), &values[ordinal]).unwrap(),
                 nulls: None,
             });
             schema.push(ColumnMeta {
                 name: names[ordinal].into(),
-                domain,
+                domain: domain.clone(),
                 nullable: false,
             });
         }

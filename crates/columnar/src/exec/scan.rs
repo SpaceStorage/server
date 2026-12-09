@@ -28,7 +28,8 @@ pub fn scan(
                 format!("no live source for system.{}", ctx.descriptor.name),
             ));
         };
-        let data = rows.scan(projection, stop_after)?;
+        let mut data = rows.scan(projection, stop_after)?;
+        data.env.dictionaries = ctx.dictionaries.clone();
         let bytes: u64 = data
             .columns
             .values()
@@ -45,17 +46,18 @@ pub fn scan(
         if domains.len() <= index {
             domains.resize(index + 1, ValueDomain::Uint64);
         }
-        domains[index] = column.domain;
+        domains[index] = column.domain.clone();
     }
 
     let mut data = DataSet::default();
+    data.env.dictionaries = ctx.dictionaries.clone();
     let mut counters = ScanCounters::default();
     let mut rows_seen = 0usize;
     // Even an empty scan has the projected columns, so a later project stage can
     // resolve them and emit an empty batch/schema.
     for ordinal in projection {
         let index = *ordinal as usize;
-        let domain = domains.get(index).copied().ok_or_else(|| {
+        let domain = domains.get(index).cloned().ok_or_else(|| {
             ColumnarError::bad_argument(
                 "scan_projection",
                 format!("ordinal {ordinal} is not in the descriptor"),
@@ -64,6 +66,36 @@ pub fn scan(
         data.domains.insert(index, domain);
         data.columns.entry(*ordinal).or_default();
     }
+
+    // `T157`: an in-memory engine serves its live rows first; a `Buffer` also
+    // serves its target's durable parts through the same scan.
+    if let Some(inline) = ctx.inline {
+        let mut inline_bytes = 0u64;
+        for ordinal in projection {
+            let source = inline.columns.get(ordinal).cloned().unwrap_or_default();
+            inline_bytes += source.iter().map(literal_bytes).sum::<u64>();
+            data.columns.insert(*ordinal, source);
+        }
+        rows_seen += inline.rows;
+        data.rows = rows_seen;
+        budget.charge(inline_bytes)?;
+        if let Some(limit) = stop_after {
+            if rows_seen >= limit {
+                data.counters = counters;
+                return Ok(data);
+            }
+        }
+    }
+
+    // `025` W5 `T199`: the descriptor declares which values to consult. Parse
+    // once; a malformed stored definition is an internal invariant violation.
+    let skip_specs = crate::index::skip::specs(ctx.descriptor)?;
+
+    // `025` W5 `T200`: the executor may have chosen a projection for this
+    // statement. A part without a materialized projection falls back to its base
+    // part, so a mixed table (some parts built, some not yet) still reads every
+    // row exactly once.
+    let chosen = ctx.prune.projection.as_ref();
 
     for part in &ctx.snapshot.manifest.parts {
         if ctx.prune.partition_pruned
@@ -79,18 +111,99 @@ pub fn scan(
             continue;
         }
 
-        let path = ctx.snapshot.dir.join(&part.part_name);
-        let reader = PartReader::open(&path)?;
+        let base_path = ctx.snapshot.dir.join(&part.part_name);
+        let mut path = base_path;
+        let mut ordinals = projection.to_vec();
+        // `Some(base ordinals by projection position)` when this part is read
+        // from a projection; `None` for the base part.
+        let mut base_of: Option<Vec<u16>> = None;
+        if let Some(chosen) = chosen {
+            if let Some(file) = chosen.parts.get(&part.part_name) {
+                let positions = projection
+                    .iter()
+                    .map(|base| {
+                        chosen
+                            .columns
+                            .iter()
+                            .position(|column| column == base)
+                            .and_then(|position| u16::try_from(position).ok())
+                    })
+                    .collect::<Option<Vec<u16>>>();
+                if let Some(positions) = positions {
+                    path = ctx.snapshot.dir.join(file);
+                    ordinals = positions;
+                    base_of = Some(chosen.columns.clone());
+                }
+            }
+        }
+
+        let reader = PartReader::open_with_cipher(&path, ctx.snapshot.cipher.as_ref())?;
         counters.parts_read += 1;
+        let read_domains: Vec<ValueDomain>;
+        let domains_for_read: &[ValueDomain] = match &base_of {
+            Some(base) => {
+                read_domains = ordinals
+                    .iter()
+                    .map(|position| {
+                        domains
+                            .get(base[*position as usize] as usize)
+                            .cloned()
+                            .unwrap_or(ValueDomain::Uint64)
+                    })
+                    .collect();
+                &read_domains
+            }
+            None => &domains,
+        };
+        // A predicate range is written against a base ordinal; a projection part
+        // stores the same column at a projection ordinal. The projection uses
+        // every comparison bound; the base keeps the order-key prefix bounds.
+        let translated: Vec<spacestorage_query::columnar_ir::PredicateRange>;
+        let ranges: &[spacestorage_query::columnar_ir::PredicateRange] = match &base_of {
+            Some(base) => {
+                let bounds = if ctx.prune.filter_ranges.is_empty() {
+                    &ctx.prune.key_ranges
+                } else {
+                    &ctx.prune.filter_ranges
+                };
+                translated = bounds
+                    .iter()
+                    .chain(ctx.prune.skip_probes.iter())
+                    .filter_map(|range| {
+                        base.iter()
+                            .position(|column| *column == range.column)
+                            .and_then(|position| u16::try_from(position).ok())
+                            .map(|position| spacestorage_query::columnar_ir::PredicateRange {
+                                column: position,
+                                ..range.clone()
+                            })
+                    })
+                    .collect();
+                &translated
+            }
+            None => &ctx.prune.key_ranges,
+        };
+        // `025` W5 `T199`: load the part's index sidecar once. A missing or
+        // unreadable sidecar means "no index data": the granule prune then falls
+        // back to the min/max summary and never prunes on a bad file. A projection
+        // part carries no skip-index sidecar, so only the base read consults one.
+        let index_entries = if skip_specs.is_empty() || base_of.is_some() {
+            Vec::new()
+        } else {
+            match crate::index::skip::read_sidecar_with(&path, ctx.snapshot.cipher.as_deref()) {
+                Some(Ok(entries)) => entries,
+                _ => Vec::new(),
+            }
+        };
         for granule in 0..reader.granule_count() {
             if ctx.cancel.is_cancelled() {
                 return Err(ColumnarError::Cancelled);
             }
-            if granule_pruned(&reader, granule, ctx) {
+            if granule_pruned(&reader, granule, ranges, ctx, &skip_specs, &index_entries) {
                 continue;
             }
             reader.reset_counters();
-            let batch = reader.read_granule(granule as u32, projection, &domains)?;
+            let batch = reader.read_granule(granule as u32, &ordinals, domains_for_read)?;
             let read = reader.counters();
             counters.granules_read += 1;
             counters.rows_read += batch.rows as u64;
@@ -99,14 +212,22 @@ pub fn scan(
 
             let mut granule_bytes = 0u64;
             for column in batch.columns {
+                let base = match &base_of {
+                    Some(base) => base[column.ordinal as usize],
+                    None => column.ordinal,
+                };
                 data.domains
-                    .entry(column.ordinal as usize)
-                    .or_insert(column.domain);
-                let values =
-                    crate::plain::decode_column(column.domain, &column.plain, batch.rows as usize)?;
+                    .entry(base as usize)
+                    .or_insert(column.domain.clone());
+                let values = crate::plain::decode_column_data(
+                    &column.domain,
+                    &column.plain,
+                    column.nulls.as_deref(),
+                    batch.rows as usize,
+                )?;
                 granule_bytes += values.iter().map(literal_bytes).sum::<u64>();
                 data.columns
-                    .entry(column.ordinal)
+                    .entry(base)
                     .or_default()
                     .extend(values);
             }
@@ -143,8 +264,15 @@ fn part_pruned(min_key: Option<&[u8]>, max_key: Option<&[u8]>, ctx: &ReadContext
     false
 }
 
-fn granule_pruned(reader: &PartReader, granule: usize, ctx: &ReadContext<'_>) -> bool {
-    for range in &ctx.prune.key_ranges {
+fn granule_pruned(
+    reader: &PartReader,
+    granule: usize,
+    ranges: &[spacestorage_query::columnar_ir::PredicateRange],
+    ctx: &ReadContext<'_>,
+    skip_specs: &[crate::index::skip::SkipIndexSpec],
+    index_entries: &[crate::index::skip::SkipIndexEntry],
+) -> bool {
+    for range in ranges {
         let Some(summary) = reader.summary(granule, range.column) else {
             continue;
         };
@@ -162,7 +290,50 @@ fn granule_pruned(reader: &PartReader, granule: usize, ctx: &ReadContext<'_>) ->
             }
         }
     }
+    // `025` W5 `T199`: consult the declared data-skipping indexes on an equality
+    // probe. A `true` here is a proof of absence from the index, never a guess.
+    for spec in skip_specs {
+        let Some(probe) = equality_probe(ctx, spec.column) else {
+            continue;
+        };
+        let granule = granule as u32;
+        for entry in index_entries {
+            if entry.index != spec.name {
+                continue;
+            }
+            let end = entry.start.saturating_add(entry.granularity.max(1));
+            if granule < entry.start || granule >= end {
+                continue;
+            }
+            if crate::index::skip::entry_prunes(entry, &spec.kind, &probe) {
+                return true;
+            }
+        }
+    }
     false
+}
+
+/// The encoded value of an equality predicate on `column`, if the prune carries
+/// one. Only `col = literal` (both bounds present, inclusive, identical) is a
+/// probe the skip index can prove absent; a range is left to the min/max summary.
+fn equality_probe(ctx: &ReadContext<'_>, column: u16) -> Option<Vec<u8>> {
+    for range in ctx
+        .prune
+        .skip_probes
+        .iter()
+        .chain(ctx.prune.key_ranges.iter())
+    {
+        if range.column != column || !range.lower_inclusive || !range.upper_inclusive {
+            continue;
+        }
+        let (Some(lower), Some(upper)) = (&range.lower, &range.upper) else {
+            continue;
+        };
+        if lower.encoded == upper.encoded {
+            return Some(lower.encoded.clone());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -187,8 +358,8 @@ mod tests {
             name: "t".into(),
             engine: "MergeTree".into(),
             columns: vec![
-                ColumnDef { name: "d".into(), ordinal: 0, domain: ValueDomain::Uint64, nullable: false, default: None, comment: None },
-                ColumnDef { name: "id".into(), ordinal: 1, domain: ValueDomain::Uint64, nullable: false, default: None, comment: None },
+                ColumnDef { name: "d".into(), ordinal: 0, domain: ValueDomain::Uint64, nullable: false, default: None, comment: None, codec: None },
+                ColumnDef { name: "id".into(), ordinal: 1, domain: ValueDomain::Uint64, nullable: false, default: None, comment: None, codec: None },
             ],
             order_by: vec!["id".into()],
             primary_key: vec!["id".into()],
@@ -197,6 +368,7 @@ mod tests {
             index_granularity: 2,
             settings: BTreeMap::new(),
             create_query: String::new(),
+            sample_by: None,
             source: TableSource::User { database: "db".into(), table: "t".into() },
         }
     }
@@ -215,9 +387,10 @@ mod tests {
             key_columns: vec![1],
             row_count: ids.len() as u32,
             columns: BTreeMap::from([
-                (0, BlockColumn { column_id: 0, domain: ValueDomain::Uint64, plain: encode_column(ValueDomain::Uint64, &values).unwrap() }),
-                (1, BlockColumn { column_id: 1, domain: ValueDomain::Uint64, plain: encode_column(ValueDomain::Uint64, &values).unwrap() }),
+                (0, BlockColumn { column_id: 0, domain: ValueDomain::Uint64, plain: encode_column(ValueDomain::Uint64, &values).unwrap(), nulls: None }),
+                (1, BlockColumn { column_id: 1, domain: ValueDomain::Uint64, plain: encode_column(ValueDomain::Uint64, &values).unwrap(), nulls: None }),
             ]),
+            column_codecs: vec![],
             min_ts: None,
             max_ts: None,
         };
@@ -248,7 +421,7 @@ mod tests {
         prune: &'a ColumnarPrune,
         cancel: &'a CancelToken,
     ) -> ReadContext<'a> {
-        ReadContext { snapshot, descriptor, prune, cancel, system: None }
+        ReadContext { snapshot, descriptor, prune, cancel, system: None, sources: &[], join_max_bytes: 0, progress: None, inline: None, settings: None, dictionaries: None }
     }
 
     fn prune(partitions: Vec<&str>, ranges: Vec<PredicateRange>) -> ColumnarPrune {
@@ -257,9 +430,12 @@ mod tests {
             partitions: partitions.into_iter().map(str::to_string).collect(),
             partition_pruned: true,
             key_ranges: ranges,
+            skip_probes: Vec::new(),
+            filter_ranges: Vec::new(),
             projected_columns: vec![1],
             limit_hint: None,
             read_columns: 1,
+            projection: None,
             source: TableSource::User { database: "db".into(), table: "t".into() },
         }
     }
@@ -281,7 +457,7 @@ mod tests {
             flushed_lsn: 10,
             parts: vec![kept, other],
         };
-        let snapshot = super::super::ReadSnapshot { manifest: Arc::new(manifest), dir: dir.path().to_path_buf() };
+        let snapshot = super::super::ReadSnapshot { manifest: Arc::new(manifest), dir: dir.path().to_path_buf(), cipher: None };
         let descriptor = descriptor();
         // Keep 202601 and prune granules above id=2 (the part has 2 granules).
         let prune = prune(
@@ -326,6 +502,7 @@ mod tests {
         let snapshot = super::super::ReadSnapshot {
             manifest: Arc::new(manifest),
             dir: dir.path().to_path_buf(),
+            cipher: None,
         };
         let descriptor = descriptor();
         let prune = ColumnarPrune {
@@ -333,9 +510,12 @@ mod tests {
             partitions: Vec::new(),
             partition_pruned: false,
             key_ranges: Vec::new(),
+            skip_probes: Vec::new(),
+            filter_ranges: Vec::new(),
             projected_columns: vec![1],
             limit_hint: None,
             read_columns: 1,
+            projection: None,
             source: TableSource::User {
                 database: "db".into(),
                 table: "t".into(),
@@ -380,16 +560,19 @@ mod tests {
             flushed_lsn: 10,
             parts: vec![part],
         };
-        let snapshot = super::super::ReadSnapshot { manifest: Arc::new(manifest), dir: dir.path().to_path_buf() };
+        let snapshot = super::super::ReadSnapshot { manifest: Arc::new(manifest), dir: dir.path().to_path_buf(), cipher: None };
         let descriptor = descriptor();
         let prune = ColumnarPrune {
             table: "t".into(),
             partitions: Vec::new(),
             partition_pruned: false,
             key_ranges: Vec::new(),
+            skip_probes: Vec::new(),
+            filter_ranges: Vec::new(),
             projected_columns: vec![1],
             limit_hint: None,
             read_columns: 1,
+            projection: None,
             source: TableSource::User { database: "db".into(), table: "t".into() },
         };
         let cancel = CancelToken::new();
@@ -431,9 +614,12 @@ mod tests {
             partitions: Vec::new(),
             partition_pruned: false,
             key_ranges: Vec::new(),
+            skip_probes: Vec::new(),
+            filter_ranges: Vec::new(),
             projected_columns: vec![0, 1],
             limit_hint: None,
             read_columns: 2,
+            projection: None,
             source: TableSource::System(SystemTable::Tables),
         };
         let snapshot = super::super::ReadSnapshot {
@@ -448,6 +634,7 @@ mod tests {
                 parts: Vec::new(),
             }),
             dir: PathBuf::new(),
+            cipher: None,
         };
         let cancel = CancelToken::new();
         let ctx = ReadContext {
@@ -456,6 +643,12 @@ mod tests {
             prune: &prune,
             cancel: &cancel,
             system: Some(&rows),
+            sources: &[],
+            join_max_bytes: 0,
+            progress: None,
+            inline: None,
+            dictionaries: None,
+            settings: None,
         };
         let data = scan(&ctx, &[0, 1], None, &mut ResultBudget::unbounded()).unwrap();
         assert_eq!(data.rows, 5);

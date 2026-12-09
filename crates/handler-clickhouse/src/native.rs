@@ -17,7 +17,7 @@ use spacestorage_query::columnar_ir::OutputFormat;
 
 use crate::dispatch::{ClickHouseReply, SessionState, WireException};
 use crate::namespace_admin::try_namespace_admin_sql;
-use crate::sql::execute_sql_with_format;
+use crate::sql::{execute_sql_with_format, is_insert_format_sql};
 
 #[derive(Clone)]
 pub struct ClickHouseNativeHandler {
@@ -152,6 +152,8 @@ impl ClickHouseNativeHandler {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            settings: Default::default(),
+            parameters: Default::default(),
         };
 
         // Finish Hello if incomplete, then reply.
@@ -283,13 +285,91 @@ impl ClickHouseNativeHandler {
                                             return;
                                         }
                                     }
+                                    ClientPacket::FullQueryFrame { offset } => {
+                                        // `025` T216: a stock client's full Query frame is
+                                        // refused at the first field this build does not
+                                        // implement. The frame boundary is unknown, so the
+                                        // stream is desynchronised: answer, then close.
+                                        let message = format!(
+                                            "full ClickHouse Query frame from a stock client: client_info at byte offset {offset} is not implemented; use the simplified Query frame (packet 1 | len-prefixed SQL | settings | stage | compression | empty query)"
+                                        );
+                                        let _ = stream
+                                            .write_all(&encode_exception_frame(
+                                                62,
+                                                "SYNTAX_ERROR",
+                                                &message,
+                                            ))
+                                            .await;
+                                        let _ = stream.shutdown().await;
+                                        return;
+                                    }
+                                    ClientPacket::RefusedQueryFrame { code, message } => {
+                                        // `025` T216: the frame was consumed in full, so the
+                                        // refusal keeps the connection usable.
+                                        let name = if code == 48 {
+                                            "NOT_IMPLEMENTED"
+                                        } else {
+                                            "SYNTAX_ERROR"
+                                        };
+                                        let code = i32::try_from(code).unwrap_or(1000);
+                                        if stream
+                                            .write_all(&encode_exception_frame(code, name, &message))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
                                     ClientPacket::Query(sql) => {
+                                        session.parameters.clear();
                                         let reply = if let Some(r) =
                                             try_namespace_admin_sql(&mut session, &sql).await
                                         {
                                             r
+                                        } else if is_insert_format_sql(&sql) {
+                                            // The native protocol carries data in
+                                            // blocks, not an out-of-band payload;
+                                            // `T173` input is the HTTP query/body
+                                            // form in this build.
+                                            ClickHouseReply::Exception(WireException::new(
+                                                48,
+                                                "NOT_IMPLEMENTED",
+                                                "INSERT ... FORMAT input requires the HTTP query/body form; the native protocol path does not carry a format payload",
+                                            ))
                                         } else {
                                             // The native transport is always columnar.
+                                            execute_sql_with_format(
+                                                &mut session,
+                                                &sql,
+                                                Some(OutputFormat::Native),
+                                            )
+                                            .await
+                                        };
+                                        if write_query_result(
+                                            &mut stream,
+                                            &reply,
+                                            &session.cancel,
+                                            &self.seam,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    ClientPacket::QueryWithParameters { sql, parameters } => {
+                                        session.parameters = parameters;
+                                        let reply = if let Some(r) =
+                                            try_namespace_admin_sql(&mut session, &sql).await
+                                        {
+                                            r
+                                        } else if is_insert_format_sql(&sql) {
+                                            ClickHouseReply::Exception(WireException::new(
+                                                48,
+                                                "NOT_IMPLEMENTED",
+                                                "INSERT ... FORMAT input requires the HTTP query/body form; the native protocol path does not carry a format payload",
+                                            ))
+                                        } else {
                                             execute_sql_with_format(
                                                 &mut session,
                                                 &sql,
@@ -461,13 +541,140 @@ pub fn encode_server_hello() -> Vec<u8> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ClientPacket {
     Query(String),
+    /// Query with bound `{name:Type}` parameters (`FR-CH-021`).
+    QueryWithParameters {
+        sql: String,
+        parameters: std::collections::BTreeMap<String, String>,
+    },
+    /// `025` T216: a full stock-client `Query` frame (`packet 1 | query_id |
+    /// ClientInfo | settings | stage | compression | query`). This build reads
+    /// the simplified frame only, so the frame is refused as `62` at the first
+    /// unexpected field (`client_info`, `offset` bytes into the frame) and the
+    /// connection closes: the frame boundary is unknown, so the stream cannot be
+    /// resynchronised.
+    FullQueryFrame { offset: usize },
+    /// `025` T216: a `Query` frame this build understands but cannot honour
+    /// (native compression, non-empty settings). Refused as `48` by name. The
+    /// frame *was* fully consumed, so the connection stays usable.
+    RefusedQueryFrame { code: u32, message: String },
     Ping,
     Cancel,
 }
 
-/// The W1 simplified Query frame (`packet 1 | len-prefixed SQL`), plus the
-/// `Ping`/`Cancel` control packets. Anything else drops one byte so a garbage
-/// stream cannot stall the connection.
+/// The shortest plausible stock `ClientInfo` prefix. A documented simplified
+/// tail (`settings | stage | compression | query`) is a handful of bytes, so a
+/// tail this long that starts with a valid `query_kind` is a stock frame.
+const MIN_CLIENT_INFO_BYTES: usize = 24;
+
+/// The `48` message for non-zero `Query.compression`
+/// (`contracts/wire-refusals.md` §1.1).
+pub const COMPRESSION_REFUSAL_MESSAGE: &str =
+    "native block compression is not implemented (uncompressed Native only)";
+
+/// The `48` message for a non-empty Query settings block (§1.1: the simplified
+/// frame carries settings only when they are empty).
+pub const SETTINGS_REFUSAL_MESSAGE: &str =
+    "native Query settings are not implemented (an empty settings block only)";
+
+/// One trailing-field parse of a `Query` frame.
+enum QueryTail {
+    /// The documented tail, with the settings-block presence, compression and
+    /// the byte just past the frame (the caller consumes exactly this much, so a
+    /// pipelined next packet stays in the buffer).
+    Complete {
+        settings_present: bool,
+        compression: u64,
+        end: usize,
+    },
+    /// Fewer bytes than the tail needs, or bytes that cannot be this tail.
+    NotATail,
+}
+
+/// Parse the tail the real protocol sends after the query text: a settings block
+/// terminated by an empty name, then `stage`, `compression`, and the query text.
+/// A simplified frame already carried the SQL, so that trailing text must be
+/// empty; every byte is accounted for. `NotATail` means the bytes are not this
+/// frame's tail (a pipelined packet, or a stock frame).
+fn parse_query_tail(frame: &[u8], start: usize) -> QueryTail {
+    let mut cursor = start;
+    let mut settings_present = false;
+    loop {
+        // settings: (name, value, important) until an empty name.
+        let Some(name) = read_string_at(frame, &mut cursor) else {
+            return QueryTail::NotATail;
+        };
+        if name.is_empty() {
+            break;
+        }
+        settings_present = true;
+        if read_string_at(frame, &mut cursor).is_none()
+            || read_var_uint_at(frame, &mut cursor).is_none()
+        {
+            return QueryTail::NotATail;
+        }
+    }
+    // stage, then compression.
+    if read_var_uint_at(frame, &mut cursor).is_none() {
+        return QueryTail::NotATail;
+    }
+    let Some(compression) = read_var_uint_at(frame, &mut cursor) else {
+        return QueryTail::NotATail;
+    };
+    // The trailing query text: empty, because the simplified frame carried the
+    // statement first.
+    let Some(query) = read_string_at(frame, &mut cursor) else {
+        return QueryTail::NotATail;
+    };
+    if !query.is_empty() || cursor != frame.len() {
+        return QueryTail::NotATail;
+    }
+    QueryTail::Complete {
+        settings_present,
+        compression,
+        end: cursor,
+    }
+}
+
+fn read_var_uint_at(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    let mut read = 0usize;
+    while *cursor + read < bytes.len() && read < 10 {
+        let byte = bytes[*cursor + read];
+        if byte < 0x80 {
+            value |= (byte as u64) << shift;
+            *cursor += read + 1;
+            return Some(value);
+        }
+        value |= ((byte & 0x7f) as u64) << shift;
+        shift += 7;
+        read += 1;
+    }
+    None
+}
+
+fn read_string_at(bytes: &[u8], cursor: &mut usize) -> Option<String> {
+    let snapshot = *cursor;
+    let Some(len) = read_var_uint_at(bytes, cursor) else {
+        *cursor = snapshot;
+        return None;
+    };
+    let len = len as usize;
+    if bytes.len() - *cursor < len {
+        *cursor = snapshot;
+        return None;
+    }
+    let out = String::from_utf8_lossy(&bytes[*cursor..*cursor + len]).into_owned();
+    *cursor += len;
+    Some(out)
+}
+
+/// The W1 simplified Query frame (`packet 1 | len-prefixed SQL`), extended with
+/// the real trailing fields (`settings | stage | compression | query`) and the
+/// parameter-bearing form (`packet 5 | SQL | count | (name, value)*`), plus the
+/// `Ping`/`Cancel` control packets. A full stock-client frame is refused by name
+/// instead of being misread (`025` T216); anything else drops one byte so a
+/// garbage stream cannot stall the connection.
 fn try_take_packet(buf: &mut BytesMut) -> Option<ClientPacket> {
     let snapshot = buf.clone();
     let Some(packet) = read_var_uint(buf) else {
@@ -475,13 +682,95 @@ fn try_take_packet(buf: &mut BytesMut) -> Option<ClientPacket> {
         return None;
     };
     match packet {
-        1 => match read_string(buf) {
-            Some(sql) => Some(ClientPacket::Query(sql)),
-            None => {
+        1 => {
+            let Some(sql) = read_string(buf) else {
                 *buf = snapshot;
-                None
+                return None;
+            };
+            // What the frame has left after the packet id and the first string;
+            // offsets in the refusal are relative to the frame, so an operator
+            // can point at the byte.
+            let tail_start = snapshot.len() - buf.len();
+            let total = snapshot.len();
+            if buf.is_empty() {
+                return Some(ClientPacket::Query(sql));
             }
-        },
+            if buf.len() == 1 && buf[0] == 0 {
+                // The documented "empty settings block" tail, then nothing.
+                let _ = buf.split_to(1);
+                return Some(ClientPacket::Query(sql));
+            }
+            // An empty `query_id` followed by a long `ClientInfo` is a full
+            // stock-client frame. An empty statement is never a useful
+            // simplified frame with a long tail, so this is classified
+            // deterministically before the tail is parsed as settings.
+            if sql.is_empty() && buf.len() >= MIN_CLIENT_INFO_BYTES && buf[0] <= 4 {
+                *buf = snapshot;
+                let _ = buf.split_to(total);
+                return Some(ClientPacket::FullQueryFrame {
+                    offset: tail_start,
+                });
+            }
+            match parse_query_tail(&snapshot, tail_start) {
+                QueryTail::Complete {
+                    settings_present,
+                    compression,
+                    end,
+                } => {
+                    *buf = snapshot;
+                    let _ = buf.split_to(end);
+                    if settings_present {
+                        return Some(ClientPacket::RefusedQueryFrame {
+                            code: 48,
+                            message: SETTINGS_REFUSAL_MESSAGE.to_string(),
+                        });
+                    }
+                    if compression != 0 {
+                        return Some(ClientPacket::RefusedQueryFrame {
+                            code: 48,
+                            message: COMPRESSION_REFUSAL_MESSAGE.to_string(),
+                        });
+                    }
+                    Some(ClientPacket::Query(sql))
+                }
+                // Not this frame's tail: leave the bytes for the next packet.
+                // A stock frame carrying a non-empty `query_id` lands here, and
+                // is classified by its length and `query_kind` instead.
+                QueryTail::NotATail => {
+                    if buf.len() >= MIN_CLIENT_INFO_BYTES && buf[0] <= 4 {
+                        *buf = snapshot;
+                        let _ = buf.split_to(total);
+                        return Some(ClientPacket::FullQueryFrame {
+                            offset: tail_start,
+                        });
+                    }
+                    // Anything shorter is the next packet (a pipelined `Ping`,
+                    // …) or garbage the next iteration drops one byte of.
+                    *buf = snapshot;
+                    let _ = buf.split_to(tail_start);
+                    Some(ClientPacket::Query(sql))
+                }
+            }
+        }
+        5 => {
+            let Some(sql) = read_string(buf) else {
+                *buf = snapshot;
+                return None;
+            };
+            let Some(count) = read_var_uint(buf) else {
+                *buf = snapshot;
+                return None;
+            };
+            let mut parameters = std::collections::BTreeMap::new();
+            for _ in 0..count {
+                let (Some(name), Some(value)) = (read_string(buf), read_string(buf)) else {
+                    *buf = snapshot;
+                    return None;
+                };
+                parameters.insert(name, value);
+            }
+            Some(ClientPacket::QueryWithParameters { sql, parameters })
+        }
         3 => Some(ClientPacket::Cancel),
         4 => Some(ClientPacket::Ping),
         _ => {
@@ -501,7 +790,7 @@ pub fn compression_refusal(compression: u64) -> Option<ClickHouseReply> {
         ClickHouseReply::Exception(WireException::new(
             48,
             "NOT_IMPLEMENTED",
-            "native block compression is not implemented (uncompressed Native only)",
+            COMPRESSION_REFUSAL_MESSAGE,
         ))
     })
 }
@@ -658,6 +947,13 @@ pub fn encode_query_result(reply: &ClickHouseReply) -> Vec<u8> {
             encode_exception(&exception)
         }
         ClickHouseReply::Exception(exception) => encode_exception(exception),
+        ClickHouseReply::Batch(replies) => {
+            let mut out = Vec::new();
+            for reply in replies {
+                out.extend_from_slice(&encode_query_result(reply));
+            }
+            out
+        }
     }
 }
 
@@ -670,6 +966,15 @@ pub async fn write_query_result<W: AsyncWrite + Unpin>(
     cancel: &spacestorage_query::CancelToken,
     seams: &SeamLog,
 ) -> std::io::Result<()> {
+    // A batch keeps each statement's own framing: Data + EndOfStream per
+    // successful statement, stopping at the first Exception.
+    if let ClickHouseReply::Batch(replies) = reply {
+        for reply in replies {
+            Box::pin(write_query_result(w, reply, cancel, seams)).await?;
+        }
+        w.flush().await?;
+        return Ok(());
+    }
     #[cfg(feature = "clickhouse")]
     if let ClickHouseReply::Columnar { result, .. } = reply {
         // A native transport is always columnar: one Data packet per block, then
@@ -737,6 +1042,49 @@ pub async fn write_query_result<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `FR-CH-021`: the parameter-bearing native frame carries the same
+    /// `(name, value)` pairs the HTTP `param_` keys do, including a value with a
+    /// space, and leaves nothing on the buffer.
+    #[test]
+    fn t158d_native_packet_five_carries_the_same_bindings() {
+        let mut frame = Vec::new();
+        write_var_uint(&mut frame, 5);
+        write_string(&mut frame, "SELECT {limit:UInt64}");
+        write_var_uint(&mut frame, 2);
+        write_string(&mut frame, "limit");
+        write_string(&mut frame, "7");
+        write_string(&mut frame, "name");
+        write_string(&mut frame, "hello world");
+
+        let mut buf = BytesMut::from(&frame[..]);
+        match try_take_packet(&mut buf) {
+            Some(ClientPacket::QueryWithParameters { sql, parameters }) => {
+                assert_eq!(sql, "SELECT {limit:UInt64}");
+                assert_eq!(parameters.get("limit").map(String::as_str), Some("7"));
+                assert_eq!(
+                    parameters.get("name").map(String::as_str),
+                    Some("hello world")
+                );
+            }
+            other => panic!("expected a parameter frame, got {other:?}"),
+        }
+        assert!(buf.is_empty(), "the parameter frame is consumed in full");
+    }
+
+    /// `FR-CH-023`: a native batch frames each statement on its own — the DDL is
+    /// its own EndOfStream and the failed statement is its own Exception
+    /// packet, with no statement's bytes folded into another's frame.
+    #[test]
+    fn t158e_native_batch_frames_every_statement() {
+        let bytes = encode_query_result(&ClickHouseReply::Batch(vec![
+            ClickHouseReply::Ok,
+            ClickHouseReply::Exception(WireException::new(60, "UNKNOWN_TABLE", "missing")),
+        ]));
+        let mut expected = encode_end_of_stream();
+        expected.extend_from_slice(&encode_exception_frame(60, "UNKNOWN_TABLE", "missing"));
+        assert_eq!(bytes, expected);
+    }
 
     #[tokio::test]
     async fn hello_succeeds_when_default_not_in_registry() {
@@ -1044,6 +1392,101 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn query_frame(sql: &str, settings: &[(&str, &str)], compression: u64) -> Vec<u8> {
+        let mut frame = vec![1u8];
+        write_string(&mut frame, sql);
+        for (name, value) in settings {
+            write_string(&mut frame, name);
+            write_string(&mut frame, value);
+            write_var_uint(&mut frame, 0);
+        }
+        write_var_uint(&mut frame, 0); // empty settings name terminates the block
+        write_var_uint(&mut frame, 2); // stage: Complete
+        write_var_uint(&mut frame, compression);
+        write_string(&mut frame, "");
+        frame
+    }
+
+    /// `025` T216: the simplified frame and its documented empty-settings tail
+    /// both parse to a plain Query and leave nothing on the buffer.
+    #[test]
+    fn t216_simplified_frame_and_empty_settings_tail_parse_clean() {
+        for frame in [
+            {
+                let mut frame = vec![1u8];
+                write_string(&mut frame, "SELECT 1");
+                frame
+            },
+            query_frame("SELECT 1", &[], 0),
+        ] {
+            let mut buf = BytesMut::from(&frame[..]);
+            assert_eq!(
+                try_take_packet(&mut buf),
+                Some(ClientPacket::Query("SELECT 1".to_string()))
+            );
+            assert!(buf.is_empty(), "the frame is consumed in full");
+        }
+    }
+
+    /// `025` T216: non-zero compression is a `48` naming native block
+    /// compression; non-empty settings are a `48` naming Query settings.
+    #[test]
+    fn t216_compression_and_settings_are_refused_as_48() {
+        let mut buf = BytesMut::from(&query_frame("SELECT 1", &[], 1)[..]);
+        match try_take_packet(&mut buf) {
+            Some(ClientPacket::RefusedQueryFrame { code, message }) => {
+                assert_eq!(code, 48);
+                assert!(message.contains("native block compression"), "{message}");
+            }
+            other => panic!("expected a compression refusal, got {other:?}"),
+        }
+        assert!(buf.is_empty(), "the refused frame is consumed");
+
+        let mut buf = BytesMut::from(&query_frame("SELECT 1", &[("max_threads", "4")], 0)[..]);
+        match try_take_packet(&mut buf) {
+            Some(ClientPacket::RefusedQueryFrame { code, message }) => {
+                assert_eq!(code, 48);
+                assert!(message.contains("native Query settings"), "{message}");
+            }
+            other => panic!("expected a settings refusal, got {other:?}"),
+        }
+    }
+
+    /// `025` T216: `packet 1 | empty query_id | ClientInfo …` is a full stock
+    /// frame, refused at `client_info` with its byte offset (2).
+    #[test]
+    fn t216_full_stock_query_frame_is_classified_with_the_offset() {
+        let mut frame = vec![1u8];
+        write_string(&mut frame, ""); // query_id
+        frame.push(1); // query_kind: INITIAL_QUERY
+        write_string(&mut frame, "operator");
+        for _ in 0..8 {
+            write_string(&mut frame, "filler");
+        }
+        let mut buf = BytesMut::from(&frame[..]);
+        assert_eq!(
+            try_take_packet(&mut buf),
+            Some(ClientPacket::FullQueryFrame { offset: 2 })
+        );
+        assert!(buf.is_empty(), "the desynchronised frame is dropped");
+    }
+
+    /// `025` T216: a `Ping` pipelined after a Query is not swallowed by the tail
+    /// parse.
+    #[test]
+    fn t216_pipelined_ping_after_a_query_stays_a_packet() {
+        let mut frame = vec![1u8];
+        write_string(&mut frame, "SELECT 1");
+        frame.push(4); // Ping
+        let mut buf = BytesMut::from(&frame[..]);
+        assert_eq!(
+            try_take_packet(&mut buf),
+            Some(ClientPacket::Query("SELECT 1".to_string()))
+        );
+        assert_eq!(try_take_packet(&mut buf), Some(ClientPacket::Ping));
+        assert!(buf.is_empty());
     }
 
     fn read_test_varint(bytes: &[u8], cursor: &mut usize) -> u64 {

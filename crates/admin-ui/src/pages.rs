@@ -178,8 +178,8 @@ pub fn cluster_map_html(interval_secs: u32) -> String {
     markup.into_string()
 }
 
-fn shell_nav(active: ShellSection) -> Markup {
-    let links = [
+fn shell_nav(active: ShellSection, clickhouse: bool) -> Markup {
+    let mut links: Vec<(ShellSection, &'static str, Option<&'static str>)> = vec![
         (ShellSection::Overview, "/ui/overview", None),
         (ShellSection::Namespaces, "/ui/namespaces", None),
         (ShellSection::Nodes, "/ui/nodes", None),
@@ -190,6 +190,11 @@ fn shell_nav(active: ShellSection) -> Markup {
         (ShellSection::Browse, "/ui/browse", Some("browse")),
         (ShellSection::Cassandra, "/ui/cassandra", None),
     ];
+    // The ClickHouse section is listed only when the node has an engine to
+    // serve it (`FR-CH-233`: absent, not fake).
+    if clickhouse {
+        links.push((ShellSection::ClickHouse, "/ui/ch", None));
+    }
     html! {
         nav class="shell-nav" aria-label="Console sections" hidden {
             @for (sec, href, aff) in links {
@@ -321,8 +326,36 @@ fn search_console_assets() -> Markup {
     }
 }
 
+/// Options that depend on what the running node actually mounts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShellOptions {
+    /// Whether the node has a ClickHouse engine and serves `/ui/ch`.
+    pub clickhouse: bool,
+}
+
+#[cfg(feature = "ch-ui")]
+fn clickhouse_section() -> Markup {
+    html! {
+        link rel="stylesheet" href=(crate::clickhouse::ch_ui_style_href());
+        (crate::clickhouse::ch_ui_panel())
+        script src="/ui/assets/ch-ui.js" {}
+    }
+}
+
+#[cfg(not(feature = "ch-ui"))]
+fn clickhouse_section() -> Markup {
+    html! {
+        p class="muted" { "This build has no ClickHouse console." }
+    }
+}
+
 /// Authenticated or login-only shell document (`contracts/shell-http.md`).
 pub fn shell_html(data_path: &str, section: ShellSection) -> String {
+    shell_html_with(data_path, section, &ShellOptions::default())
+}
+
+/// As [`shell_html`], but the nav and asset set follow what this node serves.
+pub fn shell_html_with(data_path: &str, section: ShellSection, opts: &ShellOptions) -> String {
     // Every page that hosts search panels counts as a view of the console;
     // Overview and Nodes are shell pages that mount search panels.
     let hosts_search_panels =
@@ -354,7 +387,7 @@ pub fn shell_html(data_path: &str, section: ShellSection) -> String {
                     button id="config-reload" type="button" class="secondary" hidden { "Reload config" }
                     button id="logout" type="button" class="secondary" { "Sign out" }
                 }
-                (shell_nav(section))
+                (shell_nav(section, opts.clickhouse))
                 main role="main" id="main" data-os-section=(section.id()) {
                     noscript {
                         p { "This console has limited interactivity without JavaScript. Sign-in and navigation require the shell script." }
@@ -407,6 +440,8 @@ pub fn shell_html(data_path: &str, section: ShellSection) -> String {
                             div id="cassandra-mount" data-tab="overview" {}
                             div id="cassandra-status" class="banner" role="status" {}
                             script src="/ui/assets/cassandra-ui.js" {}
+                        } @else if section == ShellSection::ClickHouse {
+                            (clickhouse_section())
                         } @else if section == ShellSection::Jobs || section == ShellSection::Monitoring {
                             div class="row" {
                                 button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }

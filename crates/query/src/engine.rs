@@ -1142,7 +1142,7 @@ fn relational_usage(plan: &crate::relational::RelationalPlan) -> (u64, u64) {
                 *rows = rows.saturating_add(values.rows.len() as u64);
                 for row in &values.rows {
                     for expr in row {
-                        collect_bytes(expr, bytes);
+                        collect_bytes(expr, bytes, rows);
                     }
                 }
             }
@@ -1151,40 +1151,70 @@ fn relational_usage(plan: &crate::relational::RelationalPlan) -> (u64, u64) {
                 walk(&limit.input, bytes, rows);
             }
             RelationalNode::Scan(_) => *rows = (*rows).max(1),
+            RelationalNode::TableFunction(function) => {
+                let count = match function.args.as_slice() {
+                    [LiteralValue::UInt(count)] if function.function == "generateRandom" => *count,
+                    [_, LiteralValue::UInt(count), _] if function.function.starts_with("numbers") => {
+                        *count
+                    }
+                    _ => function.rows.len() as u64,
+                };
+                *rows = rows.saturating_add(count);
+                *bytes = bytes.saturating_add(count.saturating_mul(8));
+            }
             RelationalNode::Filter(filter) => walk(&filter.input, bytes, rows),
+            RelationalNode::ArrayJoin(join) => walk(&join.input, bytes, rows),
             RelationalNode::Project(project) => walk(&project.input, bytes, rows),
             RelationalNode::Sort(sort) => walk(&sort.input, bytes, rows),
             RelationalNode::Insert(insert) => walk(&insert.input, bytes, rows),
             RelationalNode::Explain(explain) => walk(&explain.input, bytes, rows),
             RelationalNode::Ddl(_) => {}
+            RelationalNode::Catalog(catalog) => {
+                *rows = rows.saturating_add(catalog.rows.len() as u64);
+                for row in &catalog.rows {
+                    for value in row {
+                        *bytes = bytes.saturating_add(literal_bytes(value));
+                    }
+                }
+            }
             RelationalNode::Join(_)
             | RelationalNode::Aggregate(_)
             | RelationalNode::Window(_)
+            | RelationalNode::Distributed(_)
             | RelationalNode::SetOp(_) => {}
         }
     }
 
-    fn collect_bytes(expr: &crate::relational::Expr, bytes: &mut u64) {
+    fn collect_bytes(expr: &crate::relational::Expr, bytes: &mut u64, rows: &mut u64) {
         use crate::relational::Expr;
         match expr {
             Expr::Literal(value) => *bytes = bytes.saturating_add(literal_bytes(value)),
             Expr::Column(_) => {}
-            Expr::Unary { expr, .. } => collect_bytes(expr, bytes),
+            Expr::GroupKey(_) | Expr::AggregateRef(_) | Expr::WindowRef(_) => {}
+            Expr::ScalarSubquery(node) => walk(node, bytes, rows),
+            Expr::Exists { subquery, .. } => walk(subquery, bytes, rows),
+            Expr::Unary { expr, .. } => collect_bytes(expr, bytes, rows),
+            Expr::Cast { expr, .. } => collect_bytes(expr, bytes, rows),
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    collect_bytes(arg, bytes, rows);
+                }
+            }
             Expr::Binary { left, right, .. } => {
-                collect_bytes(left, bytes);
-                collect_bytes(right, bytes);
+                collect_bytes(left, bytes, rows);
+                collect_bytes(right, bytes, rows);
             }
             Expr::Between {
                 expr, low, high, ..
             } => {
-                collect_bytes(expr, bytes);
-                collect_bytes(low, bytes);
-                collect_bytes(high, bytes);
+                collect_bytes(expr, bytes, rows);
+                collect_bytes(low, bytes, rows);
+                collect_bytes(high, bytes, rows);
             }
             Expr::InList { expr, list, .. } => {
-                collect_bytes(expr, bytes);
+                collect_bytes(expr, bytes, rows);
                 for item in list {
-                    collect_bytes(item, bytes);
+                    collect_bytes(item, bytes, rows);
                 }
             }
         }

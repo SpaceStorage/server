@@ -283,8 +283,47 @@ pub async fn open_columnar(node: &Node) -> Result<(), String> {
         return Ok(());
     };
     let engine = open_columnar_at(PathBuf::from(root), &cfg.clickhouse).await?;
-    *node.columnar.write().map_err(|e| e.to_string())? = Some(engine);
+    // `025` T082/T266: start the one bounded scheduler before `Ready`. It makes
+    // the documented merge/flush policy run in the shipped process; the handle
+    // lives with the engine and `shutdown_columnar` drains it with the node.
+    let scheduler = engine.start_scheduler(spacestorage_columnar::merge::SchedulerConfig {
+        interval: cfg.clickhouse.merge_interval,
+        shutdown_deadline: std::time::Duration::from_secs(5),
+    });
+    let previous = {
+        let mut slot = node
+            .columnar_scheduler
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let previous = slot.replace(scheduler);
+        *node.columnar.write().map_err(|e| e.to_string())? = Some(engine);
+        previous
+    };
+    if let Some(previous) = previous {
+        // A second open (a reload) must not leave two schedulers on one root.
+        previous.shutdown().await;
+    }
     Ok(())
+}
+
+/// `025` T266: stop the node's columnar scheduler and wait for it to drain.
+///
+/// `MergeSchedulerHandle::shutdown` cancels between ticks and awaits the tick in
+/// flight, so a merge already writing a part finishes S9–S12 instead of being
+/// killed mid-write. Idempotent: the handle is taken once.
+#[cfg(feature = "clickhouse")]
+pub async fn shutdown_columnar(node: &Node) {
+    let handle = {
+        let mut slot = match node.columnar_scheduler.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.take()
+    };
+    if let Some(handle) = handle {
+        let stats = handle.shutdown().await;
+        info!(cycles = stats.cycles, "columnar scheduler drained");
+    }
 }
 
 /// Open one columnar engine at `root`. Exposed for the in-file recovery tests.
@@ -292,7 +331,7 @@ pub async fn open_columnar(node: &Node) -> Result<(), String> {
 pub async fn open_columnar_at(
     root: PathBuf,
     decl: &spacestorage_config::ClickhouseDecl,
-) -> Result<spacestorage_query::capability::SharedColumnarOps, String> {
+) -> Result<std::sync::Arc<spacestorage_columnar::engine::ColumnarEngine>, String> {
     let config = columnar_engine_config(decl);
     let engine = spacestorage_columnar::engine::ColumnarEngine::open(root, config)
         .await
@@ -911,6 +950,7 @@ mod columnar_recovery_tests {
         DdlNode, DdlOp, RelationalNode, RelationalPlan, IR_VERSION,
     };
     use spacestorage_query::CancelToken;
+    use spacestorage_query::capability::{ColumnarCatalog, ColumnarOps};
     use spacestorage_types::ValueDomain;
 
     fn descriptor() -> ColumnarTableInfo {
@@ -928,6 +968,7 @@ mod columnar_recovery_tests {
                     nullable: false,
                     default: None,
                     comment: None,
+                    codec: None,
                 },
                 ColumnDef {
                     name: "s".into(),
@@ -936,6 +977,7 @@ mod columnar_recovery_tests {
                     nullable: false,
                     default: None,
                     comment: None,
+                    codec: None,
                 },
             ],
             order_by: vec!["id".into()],
@@ -945,6 +987,7 @@ mod columnar_recovery_tests {
             index_granularity: 8192,
             settings: Default::default(),
             create_query: String::new(),
+            sample_by: None,
             source: TableSource::User {
                 database: "default".into(),
                 table: "t".into(),
@@ -987,6 +1030,7 @@ mod columnar_recovery_tests {
                         session: "local",
                         protocol: "native",
                         plan: &plan(RelationalNode::Ddl(DdlNode {
+                            on_cluster: None,
                             op: DdlOp::Create {
                                 info: info.clone(),
                                 if_not_exists: false,
@@ -1035,6 +1079,7 @@ mod columnar_recovery_tests {
                     session: "local",
                     protocol: "native",
                     plan: &plan(RelationalNode::Ddl(DdlNode {
+                        on_cluster: None,
                         op: DdlOp::Create {
                             info,
                             if_not_exists: false,

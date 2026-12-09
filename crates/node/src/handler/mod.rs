@@ -103,6 +103,8 @@ pub mod ui_os;
 
 pub mod cassandra;
 pub mod clickhouse;
+#[cfg(feature = "ch-ui")]
+pub mod clickhouse_ui;
 pub mod elasticsearch;
 pub mod prometheus;
 pub mod s3;

@@ -307,6 +307,35 @@ gate agree.
 This satisfies CH-SYSTEM-022/024: a table with no backing is omitted from `SELECT *`-style listing
 and refused by name on direct access; it is never synthesized.
 
+### 6.2 W4 distributed frames and named refusals
+
+The coordinator and every shard speak the **one** relational IR over `crates/internode`:
+
+| Frame | Type | Payload |
+|---|---|---|
+| `MSG_DISTRIBUTED_FRAGMENT` | `41` | `DistributedReadRequest { plan_version, shard, query_id, plan, auth }` — a versioned fragment, the caller's principal/namespace/grants, and the statement id |
+| `MSG_DISTRIBUTED_CANCEL` | `42` | `DistributedCancel { query_id }` — cancel the in-flight statement the shard registered under that id |
+
+A shard refuses a foreign namespace or missing `READ`/`WRITE` grant as `497 access_denied`
+**before** the execution counter moves. A plan/frame version mismatch is `36
+plan_version_mismatch` before any shard executes.
+
+W4 coordinator refusals (each names the shard(s) involved):
+
+| Situation | Code | Name |
+|---|---|---|
+| insert quorum above a shard's ready replica count, or a durable ack missing | `159` | `insert_quorum_not_met` |
+| a contacted shard returned an error (default, `skip_unavailable_shards = 0`) | `159` | `distributed_shard_failure` |
+| a shard exceeded `spacestorage_distributed_shard_timeout_ms` | `159` | `shard_timeout` (carried in the `distributed_shard_failure` detail) |
+| no ready replica for a shard, or no endpoint on the fabric | `159` | `shard_unavailable` |
+| failed shards above `spacestorage_max_unavailable_shards` with the opt-in | `159` | `partial_shard_budget_exceeded` |
+| shard result column count/name/type cannot be unified | `53` | `distributed_schema` (`TYPE_MISMATCH`) |
+| merge shape with no correct partial-state protocol (argMin/argMax, `-State`/`-Merge` input, `DISTINCT` aggregate, ROLLUP/CUBE/TOTALS) | `48` | `distributed_merge` |
+| `INSERT … SELECT` into a `Distributed` table (needs T183 dedup identity) | `48` | `distributed_insert` |
+
+A shard's schema is validated and unified (`implicit_unify`) before a row is merged; there is no
+per-row cast failure that silently drops a column.
+
 ## 7. W1 limitations (stated, not hidden)
 
 1. **Native Query frame**: only the simplified frame is parsed; a stock `clickhouse-client` will not

@@ -10,8 +10,13 @@ use crate::part::ColumnSummary;
 /// A domain may be pruned only when its key encoding is total and bytewise.
 /// `Float64` is never safe (`NaN`/`-0.0` have no total order); a missing summary
 /// is handled by [`should_prune`] via `present`.
-pub fn is_safe(domain: ValueDomain) -> bool {
+pub fn is_safe(domain: &ValueDomain) -> bool {
     match domain {
+        ValueDomain::Nullable { inner } => return is_safe(inner),
+        ValueDomain::LowCardinality { inner, .. } => return is_safe(inner),
+        _ => {}
+    }
+    match *domain {
         ValueDomain::Int8
         | ValueDomain::Int16
         | ValueDomain::Int32
@@ -22,18 +27,46 @@ pub fn is_safe(domain: ValueDomain) -> bool {
         | ValueDomain::Uint64
         | ValueDomain::Date
         | ValueDomain::DateTime
+        | ValueDomain::Int128
+        | ValueDomain::Int256
+        | ValueDomain::Uint128
+        | ValueDomain::Uint256
+        | ValueDomain::Date32
+        | ValueDomain::DateTime64 { .. }
+        | ValueDomain::Decimal { .. }
+        | ValueDomain::Enum8 { .. }
+        | ValueDomain::Enum16 { .. }
+        | ValueDomain::Uuid
+        | ValueDomain::Ipv4
+        | ValueDomain::Ipv6
+        | ValueDomain::Bool
         | ValueDomain::Utf8
         | ValueDomain::Bytes
         | ValueDomain::FixedString { .. } => true,
         ValueDomain::Float32
         | ValueDomain::Float64
-        | ValueDomain::Bool
-        | ValueDomain::Uuid
+        | ValueDomain::Point
+        | ValueDomain::Ring
+        | ValueDomain::Polygon
+        | ValueDomain::MultiPolygon
         | ValueDomain::Timestamp
         | ValueDomain::Jsonb
         | ValueDomain::Null
         | ValueDomain::Histogram
-        | ValueDomain::Vector { .. } => false,
+        | ValueDomain::Vector { .. }
+        | ValueDomain::Nullable { .. }
+        | ValueDomain::LowCardinality { .. } => false,
+        // A composite has no total bytewise key in the sparse index yet; it is
+        // read and filtered, but never pruned by min/max (`T166`). The same holds
+        // for bounded `JSON`/`Variant`/`Dynamic` and aggregate states (`T167`/`T168`).
+        ValueDomain::Array { .. }
+        | ValueDomain::Tuple { .. }
+        | ValueDomain::Map { .. }
+        | ValueDomain::Json { .. }
+        | ValueDomain::Variant { .. }
+        | ValueDomain::Dynamic { .. }
+        | ValueDomain::AggregateFunction { .. }
+        | ValueDomain::SimpleAggregateFunction { .. } => false,
     }
 }
 
@@ -47,7 +80,7 @@ pub fn should_prune(
     upper: Option<&Bound>,
     upper_inclusive: bool,
 ) -> bool {
-    if !is_safe(domain) || !summary.present {
+    if !is_safe(&domain) || !summary.present {
         return false;
     }
     let (Some(min), Some(max)) = (&summary.min, &summary.max) else {
@@ -83,7 +116,7 @@ pub fn build_summary(
     domain: ValueDomain,
     values: &[LiteralValue],
 ) -> ColumnSummary {
-    if values.is_empty() || !is_safe(domain) {
+    if values.is_empty() || !is_safe(&domain) {
         return ColumnSummary {
             column,
             min: None,
@@ -94,7 +127,7 @@ pub fn build_summary(
     let mut min: Option<Vec<u8>> = None;
     let mut max: Option<Vec<u8>> = None;
     for value in values {
-        let Some(encoded) = encode_key(domain, value) else {
+        let Some(encoded) = encode_key(domain.clone(), value) else {
             return ColumnSummary {
                 column,
                 min: None,
@@ -126,8 +159,8 @@ mod tests {
     fn summary(domain: ValueDomain, min: LiteralValue, max: LiteralValue) -> ColumnSummary {
         ColumnSummary {
             column: 0,
-            min: encode_key(domain, &min),
-            max: encode_key(domain, &max),
+            min: encode_key(domain.clone(), &min),
+            max: encode_key(domain.clone(), &max),
             present: true,
         }
     }
@@ -232,15 +265,14 @@ mod tests {
             ValueDomain::Utf8,
             ValueDomain::FixedString { len: 4 },
         ] {
-            assert!(is_safe(domain), "{domain:?}");
+            assert!(is_safe(&domain), "{domain:?}");
         }
         for domain in [
             ValueDomain::Float64,
             ValueDomain::Float32,
-            ValueDomain::Bool,
             ValueDomain::Jsonb,
         ] {
-            assert!(!is_safe(domain), "{domain:?}");
+            assert!(!is_safe(&domain), "{domain:?}");
         }
 
         let ints = summary(

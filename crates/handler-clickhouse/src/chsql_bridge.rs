@@ -14,6 +14,8 @@ use spacestorage_query::columnar_ir::{
 };
 use spacestorage_query::relational::RelationalPlan;
 use spacestorage_query::{CancelToken, ExecError, QueryOptions};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::dispatch::{ClickHouseReply, SessionState, WireException};
@@ -38,6 +40,10 @@ struct Planned {
     plan: RelationalPlan,
     format: Option<OutputFormat>,
     produces_rows: bool,
+    /// `T173`: a later `INSERT … FORMAT` block failed to decode. The rows of
+    /// the complete earlier blocks still execute (durable prefix); this
+    /// exception is returned only after they are durable.
+    failure: Option<WireException>,
 }
 
 /// Execute one ClickHouse statement through the shared columnar engine.
@@ -48,6 +54,7 @@ pub async fn execute(
     session: &mut SessionState,
     sql: &str,
     default_format: Option<OutputFormat>,
+    payload: Option<&[u8]>,
 ) -> ClickHouseReply {
     let Some(columnar) = session.columnar.clone() else {
         return exception(
@@ -57,16 +64,39 @@ pub async fn execute(
         );
     };
 
-    let planned = match plan(session, columnar.as_ref(), sql) {
-        Ok(planned) => planned,
-        Err(PlanFailure::Ch(error)) => return exception_from_ch(&error),
-        Err(PlanFailure::Wire(error)) => return ClickHouseReply::Exception(error),
+    let planned = match spacestorage_chsql::parse(sql) {
+        Ok(mut parsed) => {
+            // `FR-CH-021`: `{name:Type}` is a typed substitution before name
+            // resolution. A missing value is `36`, a value outside the declared
+            // type is `53`; the binder never sees an unresolved parameter.
+            if let Err(error) = spacestorage_chsql::params::resolve(&mut parsed, &session.parameters)
+            {
+                return exception_from_ch(&error);
+            }
+            // `FR-CH-019`: `SET` mutates the session and executes nothing.
+            if let spacestorage_chsql::ast::StatementKind::Set { settings, .. } = &parsed.node {
+                return match sema::bind_set(settings) {
+                    Ok(values) => {
+                        session.settings.extend(values);
+                        ClickHouseReply::Ok
+                    }
+                    Err(error) => exception_from_ch(&error),
+                };
+            }
+            match plan(session, columnar.as_ref(), parsed, payload) {
+                Ok(planned) => planned,
+                Err(PlanFailure::Ch(error)) => return exception_from_ch(&error),
+                Err(PlanFailure::Wire(error)) => return ClickHouseReply::Exception(error),
+            }
+        }
+        Err(error) => return exception_from_ch(&error),
     };
 
     let namespace = session.namespace.clone();
     let principal = session.principal.clone().unwrap_or_else(|| "demo".into());
     let mut options = QueryOptions::default();
     options.principal = Some(principal.clone());
+    options.query_text = Some(sql.to_string());
     let cancel = session.cancel.clone();
     let format = planned.format.or(default_format);
 
@@ -89,7 +119,10 @@ pub async fn execute(
             // The native transport ignores this and writes Native blocks.
             format: format.unwrap_or(OutputFormat::Native),
         },
-        Ok(_) => ClickHouseReply::Ok,
+        Ok(_) => match planned.failure {
+            Some(failure) => ClickHouseReply::Exception(failure),
+            None => ClickHouseReply::Ok,
+        },
         Err(error) => exception_from_exec(&error),
     }
 }
@@ -98,74 +131,359 @@ pub async fn execute(
 fn plan(
     session: &SessionState,
     columnar: &dyn ColumnarOps,
-    sql: &str,
+    parsed: spacestorage_chsql::ast::Statement<spacestorage_chsql::ast::StatementKind>,
+    payload: Option<&[u8]>,
 ) -> Result<Planned, PlanFailure> {
-    let parsed = spacestorage_chsql::parse(sql)?;
     let namespace = session.namespace.clone();
 
-    let (database, table) = target_of(&parsed, &namespace);
+    let (database, _table) = target_of(&parsed, &namespace);
+    // `system` is a virtual database, not a tenant: its rows are assembled from
+    // the session's own namespace and filtered per tenant (`FR-CH-231/234`).
+    // Authorizing the literal name `system` would make every `system.*` read a
+    // tenant's `497`, so the addressed namespace is the session's own.
+    let addressed = if database == "system" {
+        namespace.as_str()
+    } else {
+        database.as_str()
+    };
     // `T249`: authorization precedes descriptor lookup, so a foreign-tenant
     // name is `497` and never reveals whether the object exists.
     let write = matches!(
         &parsed.node,
         spacestorage_chsql::ast::StatementKind::Insert(_)
             | spacestorage_chsql::ast::StatementKind::CreateTable(_)
+            | spacestorage_chsql::ast::StatementKind::CreateView(_)
+            | spacestorage_chsql::ast::StatementKind::CreateMaterializedView(_)
+            | spacestorage_chsql::ast::StatementKind::CreateDictionary(_)
+            | spacestorage_chsql::ast::StatementKind::ReloadDictionary(_)
             | spacestorage_chsql::ast::StatementKind::DropTable(_)
+            | spacestorage_chsql::ast::StatementKind::TruncateTable(_)
+            | spacestorage_chsql::ast::StatementKind::AlterTable(_)
+            | spacestorage_chsql::ast::StatementKind::RenameTable { .. }
+            | spacestorage_chsql::ast::StatementKind::ExchangeTables { .. }
     );
     session
-        .authorize_columnar(&database, write)
+        .authorize_columnar(addressed, write)
         .map_err(PlanFailure::Wire)?;
-    let (descriptor, produces_rows) = match &parsed.node {
-        spacestorage_chsql::ast::StatementKind::CreateTable(_)
-        | spacestorage_chsql::ast::StatementKind::DropTable(_) => {
-            (stub(&namespace, &database, &table), false)
-        }
-        spacestorage_chsql::ast::StatementKind::Insert(_) => {
-            (lookup(columnar, &namespace, &database, &table)?, false)
-        }
-        spacestorage_chsql::ast::StatementKind::Select(_) => {
-            (lookup(columnar, &namespace, &database, &table)?, true)
-        }
-        spacestorage_chsql::ast::StatementKind::Explain(inner) => {
-            let produces = matches!(
-                inner.node,
-                spacestorage_chsql::ast::StatementKind::Select(_)
-            );
-            (lookup(columnar, &namespace, &database, &table)?, produces)
-        }
+    let produces_rows = match &parsed.node {
+        spacestorage_chsql::ast::StatementKind::Select(_) => true,
+        spacestorage_chsql::ast::StatementKind::Explain { statement, .. } => matches!(
+            statement.node,
+            spacestorage_chsql::ast::StatementKind::Select(_)
+        ),
+        spacestorage_chsql::ast::StatementKind::DescribeTable { .. }
+        | spacestorage_chsql::ast::StatementKind::ShowTables { .. }
+        | spacestorage_chsql::ast::StatementKind::ShowCreateTable { .. }
+        | spacestorage_chsql::ast::StatementKind::ShowColumns { .. }
+        | spacestorage_chsql::ast::StatementKind::ShowDatabases { .. }
+        | spacestorage_chsql::ast::StatementKind::ShowSettings { .. }
+        | spacestorage_chsql::ast::StatementKind::ExistsTable { .. }
+        | spacestorage_chsql::ast::StatementKind::ExistsDatabase { .. } => true,
+        _ => false,
     };
 
-    let bound = sema::bind(&parsed, &descriptor, &namespace, &database)?;
+    // `T147`/`T148`/`T150`: a statement may read several tables (join, set
+    // operation, subquery, CTE). The resolver looks each one up through the same
+    // `ColumnarOps::table_info` seam and caches by `(database, table)`, so a
+    // single-table statement still performs exactly one descriptor lookup.
+    let resolver = CatalogResolver::new(session, columnar);
+    let input_format = insert_input_format(&parsed);
+    let mut bound = sema::bind_with(&parsed, &resolver, &namespace, &database)?;
     validate_read_consistency(&bound)?;
+    let failure = decode_insert_payload(&mut bound, input_format, payload)?;
     let format = bound.format.map(output_format);
     let mut plan = spacestorage_chsql::lower::lower(bound);
-    // `T234`: the HTTP `select_sequential_consistency` query parameter is a
-    // connection-level default. A statement `SETTINGS` value wins; without one
-    // the parameter maps onto the same plan field as the product setting.
-    if let Some(consistency) = session.read_consistency {
-        if !plan
-            .settings
-            .contains_key("spacestorage_read_consistency")
-        {
-            plan.read_consistency = consistency;
-        }
-    }
+    apply_session_settings(session, &mut plan);
+    apply_on_cluster(&parsed, &mut plan);
     Ok(Planned {
         plan,
         format,
         produces_rows,
+        failure,
     })
 }
 
-fn lookup(
-    columnar: &dyn ColumnarOps,
-    namespace: &str,
-    database: &str,
-    table: &str,
-) -> Result<ColumnarTableInfo, PlanFailure> {
-    columnar
-        .table_info(namespace, Some(database), table)
-        .map_err(|error| PlanFailure::Wire(exception_from_exec_owned(&error)))
+/// `FR-CH-020/135`: carry `ON CLUSTER` from the parsed statement onto the
+/// lowered DDL node. The binder/lowering do not evaluate the cluster; the
+/// executor resolves it against the live control-plane topology, so a handler
+/// never builds a per-host loop or a SQL string per shard.
+fn apply_on_cluster(
+    parsed: &spacestorage_chsql::ast::Statement<spacestorage_chsql::ast::StatementKind>,
+    plan: &mut RelationalPlan,
+) {
+    use spacestorage_chsql::ast::StatementKind;
+    let cluster = match &parsed.node {
+        StatementKind::CreateTable(create) => create.on_cluster.as_ref(),
+        StatementKind::CreateView(create) => create.on_cluster.as_ref(),
+        StatementKind::CreateMaterializedView(create) => create.on_cluster.as_ref(),
+        StatementKind::DropTable(drop) => drop.on_cluster.as_ref(),
+        StatementKind::TruncateTable(truncate) => truncate.on_cluster.as_ref(),
+        StatementKind::AlterTable(alter) => alter.on_cluster.as_ref(),
+        StatementKind::RenameTable { on_cluster, .. } => on_cluster.as_ref(),
+        StatementKind::ExchangeTables { on_cluster, .. } => on_cluster.as_ref(),
+        _ => None,
+    };
+    let Some(cluster) = cluster else {
+        return;
+    };
+    if let spacestorage_query::relational::RelationalNode::Ddl(ddl) = &mut plan.root {
+        ddl.on_cluster = Some(cluster.name.clone());
+    }
+}
+
+/// The `FORMAT` of a top-level `INSERT … FORMAT` statement, if any.
+fn insert_input_format(
+    parsed: &spacestorage_chsql::ast::Statement<spacestorage_chsql::ast::StatementKind>,
+) -> Option<spacestorage_chsql::ast::Format> {
+    use spacestorage_chsql::ast::{InsertSource, StatementKind};
+    match &parsed.node {
+        StatementKind::Insert(insert) => match &insert.source {
+            InsertSource::Format { format } => Some(*format),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `T173`: decode the transport payload of `INSERT … FORMAT <name>` into the
+/// typed row set the binder left empty. The format is refused by name before
+/// the payload is touched; a bad row in a later block keeps the earlier blocks
+/// and becomes the `27` exception returned after they are durable.
+fn decode_insert_payload(
+    bound: &mut sema::BoundStatement,
+    input_format: Option<spacestorage_chsql::ast::Format>,
+    payload: Option<&[u8]>,
+) -> Result<Option<WireException>, ClickHouseError> {
+    let Some(format) = input_format else {
+        return Ok(None);
+    };
+    let kind = spacestorage_columnar::format::FormatKind::from_output(output_format(format));
+    let columns: Vec<u16> = match &bound.kind {
+        sema::BoundKind::Insert { columns, .. } => columns.clone(),
+        _ => Vec::new(),
+    };
+    let metas: Vec<spacestorage_query::capability::ColumnMeta> = columns
+        .iter()
+        .map(|ordinal| {
+            let column = bound
+                .table
+                .columns
+                .iter()
+                .find(|column| column.ordinal == *ordinal)
+                .ok_or_else(|| {
+                    ClickHouseError::new(47, format!("unknown column ordinal {ordinal}"))
+                })?;
+            Ok(spacestorage_query::capability::ColumnMeta {
+                name: column.name.clone(),
+                domain: column.domain.clone(),
+                nullable: column.nullable,
+            })
+        })
+        .collect::<Result<_, ClickHouseError>>()?;
+    let block_rows = usize::try_from(bound.table.index_granularity)
+        .unwrap_or(1)
+        .max(1);
+    let decoded = spacestorage_columnar::format::decode_insert(
+        kind,
+        payload.unwrap_or(&[]),
+        &metas,
+        block_rows,
+    )
+    .map_err(|error| ClickHouseError::new(u32::from(error.code()), error.to_string()))?;
+    let rows: Vec<Vec<sema::BoundExpr>> = decoded
+        .blocks
+        .into_iter()
+        .flatten()
+        .map(|row| row.into_iter().map(sema::BoundExpr::Literal).collect())
+        .collect();
+    if let sema::BoundKind::Insert { values, .. } = &mut bound.kind {
+        *values = Some(rows);
+    }
+    Ok(decoded.failure.map(|failure| {
+        WireException::new(
+            u32::from(failure.code()),
+            "CANNOT_PARSE_INPUT_ASSERTION_FAILED",
+            failure.text(),
+        )
+    }))
+}
+
+/// `FR-CH-019`: session settings apply first, a statement `SETTINGS` value wins,
+/// and the HTTP connection-level consistency is the lowest-precedence default.
+/// The merged map is what `system.settings` reports and what the executor
+/// enforces (`spacestorage_max_result_rows`).
+fn apply_session_settings(
+    session: &SessionState,
+    plan: &mut RelationalPlan,
+) {
+    use spacestorage_query::clickhouse_settings::{self, READ_CONSISTENCY};
+    let statement = plan.settings.clone();
+    let mut effective = session.settings.clone();
+    effective.extend(statement.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+    let default_consistency = clickhouse_settings::spec(READ_CONSISTENCY)
+        .map(|spec| spec.default.text())
+        .unwrap_or_else(|| "local".to_string());
+    let explicit = statement.get(READ_CONSISTENCY).cloned().or_else(|| {
+        session
+            .settings
+            .get(READ_CONSISTENCY)
+            .filter(|value| value.as_str() != default_consistency)
+            .cloned()
+    });
+    let connection = session.read_consistency.map(|consistency| match consistency {
+        spacestorage_query::columnar_ir::ReadConsistency::Local => "local",
+        spacestorage_query::columnar_ir::ReadConsistency::Quorum => "quorum",
+        spacestorage_query::columnar_ir::ReadConsistency::CurrentReplica => "current_replica",
+    }.to_string());
+    let consistency = explicit.or(connection).unwrap_or_else(|| "local".to_string());
+    effective.insert(READ_CONSISTENCY.into(), consistency.clone());
+    plan.read_consistency = match consistency.as_str() {
+        "quorum" => spacestorage_query::columnar_ir::ReadConsistency::Quorum,
+        "current_replica" => spacestorage_query::columnar_ir::ReadConsistency::CurrentReplica,
+        _ => spacestorage_query::columnar_ir::ReadConsistency::Local,
+    };
+    plan.settings = effective;
+}
+
+/// Resolves every table a statement names, through `ColumnarOps::table_info`,
+/// with a per-statement cache so the same descriptor is looked up once.
+struct CatalogResolver<'a> {
+    session: &'a SessionState,
+    columnar: &'a dyn ColumnarOps,
+    namespace: &'a str,
+    cache: RefCell<BTreeMap<(String, String), ColumnarTableInfo>>,
+}
+
+impl<'a> CatalogResolver<'a> {
+    fn new(session: &'a SessionState, columnar: &'a dyn ColumnarOps) -> Self {
+        Self {
+            session,
+            columnar,
+            namespace: &session.namespace,
+            cache: RefCell::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl sema::TableResolver for CatalogResolver<'_> {
+    fn resolve(&self, database: &str, table: &str) -> Result<ColumnarTableInfo, ClickHouseError> {
+        let key = (database.to_string(), table.to_string());
+        if let Some(descriptor) = self.cache.borrow().get(&key) {
+            return Ok(descriptor.clone());
+        }
+        let descriptor = self
+            .columnar
+            .table_info(self.namespace, Some(database), table)
+            .map_err(|error| ch_from_exec(&error))?;
+        self.cache.borrow_mut().insert(key, descriptor.clone());
+        Ok(descriptor)
+    }
+
+    fn list_tables(&self) -> Result<Vec<ColumnarTableInfo>, ClickHouseError> {
+        self.columnar
+            .list_tables(self.namespace)
+            .map_err(|error| ch_from_exec(&error))
+    }
+
+    fn resolve_dictionary(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<ColumnarTableInfo, ClickHouseError> {
+        // `025` W5 `FR-CH-159/162`: a dictionary is a catalog object, but a
+        // `dictGet` must never accept a plain table and then serve its rows as
+        // dictionary contents. A non-dictionary refuses `48` by name.
+        let descriptor = self.resolve(database, table)?;
+        if !spacestorage_query::columnar_ir::is_dictionary_engine(&descriptor.engine) {
+            return Err(ClickHouseError::not_implemented(
+                format!(
+                    "{}.{} is a {}, not a dictionary",
+                    descriptor.database, descriptor.name, descriptor.engine
+                ),
+                spacestorage_chsql::span::Span::new(0, 0),
+            ));
+        }
+        Ok(descriptor)
+    }
+
+    fn principal(&self) -> Option<&str> {
+        self.session.principal.as_deref()
+    }
+
+    fn principal_exists(&self, principal: &str) -> bool {
+        match self.session.auth.as_ref() {
+            // The demo path has no identity store; the documented behaviour
+            // trusts a declared definer.
+            None => true,
+            Some(auth) => {
+                principal == "admin"
+                    || auth
+                        .principals()
+                        .get(principal)
+                        .map(|record| record.enabled)
+                        .unwrap_or(false)
+            }
+        }
+    }
+
+    fn authorize_read_as(
+        &self,
+        principal: Option<&str>,
+        database: &str,
+        table: &str,
+        write: bool,
+    ) -> Result<(), ClickHouseError> {
+        let _ = table;
+        // `system` is a virtual database: every row a system table returns was
+        // already filtered to the session's namespace by the engine
+        // (`FR-CH-231/234`). Authorizing the literal name would make a tenant's
+        // own `system.*` read a `497`, so it authorizes against that namespace.
+        let addressed = if database == "system" {
+            self.namespace
+        } else {
+            database
+        };
+        self.session
+            .authorize_columnar_as(principal, addressed, write)
+            .map_err(|error| ClickHouseError::new(error.code, error.message))
+    }
+
+    fn resolve_cluster(&self, cluster: &str) -> Result<(), ClickHouseError> {
+        // `025` W4 (`FR-CH-101`): a `Distributed` CREATE resolves the cluster
+        // through the node's live topology. A node without a topology wired
+        // refuses `36` by name instead of accepting a hardcoded shard list.
+        self.columnar
+            .cluster_topology(cluster)
+            .map(|_| ())
+            .map_err(|error| ch_from_exec(&error))
+    }
+
+    fn replication_target(
+        &self,
+        path: &str,
+        replica: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<spacestorage_query::distributed::ReplicationTarget, ClickHouseError> {
+        // `025` W4 `FR-CH-104/154`: the declaration is validated against the
+        // live control-plane replication groups and membership. The code/name
+        // embedded by the control plane survives to the wire unchanged.
+        self.columnar
+            .replication_plan(path, replica, database, table)
+            .map_err(|error| ch_from_exec(&error))
+    }
+}
+
+/// Map a catalog/exec failure back into the front-end vocabulary so a missing
+/// table stays `60` rather than collapsing to `1000`.
+fn ch_from_exec(error: &ExecError) -> ClickHouseError {
+    if let ExecError::Msg(message) = error {
+        if let Some(exception) = parse_embedded_code(message) {
+            return ClickHouseError::new(exception.code, message.clone());
+        }
+    }
+    ClickHouseError::new(1000, error.to_string())
 }
 
 /// The database and table a statement addresses. Qualified names win; otherwise
@@ -174,7 +492,7 @@ fn target_of(
     parsed: &spacestorage_chsql::ast::Statement<spacestorage_chsql::ast::StatementKind>,
     namespace: &str,
 ) -> (String, String) {
-    use spacestorage_chsql::ast::{QualifiedName, StatementKind};
+    use spacestorage_chsql::ast::{FromSource, QualifiedName, StatementKind};
 
     fn name_of(name: &QualifiedName, namespace: &str) -> (String, String) {
         (
@@ -183,12 +501,49 @@ fn target_of(
         )
     }
 
+    fn from_of(source: &FromSource, namespace: &str) -> (String, String) {
+        match source {
+            FromSource::Table { name, .. } => name_of(name, namespace),
+            FromSource::Subquery { query, .. } => from_of(&query.from, namespace),
+            FromSource::TableFunction { .. } => (namespace.to_string(), String::new()),
+            FromSource::None => (namespace.to_string(), String::new()),
+        }
+    }
+
     match &parsed.node {
         StatementKind::CreateTable(create) => name_of(&create.name, namespace),
+        StatementKind::CreateView(create) => name_of(&create.name, namespace),
+        StatementKind::CreateMaterializedView(create) => name_of(&create.name, namespace),
+        StatementKind::CreateDictionary(create) => name_of(&create.name, namespace),
+        StatementKind::ReloadDictionary(reload) => name_of(&reload.name, namespace),
+        StatementKind::CreateIndex(create) => name_of(&create.table, namespace),
         StatementKind::DropTable(drop) => name_of(&drop.name, namespace),
+        StatementKind::TruncateTable(truncate) => name_of(&truncate.name, namespace),
+        StatementKind::AlterTable(alter) => name_of(&alter.name, namespace),
+        StatementKind::RenameTable { pairs, .. } => pairs
+            .first()
+            .map(|pair| name_of(&pair.from, namespace))
+            .unwrap_or_else(|| (namespace.to_string(), String::new())),
+        StatementKind::ExchangeTables { first, .. } => name_of(first, namespace),
         StatementKind::Insert(insert) => name_of(&insert.table, namespace),
-        StatementKind::Select(select) => name_of(&select.from, namespace),
-        StatementKind::Explain(inner) => target_of(inner, namespace),
+        StatementKind::Select(select) => from_of(&select.from, namespace),
+        StatementKind::Explain { statement, .. } => target_of(statement, namespace),
+        StatementKind::DescribeTable { name, .. }
+        | StatementKind::ShowCreateTable { name, .. }
+        | StatementKind::ShowColumns { name, .. }
+        | StatementKind::ExistsTable { name, .. } => name_of(name, namespace),
+        StatementKind::ShowTables { database, .. } => (
+            database
+                .as_ref()
+                .map(|db| db.name.clone())
+                .unwrap_or_else(|| namespace.to_string()),
+            String::new(),
+        ),
+        StatementKind::ExistsDatabase { database, .. } => (database.name.clone(), String::new()),
+        StatementKind::ShowDatabases { .. }
+        | StatementKind::ShowSettings { .. }
+        | StatementKind::ShowProcesslist { .. }
+        | StatementKind::Set { .. } => (namespace.to_string(), String::new()),
     }
 }
 
@@ -207,6 +562,7 @@ fn stub(namespace: &str, database: &str, table: &str) -> ColumnarTableInfo {
         index_granularity: 8192,
         settings: Default::default(),
         create_query: String::new(),
+        sample_by: None,
         source: TableSource::User {
             database: database.to_string(),
             table: table.to_string(),
@@ -221,6 +577,13 @@ fn output_format(format: spacestorage_chsql::ast::Format) -> OutputFormat {
         spacestorage_chsql::ast::Format::Csv => OutputFormat::Csv,
         spacestorage_chsql::ast::Format::Tsv => OutputFormat::Tsv,
         spacestorage_chsql::ast::Format::JsonEachRow => OutputFormat::JsonEachRow,
+        spacestorage_chsql::ast::Format::Xml => OutputFormat::Xml,
+        spacestorage_chsql::ast::Format::MsgPack => OutputFormat::MsgPack,
+        spacestorage_chsql::ast::Format::Parquet => OutputFormat::Parquet,
+        spacestorage_chsql::ast::Format::Orc => OutputFormat::Orc,
+        spacestorage_chsql::ast::Format::Arrow => OutputFormat::Arrow,
+        spacestorage_chsql::ast::Format::Avro => OutputFormat::Avro,
+        spacestorage_chsql::ast::Format::Protobuf => OutputFormat::Protobuf,
     }
 }
 
@@ -277,6 +640,11 @@ fn exception_from_exec_owned(error: &ExecError) -> WireException {
     }
     let (code, name) = match error {
         ExecError::Timeout | ExecError::QuorumUnsatisfiable => (159, "TIMEOUT_EXCEEDED"),
+        // `T262`: an admission refusal carries the limit that fired. Memory is a
+        // `241`; the concurrency caps stay `202`.
+        ExecError::Admission { limit, .. } if limit.contains("memory") => {
+            (241, "MEMORY_LIMIT_EXCEEDED")
+        }
         ExecError::Admission { .. } => (202, "TOO_MANY_SIMULTANEOUS_QUERIES"),
         ExecError::LimitExceeded(_) => (241, "MEMORY_LIMIT_EXCEEDED"),
         ExecError::NotSupported(_) | ExecError::NotSupportedByType { .. } => {
@@ -341,6 +709,7 @@ mod tests {
                 nullable: false,
                 default: None,
                 comment: None,
+                codec: None,
             },
             ColumnDef {
                 name: "s".into(),
@@ -349,6 +718,7 @@ mod tests {
                 nullable: false,
                 default: None,
                 comment: None,
+                codec: None,
             },
         ];
         descriptor.order_by = vec!["id".into()];
@@ -412,6 +782,9 @@ mod tests {
                     },
                     projection: Vec::new(),
                     alias: None,
+                    final_state: false,
+                    predicates: Vec::new(),
+                    sample: None,
                 },
             ),
             read_consistency: spacestorage_query::columnar_ir::ReadConsistency::Local,
@@ -425,7 +798,7 @@ mod tests {
     async fn bridge_parses_binds_lowers_and_plans_exactly_once() {
         let ops = CountingOps::new(AdmissionLimits::default());
         let mut session = session(Arc::clone(&ops));
-        let reply = execute(&mut session, "SELECT id FROM t", None).await;
+        let reply = execute(&mut session, "SELECT id FROM t", None, None).await;
         assert!(
             matches!(reply, ClickHouseReply::Columnar { .. }),
             "{reply:?}"
@@ -440,7 +813,7 @@ mod tests {
     async fn bridge_never_executes_and_never_reads_storage() {
         let ops = CountingOps::new(AdmissionLimits::default());
         let mut session = session(Arc::clone(&ops));
-        let reply = execute(&mut session, "SELECT nope FROM t", None).await;
+        let reply = execute(&mut session, "SELECT nope FROM t", None, None).await;
         match reply {
             ClickHouseReply::Exception(exception) => {
                 assert_eq!(exception.code, 47, "{exception:?}");
@@ -491,6 +864,7 @@ mod tests {
             &mut session,
             "SELECT id FROM t SETTINGS spacestorage_read_consistency = 'quorum'",
             None,
+            None,
         )
         .await;
         assert!(
@@ -507,6 +881,7 @@ mod tests {
         let reply = execute(
             &mut session,
             "SELECT id FROM t SETTINGS spacestorage_read_consistency = 'eventual'",
+            None,
             None,
         )
         .await;

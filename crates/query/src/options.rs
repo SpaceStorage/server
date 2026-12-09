@@ -85,6 +85,23 @@ pub struct QueryOptions {
     /// Authenticated principal for tenancy role/policy checks (`007`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// `T158`: the statement text the caller executed, carried to the columnar
+    /// engine so `system.query_log`/`system.processes` report the real query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_text: Option<String>,
+    /// `025` W4 (`FR-CH-126/237`): the effective `014` verb bits the caller
+    /// holds. A distributed coordinator forwards exactly these bits to a shard;
+    /// a shard refuses the read when `READ` is absent and never invents broader
+    /// privilege. `None` means the documented compatibility identity, whose
+    /// implicit tenant grant is `Verb::IMPLICIT_TENANT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<u16>,
+    /// `025` W4 `FR-CH-138`: whether this execution is the caller's initial
+    /// statement or a shard fragment of a distributed one. Only initial rows
+    /// (`true`) are billed, so a two-shard query is accounted once per caller
+    /// and never once per shard. `None` means the documented initial default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_query: Option<bool>,
 }
 
 impl Default for QueryOptions {
@@ -99,6 +116,9 @@ impl Default for QueryOptions {
             async_job: Sourced::BuiltIn(false),
             quorum_clamped: false,
             principal: None,
+            query_text: None,
+            grants: None,
+            initial_query: None,
         }
     }
 }

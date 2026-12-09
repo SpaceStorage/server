@@ -43,6 +43,15 @@ impl CancelToken {
             Ok(())
         }
     }
+
+    /// Await cancellation. A token cancelled before the await returns
+    /// immediately, so a coordinator that races a cancel never misses it.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
+    }
 }
 
 /// Run `fut` until deadline (+1s SLA grace for emit) or cancel.

@@ -1,5 +1,12 @@
 pub mod s3_live;
 
+/// `025` W4 T176–T178: real control plane + real columnar engines + real
+/// internode framing for the `Distributed` gates.
+#[cfg(feature = "ch-cluster")]
+pub mod ch_cluster;
+#[cfg(feature = "ch-ui")]
+pub mod ch_ui;
+
 /// 022 T012: shared live harness for the `dialect_webdav_*` Suite A modules
 /// (real `WebDavHandler` over a shared catalog + SHA256 verify + Basic/Digest).
 pub mod webdav_live;

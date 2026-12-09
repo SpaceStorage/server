@@ -27,7 +27,7 @@
     {"id": "016", "kind": "spec", "role": "release-profile / conformance / ledger"},
     {"id": "017-023", "kind": "spec", "specs": ["017", "018", "019", "020", "021", "022", "023"], "role": "post-v1 protocol and engine features; same process, no second handler name"},
     {"id": "023-opensearch", "kind": "spec", "path": "specs/023-opensearch/", "role": "OpenSearch-compatible search: quickstart, capability matrix (143 rows), ledger Track 4"},
-    {"id": "025-clickhouse", "kind": "spec", "path": "specs/025-clickhouse-analytics/", "role": "ClickHouse-compatible analytics: chsql front end + columnar engine behind the one 005 planner; W0/W1 only, W2-W7 not started"},
+    {"id": "025-clickhouse", "kind": "spec", "path": "specs/025-clickhouse-analytics/", "role": "ClickHouse-compatible analytics: chsql front end + columnar engine behind the one 005 planner; W0-W7 shipped, ch-complete gate, residuals recorded in the 009 ledger"},
     {"id": "spacestoraged", "kind": "crate"},
     {"id": "spacestorage", "kind": "crate"},
     {"id": "node", "kind": "crate"},

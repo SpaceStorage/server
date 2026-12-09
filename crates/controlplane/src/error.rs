@@ -38,6 +38,20 @@ pub enum ControlPlaneError {
     StaleEpoch { have: u64, need: u64 },
 
     #[error(
+        "ReplicaIdentityConflict{{group={group}, replica={replica}}}: another node claims this replica identity; parts are never merged by last-writer-wins"
+    )]
+    ReplicaIdentityConflict { group: String, replica: String },
+
+    #[error(
+        "ReplicaPartConflict{{group={group}, replica={replica}, part={part_name}}}: this part name already has a different immutable identity"
+    )]
+    ReplicaPartConflict {
+        group: String,
+        replica: String,
+        part_name: String,
+    },
+
+    #[error(
         "LeaseNotGranted{{container={container}}}: ordered write requires a leadership lease epoch"
     )]
     LeaseNotGranted { container: Uuid },

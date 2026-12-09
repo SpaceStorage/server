@@ -136,6 +136,53 @@ Observability of such a statement in W1:
   packet (only a columnar `SELECT` does).
 - The durable prefix is visible to a subsequent `SELECT` regardless of the error.
 
+### 3.1.2 Distributed insert durability (`025` W4, T179)
+
+`INSERT INTO <Distributed> VALUES …` is routed per row (`sharding_key` when declared, otherwise the
+row's canonical bytes) and never broadcast. Each touched shard receives **one** insert fragment over
+`MSG_DISTRIBUTED_FRAGMENT`; the shard resolves its own local table and runs the normal local insert,
+so the W1 durability rules above apply unchanged on every replica.
+
+- **Quorum**: `spacestorage_insert_quorum` (default `1`) is the number of **durable replica acks**
+  a shard must return. The coordinator writes the fragment to that many distinct ready replicas (a
+  replica is an independent copy, so this is replication, not a duplicate row). A quorum above a
+  shard's ready replica count is `159 insert_quorum_not_met` **before** any write; it is never
+  downgraded.
+- **Success** is reported only when every routed shard met its quorum. A short shard lists every
+  replica without a durable ack; the coordinator never reports a partial success for an insert.
+- **Retry**: a W4 insert is not idempotent (`retry_allowed(Write, NonIdempotent) == false`), so a
+  replica that may already hold the row is never re-sent. Replicated-insert dedup identity and
+  `INSERT … SELECT` into a `Distributed` table are `T183+`; W4 refuses the latter `48
+  distributed_insert`.
+- **Cancellation** sends one `MSG_DISTRIBUTED_CANCEL` per contacted node, so a cancelled
+  coordinator does not leave a shard writing.
+
+### 3.1.3 Distributed read merge, retry, and partial results (`025` W4, T180–T182)
+
+A distributed `SELECT` ships a fragment per shard and assembles one result on the coordinator:
+
+- **Aggregates** use the two-stage protocol: the shard runs the same `GROUP BY` with each
+  accumulator forced to emit its aggregate-state literal, and the coordinator runs `{base}Merge`
+  over those states through the one local `emit` (so `HAVING`, `DISTINCT`, the output projection and
+  the empty-input rule are identical to one node). `argMin`/`argMax` (the state drops the comparison
+  key), an input already naming `-State`/`-Merge`, `agg(DISTINCT)`, and ROLLUP/CUBE/TOTALS are
+  refused `48 distributed_merge`.
+- **Order/limit** are never pushed below the merge: the coordinator sorts the union and then applies
+  `LIMIT`/`OFFSET` (`shards_sorted = false`), so a shard's local top-N cannot hide a global row.
+- **Types** are unified with `implicit_unify`; a column count/name/type mismatch is `53
+  distributed_schema` before any row is merged.
+- **Retry** (`FR-CH-130`): a read may try the next ready replica up to
+  `spacestorage_distributed_read_retries` (default `1`) additional replicas. A write is not retried
+  unless it carries an idempotency identity.
+- **Timeout/cancel**: a shard that exceeds `spacestorage_distributed_shard_timeout_ms` (default
+  `30000`) receives a `MSG_DISTRIBUTED_CANCEL` frame and the failure names `shard_timeout`; a
+  cancelled statement cancels every in-flight fragment.
+- **Partial**: with `spacestorage_skip_unavailable_shards = 1` and at most
+  `spacestorage_max_unavailable_shards` failed shards, the result carries `tag = "select_partial"`
+  and the finish row appends `distributed_partial_result=1` to `system.query_log.settings`. Outside
+  the budget, or with the default `0`, the statement fails `159` listing the failed shards. A
+  silent truncation is never returned.
+
 ### 3.2 Merge
 
 ```text

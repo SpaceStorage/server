@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use spacestorage_codec::{BlockFlags, BlockHeader, Codec, Encoding};
+use spacestorage_query::codecs::{apply_transforms, CodecChain, CodecKind};
 use spacestorage_query::columnar_ir::encode_key;
 use spacestorage_query::relational::LiteralValue;
 use spacestorage_types::ValueDomain;
@@ -25,15 +26,12 @@ use crate::error::ColumnarError;
 use crate::index::minmax::build_summary;
 use crate::part::footer::{PartFooter, PartHeader};
 use crate::part::{ColumnSummary, GranuleMeta, Mark, PartMeta};
-use crate::plain::{BlockColumn, decode_column, encode_column};
+use crate::plain::{BlockColumn, decode_column, decode_column_data, encode_column, encode_column_data};
 
-/// The encryption seam. W1 accepts only `None`; enabling a cipher is W7 work.
-pub trait PartCipher: Send + Sync {
-    /// The AEAD algorithm id the `SSB1` encryption header would carry.
-    fn algorithm_id(&self) -> u16;
-}
-
-pub type SharedPartCipher = Arc<dyn PartCipher>;
+/// The encryption seam. W1 refused a configured cipher; W7 (`T219`) seals every
+/// block of a table that declares `SETTINGS encrypted = 1`. See
+/// [`crate::part::crypto`].
+pub use crate::part::crypto::{PartCipher, SharedPartCipher};
 
 /// Writer knobs. `cipher` exists from day one so enabling encryption is a
 /// config change, not a format rewrite.
@@ -42,6 +40,9 @@ pub struct PartWriterConfig {
     pub cipher: Option<SharedPartCipher>,
     /// Largest `SSB1` payload a granule column may produce (default 64 MiB).
     pub max_block_bytes: usize,
+    /// Block codec. `None` keeps the W1 `Codec::None` bytes; `T156` selects a
+    /// codec for `TTL … RECOMPRESS CODEC`.
+    pub codec: Option<Codec>,
 }
 
 impl std::fmt::Debug for PartWriterConfig {
@@ -49,6 +50,7 @@ impl std::fmt::Debug for PartWriterConfig {
         f.debug_struct("PartWriterConfig")
             .field("cipher", &self.cipher.is_some())
             .field("max_block_bytes", &self.max_block_bytes)
+            .field("codec", &self.codec)
             .finish()
     }
 }
@@ -58,6 +60,7 @@ impl PartWriterConfig {
         Self {
             cipher: None,
             max_block_bytes,
+            codec: None,
         }
     }
 
@@ -86,6 +89,11 @@ pub struct PartWriteRequest {
     pub row_count: u32,
     /// Full columns, keyed by ordinal.
     pub columns: BTreeMap<u16, BlockColumn>,
+    /// The declared codec chain per column ordinal (`T174`). An empty vector
+    /// means every column is `NONE`; otherwise it must have one entry per
+    /// ordinal. The writer records the normalized chain in the footer and
+    /// applies the transforms before the general-purpose codec.
+    pub column_codecs: Vec<Option<String>>,
     pub min_ts: Option<i64>,
     pub max_ts: Option<i64>,
 }
@@ -100,12 +108,19 @@ pub fn write_part_with(
     request: &PartWriteRequest,
     config: &PartWriterConfig,
 ) -> Result<PartMeta, ColumnarError> {
-    if config.cipher.is_some() {
-        return Err(ColumnarError::not_implemented(
-            "part_encryption",
-            "W1 writes cleartext parts; encryption is the W7 seam",
-        ));
-    }
+    write_part_with_specs(path, request, config, &[])
+}
+
+/// Write one part and, when `skip_specs` is non-empty, build and persist its
+/// data-skipping index sidecar (`025` W5 `T199`). The index entries are built
+/// from the same sorted granule values the part stores, so a consulted entry
+/// always describes the bytes that were written.
+pub fn write_part_with_specs(
+    path: &Path,
+    request: &PartWriteRequest,
+    config: &PartWriterConfig,
+    skip_specs: &[crate::index::skip::SkipIndexSpec],
+) -> Result<PartMeta, ColumnarError> {
     if request.row_count == 0 {
         return Err(ColumnarError::bad_argument("row_count", "a part must have rows"));
     }
@@ -126,6 +141,45 @@ pub fn write_part_with(
             ));
         }
     }
+    if !request.column_codecs.is_empty() && request.column_codecs.len() != column_count as usize {
+        return Err(ColumnarError::bad_argument(
+            "column_codecs",
+            format!(
+                "{} codec entries for {column_count} columns",
+                request.column_codecs.len()
+            ),
+        ));
+    }
+
+    // Parse and validate every declared chain once.
+    let mut chains: BTreeMap<u16, CodecChain> = BTreeMap::new();
+    for ordinal in 0..column_count {
+        let domain = &request.columns[&ordinal].domain;
+        let chain = match request
+            .column_codecs
+            .get(ordinal as usize)
+            .and_then(|codec| codec.as_deref())
+        {
+            Some(text) => CodecChain::parse(text).map_err(|error| {
+                let detail = error.message();
+                if error.not_implemented() {
+                    ColumnarError::not_implemented("codec", detail)
+                } else {
+                    ColumnarError::bad_argument("codec", detail)
+                }
+            })?,
+            None => CodecChain::default(),
+        };
+        chain.validate_for_domain(domain).map_err(|error| {
+            let detail = error.message();
+            if error.not_implemented() {
+                ColumnarError::not_implemented("codec", detail)
+            } else {
+                ColumnarError::bad_argument("codec", detail)
+            }
+        })?;
+        chains.insert(ordinal, chain);
+    }
 
     // Decode every column once. Values are needed for sorting and summaries.
     let rows = request.row_count as usize;
@@ -140,7 +194,7 @@ pub fn write_part_with(
         // A fixed-width block has exactly `width * rows` bytes. A short or
         // overlong value is a bad argument at write time (36), never a silently
         // truncated/padded file.
-        if let Some(width) = crate::plain::fixed_row_width(column.domain) {
+        if let Some(width) = crate::plain::fixed_row_width(column.domain.clone()) {
             let expected = width.checked_mul(rows).ok_or_else(|| {
                 ColumnarError::bad_argument("column_width", "fixwidth size overflow")
             })?;
@@ -155,14 +209,17 @@ pub fn write_part_with(
                 ));
             }
         }
-        let decoded = decode_column(column.domain, &column.plain, rows)?;
+        let decoded = decode_column_data(
+            &column.domain,
+            &column.plain,
+            column.nulls.as_deref(),
+            rows,
+        )?;
         values.insert(*ordinal, decoded);
     }
 
-    // Key tuples per row, in `ORDER BY` order.
-    if request.key_columns.is_empty() {
-        return Err(ColumnarError::bad_argument("order_by", "empty key"));
-    }
+    // Key tuples per row, in `ORDER BY` order. A no-sort engine (`Log`,
+    // `TinyLog`, `StripeLog`) declares no key: the writer keeps insertion order.
     let mut row_keys: Vec<Vec<u8>> = Vec::with_capacity(rows);
     for row in 0..rows {
         let mut key = Vec::new();
@@ -177,7 +234,7 @@ pub fn write_part_with(
                 ));
             }
             let value = &values[ordinal][row];
-            let encoded = encode_key(column.domain, value).ok_or_else(|| {
+            let encoded = encode_key(column.domain.clone(), value).ok_or_else(|| {
                 ColumnarError::bad_argument(
                     "order_by",
                     format!("column {ordinal} has no key encoding"),
@@ -202,7 +259,7 @@ pub fn write_part_with(
         return Err(ColumnarError::bad_argument("granule_count", "too many granules"));
     }
 
-    let header = PartHeader::new(
+    let mut header = PartHeader::new(
         request.table_id,
         request.part_name.clone(),
         request.partition_id.clone(),
@@ -210,6 +267,11 @@ pub fn write_part_with(
         request.seq,
         request.schema_version,
     );
+    if config.cipher.is_some() {
+        // `025` W7 `T219`: every block of an encrypted part carries an AEAD
+        // header, so the part itself announces encryption.
+        header.flags |= crate::part::footer::FLAG_ENCRYPTED;
+    }
     let mut file = header.encode();
     let blocks_offset = file.len() as u64;
 
@@ -217,6 +279,16 @@ pub fn write_part_with(
     let mut summaries: Vec<ColumnSummary> = Vec::with_capacity(granule_count * column_count as usize);
     let mut granules: Vec<GranuleMeta> = Vec::with_capacity(granule_count);
     let mut key_entries: Vec<crate::index::sparse::SparseEntry> = Vec::with_capacity(granule_count);
+    // `025` W5 `T199`: capture the sorted per-granule values of every indexed
+    // column so the sidecar is built from exactly the bytes the part stores.
+    let spec_columns: std::collections::BTreeSet<u16> =
+        skip_specs.iter().map(|spec| spec.column).collect();
+    let mut granule_column_values: Vec<BTreeMap<u16, Vec<LiteralValue>>> = if spec_columns.is_empty()
+    {
+        Vec::new()
+    } else {
+        vec![BTreeMap::new(); granule_count]
+    };
 
     for granule in 0..granule_count {
         let first_row = granule * granularity;
@@ -232,45 +304,88 @@ pub fn write_part_with(
 
         for ordinal in 0..column_count {
             let column = &request.columns[&ordinal];
-            let domain = column.domain;
+            let domain = column.domain.clone();
             let ordered: Vec<LiteralValue> = order[first_row..first_row + count]
                 .iter()
                 .map(|row| values[&ordinal][*row as usize].clone())
                 .collect();
+            if spec_columns.contains(&ordinal) {
+                granule_column_values[granule].insert(ordinal, ordered.clone());
+            }
 
-            let encoded = encode_column(domain, &ordered)?;
-            if encoded.len() > config.max_block_bytes() {
+            let encoded = encode_column_data(&domain, &ordered)?;
+            if encoded.plain.len() > config.max_block_bytes() {
                 return Err(ColumnarError::quota(
                     "max_block_bytes",
-                    encoded.len() as u64,
+                    encoded.plain.len() as u64,
                     config.max_block_bytes() as u64,
                 ));
             }
-            let mut payload = Vec::with_capacity(8 + encoded.len());
+            let chain = &chains[&ordinal];
+            let transformed = apply_transforms(chain, &domain, &encoded.plain, count)
+                .map_err(|detail| ColumnarError::bad_argument("codec", detail))?;
+            let null_bitmap = encoded.nulls.unwrap_or_default();
+            if null_bitmap.len() > u32::MAX as usize {
+                return Err(ColumnarError::bad_argument(
+                    "null_bitmap",
+                    "bitmap length overflow",
+                ));
+            }
+            let mut payload = Vec::with_capacity(8 + null_bitmap.len() + transformed.len());
             payload.extend_from_slice(&(count as u32).to_le_bytes());
-            payload.extend_from_slice(&0u32.to_le_bytes()); // null_len (W1)
-            payload.extend_from_slice(&encoded);
+            payload.extend_from_slice(&(null_bitmap.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&null_bitmap);
+            payload.extend_from_slice(&transformed);
 
-            let block_header = BlockHeader::new(
+            let (chain_codec, chain_level) = chain_block_codec(chain);
+            let (codec, level) = match config.codec {
+                Some(codec) => (codec, None),
+                None => (chain_codec, chain_level),
+            };
+            let stored = if codec == Codec::None {
+                payload.clone()
+            } else {
+                spacestorage_codec::compress(codec, level, &payload)
+                    .map_err(|error| ColumnarError::bad_argument("codec", error.to_string()))?
+            };
+            let mut block_header = BlockHeader::new(
                 Encoding::Plain,
-                Codec::None,
+                codec,
                 payload.len() as u32,
-                &payload,
+                &stored,
                 BlockFlags::NONE,
             );
+            // `025` W7 `T219`: the block payload is sealed *after* compression,
+            // and the CRC stays over the pre-encryption bytes, so a wrong key is
+            // distinguishable from a corrupt block without any key material.
+            let stored = match &config.cipher {
+                Some(cipher) => {
+                    let (encryption, sealed) = cipher.seal(
+                        &stored,
+                        request.table_id,
+                        &request.part_name,
+                        granule as u32,
+                        ordinal,
+                    )?;
+                    block_header = block_header.with_encryption(encryption);
+                    block_header.payload_len = sealed.len() as u32;
+                    sealed
+                }
+                None => stored,
+            };
             let block_header_bytes = block_header.assemble();
             let offset = file.len() as u64;
             file.extend_from_slice(&block_header_bytes);
-            file.extend_from_slice(&payload);
-            let block_len = (block_header_bytes.len() + payload.len()) as u32;
+            file.extend_from_slice(&stored);
+            let block_len = (block_header_bytes.len() + stored.len()) as u32;
             granule_marks.push(Mark {
                 column: ordinal,
                 offset,
                 block_len,
-                compressed_len: payload.len() as u32,
+                compressed_len: stored.len() as u32,
                 uncompressed_len: payload.len() as u32,
             });
-            granule_summaries.push(build_summary(ordinal, domain, &ordered));
+            granule_summaries.push(build_summary(ordinal, domain.clone(), &ordered));
         }
 
         // A composite key is the concatenation of every key column's first row.
@@ -278,7 +393,7 @@ pub fn write_part_with(
         for ordinal in &request.key_columns {
             let column = &request.columns[ordinal];
             let value = &values[ordinal][order[first_row] as usize];
-            composite.extend_from_slice(&encode_key(column.domain, value).unwrap_or_default());
+            composite.extend_from_slice(&encode_key(column.domain.clone(), value).unwrap_or_default());
         }
         granules.push(GranuleMeta {
             granule: granule as u32,
@@ -325,6 +440,17 @@ pub fn write_part_with(
         file.extend_from_slice(max);
     }
 
+    let column_codecs: Vec<Option<String>> = (0..column_count)
+        .map(|ordinal| {
+            let chain = &chains[&ordinal];
+            if chain.is_empty() {
+                None
+            } else {
+                Some(chain.display())
+            }
+        })
+        .collect();
+
     let mut footer = PartFooter {
         part_format_version: crate::part::footer::FORMAT_VERSION,
         table_id: request.table_id,
@@ -345,6 +471,7 @@ pub fn write_part_with(
         marks_offset,
         summaries_offset,
         parts_count: 1,
+        column_codecs,
         footer_crc32: 0,
     };
     footer.seal();
@@ -368,6 +495,33 @@ pub fn write_part_with(
     if let Some(parent) = path.parent() {
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
+        }
+    }
+
+    // `025` W5 `T199`: the part is durable; now persist its index sidecar.
+    // A sidecar write failure degrades to "no index data" (the scan falls back
+    // to the min/max summary), so it never fails an otherwise durable part.
+    if !skip_specs.is_empty() {
+        let domains: BTreeMap<u16, ValueDomain> = request
+            .columns
+            .iter()
+            .map(|(ordinal, column)| (*ordinal, column.domain.clone()))
+            .collect();
+        let entries =
+            crate::index::skip::build_part_entries(skip_specs, &domains, &granule_column_values);
+        // `025` W7 `T219`: an encrypted table's sidecar is sealed with the same
+        // key and part identity, so a min/max or set payload never lands in
+        // cleartext next to the encrypted blocks.
+        let sealed = match &config.cipher {
+            Some(cipher) => crate::index::skip::write_sidecar_with_cipher(
+                path,
+                &entries,
+                Some((cipher.as_ref(), request.table_id)),
+            ),
+            None => crate::index::skip::write_sidecar(path, &entries),
+        };
+        if sealed.is_err() {
+            crate::index::skip::remove_sidecar(path);
         }
     }
 
@@ -395,6 +549,19 @@ pub fn write_part_with(
     })
 }
 
+/// Map a chain's general-purpose element to the block codec plus its level.
+fn chain_block_codec(chain: &CodecChain) -> (Codec, Option<i32>) {
+    match chain.compression() {
+        Some(element) => match element.codec {
+            CodecKind::Lz4 => (Codec::Lz4, None),
+            CodecKind::Zstd => (Codec::Zstd, element.level),
+            CodecKind::Snappy => (Codec::Snappy, None),
+            _ => (Codec::None, None),
+        },
+        None => (Codec::None, None),
+    }
+}
+
 /// Sort row indices by the key tuple. Exposed for the merge path, which merges
 /// already-encoded columns and must produce the same order as the writer.
 pub fn sort_order(
@@ -409,14 +576,19 @@ pub fn sort_order(
         })?;
         decoded.insert(
             *ordinal,
-            decode_column(column.domain, &column.plain, row_count as usize)?,
+            decode_column_data(
+                &column.domain,
+                &column.plain,
+                column.nulls.as_deref(),
+                row_count as usize,
+            )?,
         );
     }
     let mut keys: Vec<Vec<u8>> = Vec::with_capacity(row_count as usize);
     for row in 0..row_count as usize {
         let mut key = Vec::new();
         for ordinal in key_columns {
-            let domain = columns[ordinal].domain;
+            let domain = columns[ordinal].domain.clone();
             key.extend_from_slice(
                 &encode_key(domain, &decoded[ordinal][row]).ok_or_else(|| {
                     ColumnarError::bad_argument(
@@ -444,9 +616,9 @@ pub fn reorder_column(
     row_count: u32,
     order: &[u32],
 ) -> Result<Vec<u8>, ColumnarError> {
-    let values = decode_column(domain, plain, row_count as usize)?;
+    let values = decode_column(domain.clone(), plain, row_count as usize)?;
     let ordered: Vec<LiteralValue> = order.iter().map(|row| values[*row as usize].clone()).collect();
-    encode_column(domain, &ordered)
+    encode_column(domain.clone(), &ordered)
 }
 
 /// Validate a fixed-width block's payload length without decoding every row.
@@ -515,14 +687,16 @@ mod tests {
                 column_id: 0,
                 domain: ValueDomain::Uint64,
                 plain: encode_column(ValueDomain::Uint64, &key_values).unwrap(),
+                nulls: None,
             },
         );
         columns.insert(
             1,
             BlockColumn {
                 column_id: 1,
-                domain,
-                plain: encode_column(domain, &rows_for(domain, rows)).unwrap(),
+                domain: domain.clone(),
+                plain: encode_column(domain.clone(), &rows_for(domain.clone(), rows)).unwrap(),
+                nulls: None,
             },
         );
         PartWriteRequest {
@@ -537,6 +711,7 @@ mod tests {
             key_columns: vec![0],
             row_count: rows,
             columns,
+            column_codecs: vec![],
             min_ts: None,
             max_ts: None,
         }
@@ -555,12 +730,12 @@ mod tests {
         for domain in DOMAINS {
             for rows in [1u32, G - 1, G, G + 1] {
                 let (_dir, path) = temp_path();
-                let request = request(domain, rows, G);
+                let request = request(domain.clone(), rows, G);
                 let meta = write_part(&path, &request).unwrap();
                 assert_eq!(meta.rows, rows as u64, "{domain:?} rows={rows}");
                 let reader = PartReader::open(&path).unwrap();
                 assert_eq!(reader.footer().row_count, rows as u64);
-                let domains = [ValueDomain::Uint64, domain];
+                let domains = [ValueDomain::Uint64, domain.clone()];
                 let batches = reader.read_all(&domains, None).unwrap();
                 let mut decoded = Vec::new();
                 for batch in batches {
@@ -570,14 +745,14 @@ mod tests {
                         .find(|column| column.ordinal == 1)
                         .unwrap();
                     let values = decode_column(
-                        domain,
+                        domain.clone(),
                         &column.plain,
                         batch.rows as usize,
                     )
                     .unwrap();
                     decoded.extend(values);
                 }
-                assert_eq!(decoded, rows_for(domain, rows), "{domain:?} rows={rows}");
+                assert_eq!(decoded, rows_for(domain.clone(), rows), "{domain:?} rows={rows}");
             }
         }
     }
@@ -608,6 +783,7 @@ mod tests {
                             &[1, 2, 3, 4].map(LiteralValue::UInt),
                         )
                         .unwrap(),
+                        nulls: None,
                     },
                 ),
                 (
@@ -620,9 +796,11 @@ mod tests {
                             &["a", "b", "c", "d"].map(|value| LiteralValue::String(value.into())),
                         )
                         .unwrap(),
+                        nulls: None,
                     },
                 ),
             ]),
+            column_codecs: vec![],
             min_ts: None,
             max_ts: None,
         };
@@ -647,6 +825,7 @@ mod tests {
                     &[LiteralValue::Float(1.0), LiteralValue::Float(2.0)],
                 )
                 .unwrap(),
+                nulls: None,
             },
         );
         let error = write_part(&path, &request).unwrap_err();
@@ -682,6 +861,7 @@ mod tests {
                     ],
                 )
                 .unwrap(),
+                nulls: None,
             },
         );
         write_part(&path, &request).unwrap();
@@ -720,6 +900,7 @@ mod tests {
                 column_id: 1,
                 domain: ValueDomain::FixedString { len: 2 },
                 plain: b"abc".to_vec(),
+                nulls: None,
             },
         );
         let refused = dir.path().join("bad.part");
@@ -728,27 +909,48 @@ mod tests {
         assert!(!refused.exists());
     }
 
-    /// T053: the writer's `PartWriterConfig` has the cipher seam and W1 refuses it.
+    /// `025` W7 `T219`: the writer seals the part, a missing cipher refuses at
+    /// read, and the wrong key is a named decryption failure with no plaintext.
     #[test]
-    fn writer_cipher_seam_is_present_and_refused_in_w1() {
-        struct TestCipher;
-        impl PartCipher for TestCipher {
-            fn algorithm_id(&self) -> u16 {
-                1
-            }
-        }
+    fn writer_cipher_seals_the_part_and_a_wrong_key_never_yields_plaintext() {
+        use crate::part::crypto::AeadPartCipher;
+        let cipher: SharedPartCipher = Arc::new(AeadPartCipher::new([7u8; 32], 1));
         let (_dir, path) = temp_path();
-        let request = request(ValueDomain::Uint64, 1, 1);
+        let request = request(ValueDomain::Utf8, 4, 2);
         let config = PartWriterConfig {
-            cipher: Some(Arc::new(TestCipher)),
+            cipher: Some(Arc::clone(&cipher)),
             max_block_bytes: 0,
+            codec: None,
         };
-        let error = write_part_with(&path, &request, &config).unwrap_err();
-        assert_eq!(error.code(), 48);
-        assert_eq!(
-            error.quarantine_reason(),
-            None,
-            "encryption refusal is not a quarantine"
+        let meta = write_part_with(&path, &request, &config).unwrap();
+        assert_eq!(meta.rows, 4);
+        let reader = PartReader::open(&path).unwrap();
+        let footer = reader.footer();
+        let bytes = std::fs::read(&path).unwrap();
+        let blocks = &bytes[footer.blocks_offset as usize..footer.granules_offset as usize];
+        assert!(
+            blocks.windows(5).all(|window| window != b"row-0"),
+            "the sealed block payload must not carry plaintext values"
         );
+
+        let reader = PartReader::open_with_cipher(&path, Some(&cipher)).unwrap();
+        assert_ne!(
+            reader.header().flags & crate::part::footer::FLAG_ENCRYPTED,
+            0,
+            "the part announces encryption"
+        );
+        let domains = [ValueDomain::Uint64, ValueDomain::Utf8];
+        assert_eq!(reader.read_all(&domains, None).unwrap().len(), 2);
+
+        // No cipher: the block is refused by name, never returned as plaintext.
+        let reader = PartReader::open(&path).unwrap();
+        let error = reader.read_all(&domains, None).unwrap_err();
+        assert_eq!(error.name(), "decryption_unavailable");
+
+        // Wrong key: authentication fails; still no rows.
+        let wrong: SharedPartCipher = Arc::new(AeadPartCipher::new([9u8; 32], 1));
+        let reader = PartReader::open_with_cipher(&path, Some(&wrong)).unwrap();
+        let error = reader.read_all(&domains, None).unwrap_err();
+        assert_eq!(error.name(), "decryption_failed");
     }
 }

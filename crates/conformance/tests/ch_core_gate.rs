@@ -139,20 +139,38 @@ fn w1_rows_are_at_the_earned_status_and_rewaved_rows_stay_investigated() {
     }
     assert!(w1 >= 38, "matrix has only {w1} W1 rows");
 
+    // A row re-waved out of W1 may only be graded above `INVESTIGATED` by the
+    // wave that now owns it, and only when its row names an existing test
+    // binary. W2 advanced `CH-SQL-038` (`DESCRIBE`/`SHOW`/`EXISTS`) through
+    // `ch_analytics_describe`; the W1 gate itself still proves nothing about
+    // the rows that remain at `INVESTIGATED`.
     for id in REWAVED {
         let row = rows
             .iter()
             .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(id))
             .unwrap_or_else(|| panic!("{id}: missing from the matrix"));
-        assert_eq!(
-            row.get("status").and_then(serde_json::Value::as_str),
-            Some("INVESTIGATED"),
-            "{id}: a re-waved row must stay INVESTIGATED"
+        let status = row
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if status == "INVESTIGATED" {
+            continue;
+        }
+        assert!(
+            TESTED_STATUSES.contains(&status),
+            "{id}: re-waved row is {status:?}, below the earned status"
+        );
+        assert!(
+            names_existing_binary(row, &binaries),
+            "{id}: re-waved row claims {status} but names no existing test binary"
         );
     }
 
-    // The two names that moved out of W1 remain W2; `system.merges` is the row
-    // promoted into W1 and must carry its live test.
+    // The two names that moved out of W1 stay W2, and `system.merges` is the row
+    // promoted into W1 and must carry its live test. A W2 row may only be graded
+    // above `INVESTIGATED` by the wave that now owns it (W5 `T198` advanced
+    // `system.databases`/`system.parts_columns`), and then only when the row
+    // names an existing test binary.
     for (id, wave, status) in [
         ("CH-SYSTEM-001", "W2", "INVESTIGATED"),
         ("CH-SYSTEM-005", "W2", "INVESTIGATED"),
@@ -163,46 +181,70 @@ fn w1_rows_are_at_the_earned_status_and_rewaved_rows_stay_investigated() {
             .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(id))
             .unwrap_or_else(|| panic!("{id}: missing from the matrix"));
         assert_eq!(row.get("wave").and_then(serde_json::Value::as_str), Some(wave));
-        assert_eq!(
-            row.get("status").and_then(serde_json::Value::as_str),
-            Some(status)
-        );
+        let actual = row
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if wave == "W2" && actual != status {
+            assert!(
+                TESTED_STATUSES.contains(&actual),
+                "{id}: advanced W2 row is {actual:?}, below the earned status"
+            );
+            assert!(
+                names_existing_binary(row, &binaries),
+                "{id}: advanced W2 row names no existing test binary"
+            );
+            continue;
+        }
+        assert_eq!(Some(actual), Some(status), "{id}: unexpected status");
     }
 }
 
-/// The live half of T137: `system.databases` / `system.parts_columns` refuse
-/// through the real HTTP front end, and `system.merges` returns the running
-/// job's result part name.
+/// The live half of T137 re-checked after `025` W5 `T198`: `system.databases`
+/// and `system.parts_columns` are real tables through the HTTP front end now, a
+/// system table with no backing state (`system.zookeeper`) still refuses `48` by
+/// name there, and `system.merges` returns the running job's result part name.
 #[tokio::test]
 async fn rewritten_system_rows_have_their_claimed_live_behaviour() {
     let (engine, server) = spawn_http().await;
 
-    let databases = http_query(server.addr, "SELECT * FROM system.databases").await;
-    assert_eq!(databases.status, 500, "{}", databases.body);
-    assert_eq!(databases.exception_code(), Some("48"));
+    for sql in [
+        "SELECT * FROM system.databases",
+        "SELECT * FROM system.parts_columns",
+    ] {
+        let response = http_query(server.addr, sql).await;
+        assert_eq!(response.status, 200, "{sql}: {}", response.body);
+        assert_eq!(
+            response.body.trim(),
+            "",
+            "{sql}: an empty catalog has no fabricated row"
+        );
+    }
+
+    let zookeeper = http_query(server.addr, "SELECT * FROM system.zookeeper").await;
+    assert_eq!(zookeeper.status, 500, "{}", zookeeper.body);
+    assert_eq!(zookeeper.exception_code(), Some("48"));
     assert!(
-        databases.body.contains("system.databases"),
+        zookeeper.body.contains("system.zookeeper"),
         "{}",
-        databases.body
+        zookeeper.body
     );
 
-    let parts_columns =
-        http_query(server.addr, "SELECT * FROM system.parts_columns").await;
-    assert_eq!(parts_columns.status, 500, "{}", parts_columns.body);
-    assert_eq!(parts_columns.exception_code(), Some("48"));
-    assert!(
-        parts_columns.body.contains("system.parts_columns"),
-        "{}",
-        parts_columns.body
-    );
-
-    // A real merge row exists only while the registry holds the job.
+    // A real merge row exists only while the registry holds the job, and the
+    // node-wide merge registry is filtered to tables this namespace owns
+    // (`FR-CH-231/234`, `T210`), so the fixture creates the real table first.
+    let created = http_query(
+        server.addr,
+        "CREATE TABLE t (id UInt64) ENGINE = MergeTree() ORDER BY id",
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.body);
     let job = Uuid::now_v7();
     engine.merge_started(
         job,
         MergeView {
             job_id: job,
-            database: "default".into(),
+            database: "demo".into(),
             table: "t".into(),
             elapsed: 0.0,
             progress: 0.5,

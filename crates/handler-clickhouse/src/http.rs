@@ -19,7 +19,7 @@ use spacestorage_query::columnar_ir::{OutputFormat, ReadConsistency};
 
 use crate::dispatch::{ClickHouseReply, SessionState, WireException, legacy_error};
 use crate::namespace_admin::try_namespace_admin_sql;
-use crate::sql::execute_sql_with_format;
+use crate::sql::{execute_sql_with_format, execute_sql_with_payload, is_insert_format_sql};
 
 #[derive(Clone)]
 pub struct ClickHouseHttpHandler {
@@ -153,6 +153,8 @@ impl ClickHouseHttpHandler {
             planner: None,
             cancel: spacestorage_query::CancelToken::new(),
             read_consistency: None,
+            settings: Default::default(),
+            parameters: Default::default(),
         };
 
         let mut buf = BytesMut::from(peeked.as_slice());
@@ -259,25 +261,35 @@ impl ClickHouseHttpHandler {
                                 }
                             }
                             session.read_consistency = http_query.read_consistency;
+                            // `FR-CH-021`: parameter values belong to this
+                            // request only; replacing (not merging) the map keeps
+                            // one request's values out of the next.
+                            session.parameters = http_query.parameters.clone();
                             // T240 (§5.1): a `query=` parameter and a non-empty
                             // body are two statements; silently dropping one is a
-                            // defect, so refuse `36` before execution.
-                            let sql = match http_query.sql {
+                            // defect, so refuse `36` before execution. `T173` is
+                            // the one exception: `INSERT … FORMAT <name>` carries
+                            // its rows in the body.
+                            let (sql, payload): (String, Option<Vec<u8>>) = match http_query.sql {
                                 Some(sql) if !req.body.is_empty() => {
-                                    let exception = WireException::new(
-                                        36,
-                                        "BAD_ARGUMENTS",
-                                        "both the `query` parameter and the request body carry SQL; send exactly one",
-                                    );
-                                    let response =
-                                        render(&ClickHouseReply::Exception(exception));
-                                    if write_response(&mut stream, &response).await.is_err() {
-                                        break;
+                                    if is_insert_format_sql(&sql) {
+                                        (sql, Some(req.body.clone()))
+                                    } else {
+                                        let exception = WireException::new(
+                                            36,
+                                            "BAD_ARGUMENTS",
+                                            "both the `query` parameter and the request body carry SQL; send exactly one",
+                                        );
+                                        let response =
+                                            render(&ClickHouseReply::Exception(exception));
+                                        if write_response(&mut stream, &response).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
                                     }
-                                    continue;
                                 }
-                                Some(sql) => sql,
-                                None => String::from_utf8_lossy(&req.body).into_owned(),
+                                Some(sql) => (sql, None),
+                                None => (String::from_utf8_lossy(&req.body).into_owned(), None),
                             };
                             // HTTP defaults to TSV; `default_format`/`format`
                             // and the statement `FORMAT` both override it
@@ -288,6 +300,14 @@ impl ClickHouseHttpHandler {
                                 try_namespace_admin_sql(&mut session, &sql).await
                             {
                                 r
+                            } else if payload.is_some() {
+                                execute_sql_with_payload(
+                                    &mut session,
+                                    &sql,
+                                    default_format,
+                                    payload.as_deref(),
+                                )
+                                .await
                             } else {
                                 execute_sql_with_format(&mut session, &sql, default_format).await
                             };
@@ -371,6 +391,8 @@ struct HttpQuery {
     /// `T249`: ClickHouse's `?user=&password=` credential pair.
     user: Option<String>,
     password: Option<String>,
+    /// `FR-CH-021`: `?param_<name>=<value>` query parameters.
+    parameters: std::collections::BTreeMap<String, String>,
 }
 
 /// ClickHouse settings a client may name that W1 does not implement. They are
@@ -399,6 +421,7 @@ fn parse_http_query(query: Option<&str>) -> Result<HttpQuery, WireException> {
         read_consistency: None,
         user: None,
         password: None,
+        parameters: Default::default(),
     };
     let Some(query) = query else {
         return Ok(parsed);
@@ -419,6 +442,17 @@ fn parse_http_query(query: Option<&str>) -> Result<HttpQuery, WireException> {
             }
             "select_sequential_consistency" => {
                 parsed.read_consistency = Some(parse_sequential_consistency(&value)?);
+            }
+            other if other.starts_with("param_") => {
+                let name = &other["param_".len()..];
+                if name.is_empty() {
+                    return Err(WireException::new(
+                        36,
+                        "BAD_ARGUMENTS",
+                        "HTTP parameter name is empty",
+                    ));
+                }
+                parsed.parameters.insert(name.to_string(), value);
             }
             other if UNSUPPORTED_CLICKHOUSE_SETTINGS.contains(&other) => {
                 return Err(WireException::new(
@@ -578,6 +612,41 @@ fn render(reply: &ClickHouseReply) -> HttpResponse {
             HttpResponse::exception(&legacy_error(code, message))
         }
         ClickHouseReply::Exception(exception) => HttpResponse::exception(exception),
+        ClickHouseReply::Batch(replies) => {
+            let mut body = Vec::new();
+            let mut status = 200;
+            let mut content_type = "text/tab-separated-values; charset=UTF-8";
+            let mut exception_code = None;
+            let mut read_rows = 0u64;
+            let mut first = true;
+            for reply in replies {
+                read_rows += match reply {
+                    ClickHouseReply::Columnar { result, .. } => result.rows,
+                    ClickHouseReply::Rows(rows) => rows.len() as u64,
+                    ClickHouseReply::Payload(_) => 1,
+                    _ => 0,
+                };
+                let mut part = render(reply);
+                if first {
+                    content_type = part.content_type;
+                    first = false;
+                }
+                body.append(&mut part.body);
+                // The batch stops at the first failure; a later success cannot
+                // turn a failed batch back into a 200.
+                if part.status != 200 {
+                    status = part.status;
+                    exception_code = part.exception_code;
+                }
+            }
+            HttpResponse {
+                status,
+                content_type,
+                body,
+                exception_code,
+                summary: Some(summary(read_rows, 0, 0)),
+            }
+        }
     }
 }
 
@@ -634,6 +703,13 @@ async fn write_reply<W: AsyncWrite + Unpin>(
     cancel: &spacestorage_query::CancelToken,
     seams: &SeamLog,
 ) -> std::io::Result<bool> {
+    // A batch is one HTTP response: concatenate each statement's body under one
+    // header. Streaming per element would emit several status lines.
+    if matches!(reply, ClickHouseReply::Batch(_)) {
+        let response = render(reply);
+        write_response(w, &response).await?;
+        return Ok(false);
+    }
     if let ClickHouseReply::Columnar { result, format } = reply {
         write_columnar_response(w, result, *format, cancel, seams).await?;
         return Ok(true);
@@ -824,6 +900,45 @@ fn try_parse(buf: &mut BytesMut) -> std::io::Result<Option<HttpReq>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `FR-CH-021`: every `?param_<name>=<value>` becomes one binding with the
+    /// decoded value, and an empty name is a named `36` refusal.
+    #[test]
+    fn t158d_http_param_prefix_maps_each_binding() {
+        let parsed = parse_http_query(Some(
+            "query=SELECT%20%7Blimit%3AUInt64%7D&param_limit=7&param_name=hello%20world",
+        ))
+        .expect("a valid HTTP query");
+        assert_eq!(parsed.sql.as_deref(), Some("SELECT {limit:UInt64}"));
+        assert_eq!(
+            parsed.parameters.get("limit").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            parsed.parameters.get("name").map(String::as_str),
+            Some("hello world")
+        );
+        let refusal = parse_http_query(Some("param_=x")).expect_err("an empty name");
+        assert_eq!(refusal.code, 36);
+    }
+
+    /// `FR-CH-023`: a batch is one HTTP response; each statement's body is
+    /// concatenated in order and the first failed element decides the status
+    /// and the exception-code header.
+    #[test]
+    fn t158e_batch_is_one_response_and_the_first_failure_sets_the_status() {
+        let batch = ClickHouseReply::Batch(vec![
+            ClickHouseReply::Ok,
+            ClickHouseReply::Rows(vec![("k".into(), "v".into())]),
+            ClickHouseReply::Exception(WireException::new(60, "UNKNOWN_TABLE", "missing")),
+        ]);
+        let response = render(&batch);
+        assert_eq!(response.status, 500);
+        assert_eq!(response.exception_code, Some(60));
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("k\tv"), "{body}");
+        assert!(body.contains("Code: 60"), "{body}");
+    }
 
     #[tokio::test]
     async fn http_ok_when_default_not_in_registry() {
@@ -1074,6 +1189,7 @@ mod tests {
                         nullable: false,
                         default: None,
                         comment: None,
+                        codec: None,
                     }],
                     order_by: vec!["id".into()],
                     primary_key: Vec::new(),
@@ -1082,6 +1198,7 @@ mod tests {
                     index_granularity: 8192,
                     settings: Default::default(),
                     create_query: String::new(),
+                    sample_by: None,
                     source: TableSource::User {
                         database: database.unwrap_or(namespace).into(),
                         table: table.into(),

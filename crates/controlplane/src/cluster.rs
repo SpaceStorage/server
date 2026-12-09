@@ -31,6 +31,9 @@ use spacestorage_clocks::HlcStamp;
 use spacestorage_placement::{apply_placement_event, DescribeSnapshot, PlacementEvent};
 use spacestorage_tenancy::{NamespaceRecord, TenancyOp};
 use spacestorage_tenancy::roles::{Role, RoleBinding};
+use spacestorage_query::distributed::{
+    DdlTaskStatus, DistributedDdlTaskView, ReplicatedPart,
+};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -74,6 +77,69 @@ pub struct MemoryInventory {
     pub bytes_available: u64,
 }
 
+/// One replica endpoint of one shard, declared in the control plane
+/// (`025` W4 `FR-CH-134`). Health is not stored here: it is read live from
+/// [`ClusterState::members`] when the topology is resolved.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterReplicaRecord {
+    pub node_id: Uuid,
+    pub node_name: String,
+    pub address: String,
+}
+
+/// One shard: a stable id, a weight for sharding-key routing and its replicas.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterShardRecord {
+    pub shard: u32,
+    #[serde(default = "default_shard_weight")]
+    pub weight: u32,
+    pub replicas: Vec<ClusterReplicaRecord>,
+}
+
+fn default_shard_weight() -> u32 {
+    1
+}
+
+/// A named cluster (`system.clusters` semantics) as applied to the cluster log.
+/// This is additive metadata, not a schema/definition (`FR-003`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterTopologyRecord {
+    pub cluster: String,
+    pub shards: Vec<ClusterShardRecord>,
+}
+
+/// One replica of a `025` W4 replication group (`FR-CH-104/154`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicationGroupMemberRecord {
+    pub replica: String,
+    pub node_id: Uuid,
+    pub shard: u32,
+    /// Ownership epoch of this replica identity (`FR-CH-150`). A publish that
+    /// presents an older epoch is refused before it is appended.
+    #[serde(default)]
+    pub epoch: u64,
+    /// The group high-water part sequence this replica reported applying.
+    #[serde(default)]
+    pub applied_position: u64,
+    /// The immutable parts this replica reported publishing.
+    #[serde(default)]
+    pub parts: Vec<ReplicatedPart>,
+}
+
+/// The control-plane authority for one expanded replication path. The path is
+/// an identifier (macros already expanded), never a filesystem or Keeper path.
+/// This is additive cluster metadata, not a schema/definition (`FR-003`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicationGroupRecord {
+    /// Expanded path (the group id).
+    pub group: String,
+    /// The declared path with macros retained.
+    pub path: String,
+    pub database: String,
+    pub table: String,
+    pub members: Vec<ReplicationGroupMemberRecord>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterState {
     pub cluster_uuid: Uuid,
@@ -104,6 +170,21 @@ pub struct ClusterState {
     /// Applied `004` replica describe (health + lag); never schemas/definitions.
     #[serde(default)]
     pub replica_describe: DescribeSnapshot,
+    /// Declared cluster topologies for `025` W4 `Distributed` (`FR-CH-134`).
+    /// Additive cluster-log metadata; the topology is never duplicated in a
+    /// handler or a hardcoded list.
+    #[serde(default)]
+    pub cluster_topologies: BTreeMap<String, ClusterTopologyRecord>,
+    /// `025` W4 `FR-CH-104/154`: expanded replication path → group. Additive
+    /// cluster-log metadata; the row semantics stay with the base engine.
+    #[serde(default)]
+    pub replication_groups: BTreeMap<String, ReplicationGroupRecord>,
+    /// `025` W4 `FR-CH-135/136/211`: durable `ON CLUSTER` DDL tasks keyed by
+    /// task id. The control plane is the authority every node reads for
+    /// `system.distributed_ddl_queue`; a restart replays the queue instead of
+    /// losing per-shard outcomes.
+    #[serde(default)]
+    pub distributed_ddl: BTreeMap<Uuid, DistributedDdlTaskView>,
     pub voter_set: VoterSet,
     pub exclusive_data: bool,
     pub hlc: HlcStamp,
@@ -136,6 +217,9 @@ impl ClusterState {
             drives: BTreeMap::new(),
             memory: BTreeMap::new(),
             replica_describe: DescribeSnapshot::default(),
+            cluster_topologies: BTreeMap::new(),
+            replication_groups: BTreeMap::new(),
+            distributed_ddl: BTreeMap::new(),
             voter_set,
             exclusive_data: false,
             hlc: HlcStamp {
@@ -190,6 +274,44 @@ pub enum ClusterOp {
     DeleteDataJob { id: Uuid },
     /// `004` placement event (`ReplicaHealth`, …). Never schemas or container definitions.
     PlacementEvent { event: PlacementEvent },
+    /// Declare or replace one named cluster topology (`025` W4 `FR-CH-134`).
+    /// Additive metadata: it names members/replicas, never a schema.
+    UpsertClusterTopology { topology: ClusterTopologyRecord },
+    /// Register/merge one `ReplicatedMergeTree` group (`025` W4
+    /// `FR-CH-104/154`). Validation happens before the append; this apply is
+    /// the applied-state merge every node sees.
+    UpsertReplicationGroup { group: ReplicationGroupRecord },
+    /// Publish one replica's applied part set and position (`025` W4
+    /// `FR-CH-143/144/150`). Identity, epoch and part immutability are validated
+    /// before the append (`ControlPlane::publish_replica_parts`); this apply is
+    /// the deterministic merge every node sees: a part name is never replaced
+    /// by a different identity.
+    PublishReplicaParts {
+        group: String,
+        replica: String,
+        node_id: Uuid,
+        epoch: u64,
+        applied_position: u64,
+        parts: Vec<ReplicatedPart>,
+    },
+    /// Record one durable `ON CLUSTER` DDL task before any shard is contacted
+    /// (`025` W4 `FR-CH-135`). Applying the same task id twice is a no-op: the
+    /// first record stands.
+    CreateDistributedDdl { task: DistributedDdlTaskView },
+    /// Record one host's DDL outcome (`025` W4 `FR-CH-135/136/211`). The update
+    /// is keyed by task id and entry, so it is idempotent and never creates a
+    /// second row.
+    UpdateDistributedDdlShard {
+        task_id: Uuid,
+        entry: u64,
+        status: DdlTaskStatus,
+        #[serde(default)]
+        exception_code: u32,
+        #[serde(default)]
+        exception_text: String,
+        #[serde(default)]
+        query_duration_ms: u64,
+    },
 }
 
 impl ClusterState {
@@ -267,6 +389,78 @@ impl ClusterState {
             }
             ClusterOp::PlacementEvent { event } => {
                 apply_placement_event(&mut self.replica_describe, &event);
+            }
+            ClusterOp::UpsertClusterTopology { topology } => {
+                self.cluster_topologies.insert(topology.cluster.clone(), topology);
+            }
+            ClusterOp::UpsertReplicationGroup { group } => {
+                self.replication_groups.insert(group.group.clone(), group);
+            }
+            ClusterOp::CreateDistributedDdl { task } => {
+                // Idempotent per task id: a replayed create never replaces the
+                // record (and never resets a status a later op has advanced).
+                self.distributed_ddl
+                    .entry(task.task_id)
+                    .or_insert(task);
+            }
+            ClusterOp::UpdateDistributedDdlShard {
+                task_id,
+                entry,
+                status,
+                exception_code,
+                exception_text,
+                query_duration_ms,
+            } => {
+                if let Some(task) = self.distributed_ddl.get_mut(&task_id) {
+                    if let Some(shard) = task.shards.iter_mut().find(|shard| shard.entry == entry) {
+                        shard.status = status;
+                        shard.exception_code = exception_code;
+                        shard.exception_text = exception_text;
+                        shard.query_duration_ms = query_duration_ms;
+                    }
+                }
+            }
+            ClusterOp::PublishReplicaParts {
+                group,
+                replica,
+                node_id,
+                epoch,
+                applied_position,
+                parts,
+            } => {
+                // Deterministic apply: only the owning node at the current epoch
+                // advances the record; a conflicting part name keeps its first
+                // immutable identity. The leader validated this op before the
+                // append, so the same branch runs on every node.
+                if let Some(record) = self.replication_groups.get_mut(&group) {
+                    if let Some(member) = record
+                        .members
+                        .iter_mut()
+                        .find(|member| member.replica == replica)
+                    {
+                        if member.node_id == node_id && member.epoch == epoch {
+                            member.applied_position =
+                                member.applied_position.max(applied_position);
+                            for part in parts {
+                                if member
+                                    .parts
+                                    .iter()
+                                    .any(|existing| existing.part_name == part.part_name)
+                                {
+                                    continue;
+                                }
+                                member.parts.push(part);
+                            }
+                            member.parts.sort_by(|left, right| {
+                                (&left.partition_id, left.level, left.seq).cmp(&(
+                                    &right.partition_id,
+                                    right.level,
+                                    right.seq,
+                                ))
+                            });
+                        }
+                    }
+                }
             }
         }
         self.hlc = hlc;

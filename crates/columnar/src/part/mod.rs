@@ -5,7 +5,9 @@
 //! new `seq`; the old file is only ever read or deleted.
 
 pub mod footer;
+pub mod crypto;
 pub mod reader;
+pub mod rewrite;
 pub mod writer;
 
 use std::path::PathBuf;
@@ -172,6 +174,7 @@ mod tests {
                 column_id: 0,
                 domain: ValueDomain::Utf8,
                 plain: crate::plain::encode_column(ValueDomain::Utf8, &values).unwrap(),
+                nulls: None,
             },
         );
         PartWriteRequest {
@@ -186,6 +189,7 @@ mod tests {
             key_columns: vec![0],
             row_count: rows,
             columns,
+            column_codecs: vec![],
             min_ts: None,
             max_ts: None,
         }

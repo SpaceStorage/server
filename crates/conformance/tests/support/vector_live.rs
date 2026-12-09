@@ -183,7 +183,9 @@ impl EngineLab {
         collection: &str,
         points: Vec<PointInput>,
     ) -> Result<(), VectorError> {
-        self.engine.upsert(&self.namespace, collection, points).await
+        self.engine
+            .upsert(&self.namespace, collection, points)
+            .await
     }
 
     /// Run a top-k nearest search; `exact=true` selects the exact path.
@@ -488,13 +490,7 @@ impl ProtocolLab {
 
     /// Create an additional collection with a named vector in the engine and
     /// register it in the shared catalog (020 T097; for non-L2 metrics).
-    pub fn create_collection_named(
-        &self,
-        collection: &str,
-        vector: &str,
-        dim: u32,
-        metric: &str,
-    ) {
+    pub fn create_collection_named(&self, collection: &str, vector: &str, dim: u32, metric: &str) {
         let metric = spacestorage_types::VectorMetric::parse(metric).expect("known metric");
         let datatype = spacestorage_types::VectorDatatype::parse("float32").expect("datatype");
         let spec = CollectionSpec::new(&self.namespace, collection).with_vector(

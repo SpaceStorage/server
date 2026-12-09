@@ -232,12 +232,26 @@ pub fn columnar_prune(request: &LogicalRequest) -> Option<crate::columnar_ir::Co
             }
             RelationalNode::Insert(insert) => walk(&insert.input, projection, limit),
             RelationalNode::Explain(explain) => walk(&explain.input, projection, limit),
+            RelationalNode::Join(join) => {
+                walk(&join.left, projection, limit);
+                walk(&join.right, projection, limit);
+            }
+            RelationalNode::ArrayJoin(join) => {
+                let mut inner_limit = None;
+                walk(&join.input, projection, &mut inner_limit);
+            }
+            RelationalNode::SetOp(setop) => {
+                for input in &setop.inputs {
+                    walk(input, projection, limit);
+                }
+            }
             RelationalNode::Values(_)
+            | RelationalNode::TableFunction(_)
             | RelationalNode::Ddl(_)
-            | RelationalNode::Join(_)
             | RelationalNode::Aggregate(_)
             | RelationalNode::Window(_)
-            | RelationalNode::SetOp(_) => {}
+            | RelationalNode::Distributed(_)
+            | RelationalNode::Catalog(_) => {}
         }
     }
 
@@ -250,7 +264,10 @@ pub fn columnar_prune(request: &LogicalRequest) -> Option<crate::columnar_ir::Co
         partitions: Vec::new(),
         partition_pruned: false,
         key_ranges: Vec::new(),
+        skip_probes: Vec::new(),
+        filter_ranges: Vec::new(),
         read_columns: u16::try_from(projected_columns.len()).unwrap_or(u16::MAX),
+        projection: None,
         projected_columns,
         limit_hint: limit,
         source: TableSource::User {
@@ -401,6 +418,10 @@ fn analyze(req: &LogicalRequest) -> Result<(Vec<String>, Vec<String>, Vec<Task>)
             ops.push(format!("join:{kind:?}"));
             let engine = match kind {
                 JoinKind::Inner | JoinKind::Left => EngineKind::HashJoin,
+                // The `005` catalog join request has no meaning for the newer
+                // forms; the relational executor owns them (`025` T147). Plan
+                // them as a hash engine rather than guessing a merge engine.
+                _ => EngineKind::HashJoin,
             };
             tasks.push(spillable_task(engine, 4 * 1024 * 1024));
         }
@@ -725,6 +746,9 @@ mod tests {
             },
             projection: Vec::new(),
             alias: None,
+            final_state: false,
+            predicates: Vec::new(),
+            sample: None,
         }));
         let (_, physical) = plan_request(scan);
         assert_eq!(physical.tasks[0].engine, EngineKind::ColumnarScan);
@@ -745,6 +769,7 @@ mod tests {
         assert_eq!(physical.tasks[0].engine, EngineKind::ColumnarInsert);
 
         let ddl = plan(RelationalNode::Ddl(DdlNode {
+            on_cluster: None,
             op: DdlOp::Drop {
                 database: None,
                 table: "t".into(),

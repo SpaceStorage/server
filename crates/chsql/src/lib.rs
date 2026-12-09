@@ -15,13 +15,15 @@
 pub mod ast;
 pub mod lexer;
 pub mod lower;
+pub mod params;
 pub mod parser;
 pub mod refusal;
+pub mod render;
 pub mod sema;
 pub mod span;
 pub mod token;
 
-pub use parser::parse;
+pub use parser::{parse, parse_batch, split_statements};
 pub use refusal::{ClickHouseError, CODE_TABLE};
 
 #[cfg(test)]
@@ -43,7 +45,7 @@ mod tests {
         let _lower: fn(sema::BoundStatement) -> spacestorage_query::relational::RelationalPlan =
             lower::lower;
 
-        assert_eq!(CODE_TABLE.len(), 16);
+        assert_eq!(CODE_TABLE.len(), 17);
         assert_eq!(refusal::name_for(48), Some("NOT_IMPLEMENTED"));
         assert_eq!(ClickHouseError::internal().code, 1000);
     }

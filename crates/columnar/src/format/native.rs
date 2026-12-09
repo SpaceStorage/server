@@ -9,9 +9,23 @@ use spacestorage_query::capability::ColumnarResult;
 use spacestorage_query::CancelToken;
 
 use crate::error::ColumnarError;
-use crate::plain::decode_column;
+use crate::plain::decode_column_data;
 
-use super::{encode_wire_value, put_varint, put_wire_string, type_name, BufferedSink};
+use super::{encode_wire_value, put_varint, put_wire_string, BufferedSink};
+
+/// The Native wire type. A `LowCardinality(T)` dictionary is a storage detail;
+/// the wire block carries `T`'s value stream, so ClickHouse clients that do not
+/// know the dictionary extension still read a valid column.
+fn wire_domain(domain: &spacestorage_types::ValueDomain) -> spacestorage_types::ValueDomain {
+    use spacestorage_types::ValueDomain;
+    match domain {
+        ValueDomain::LowCardinality { inner, .. } => wire_domain(inner),
+        ValueDomain::Nullable { inner } => ValueDomain::Nullable {
+            inner: Box::new(wire_domain(inner)),
+        },
+        other => other.clone(),
+    }
+}
 
 pub fn encode<F>(
     result: &ColumnarResult,
@@ -55,14 +69,32 @@ fn encode_block(
             )
         })?;
         put_wire_string(&mut block, &meta.name);
-        put_wire_string(&mut block, &type_name(meta));
+        let wire = wire_domain(&meta.domain);
+        put_wire_string(&mut block, &wire.clickhouse_type_name());
         block.push(0); // custom_serialization
-        let values = decode_column(column.domain, &column.plain, batch.rows as usize)?;
-        for (row, value) in values.iter().enumerate() {
-            encode_wire_value(column.domain, value, &mut block)?;
-            if row % 256 == 0 && row != 0 {
-                // Long blocks are still bounded by the caller's token.
-                // (Cancellation is checked per block too.)
+        let values = decode_column_data(
+            &column.domain,
+            &column.plain,
+            column.nulls.as_deref(),
+            batch.rows as usize,
+        )?;
+        // Native `Nullable(T)` is two columns in one: a per-row null map, then
+        // the value stream (`FR-CH-047`). The map is emitted before the values.
+        if let spacestorage_types::ValueDomain::Nullable { inner } = &wire {
+            for value in &values {
+                block.push(u8::from(matches!(value, spacestorage_query::relational::LiteralValue::Null)));
+            }
+            for value in &values {
+                let value = if matches!(value, spacestorage_query::relational::LiteralValue::Null) {
+                    crate::plain::placeholder_value(inner)
+                } else {
+                    value.clone()
+                };
+                encode_wire_value((**inner).clone(), &value, &mut block)?;
+            }
+        } else {
+            for value in &values {
+                encode_wire_value(wire.clone(), value, &mut block)?;
             }
         }
     }
@@ -100,17 +132,17 @@ mod tests {
         ];
         let mut columns = Vec::new();
         let mut schema = Vec::new();
-        for (ordinal, domain) in domains.iter().copied().enumerate() {
-            let values = sample(domain);
+        for (ordinal, domain) in domains.iter().cloned().enumerate() {
+            let values = sample(domain.clone());
             let meta = ColumnMeta {
                 name: format!("c{ordinal}"),
-                domain,
+                domain: domain.clone(),
                 nullable: false,
             };
             columns.push(EncodedColumn {
                 ordinal: ordinal as u16,
-                domain,
-                plain: crate::plain::encode_column(domain, &values).unwrap(),
+                domain: domain.clone(),
+                plain: crate::plain::encode_column(domain.clone(), &values).unwrap(),
                 nulls: None,
             });
             schema.push(meta);
@@ -178,7 +210,7 @@ mod tests {
         assert_eq!(block.row_count, 3);
         assert_eq!(block.columns.len(), 13);
         for (position, column) in block.columns.iter().enumerate() {
-            let domain = result.schema[position].domain;
+            let domain = result.schema[position].domain.clone();
             let values = decode_wire_values(domain, &column.data, 3).unwrap();
             let expected = decode_batch_column(&result.batches[0].columns[position], 3).unwrap();
             assert_eq!(values, expected, "type {}", result.schema[position].name);
@@ -200,7 +232,7 @@ mod tests {
             assert_eq!(column.name, format!("c{position}"));
             assert_eq!(
                 column.type_name,
-                crate::plain::clickhouse_type_name(result.schema[position].domain)
+                crate::plain::clickhouse_type_name(result.schema[position].domain.clone())
             );
             assert_eq!(column.custom_serialization, 0);
         }

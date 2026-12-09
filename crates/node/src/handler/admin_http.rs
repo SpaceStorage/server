@@ -71,7 +71,7 @@ impl Handler for AdminHttpHandler {
 const ADMIN_HTTP_BODY_LIMIT: usize = 1024 * 1024; // 1 MiB
 
 fn router(node: Arc<Node>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/config", get(config))
         .route("/v1/threads", get(threads))
@@ -179,7 +179,16 @@ fn router(node: Arc<Node>) -> Router {
         .route("/v1/cassandra/query", post(cassandra_admin::query))
         .route("/v1/cassandra/flush", post(cassandra_admin::flush))
         .route("/v1/cassandra/compact", post(cassandra_admin::compact))
-        .route("/v1/cassandra/truncate", post(cassandra_admin::truncate))
+        .route("/v1/cassandra/truncate", post(cassandra_admin::truncate));
+    // `025` W6: the ClickHouse console exists only while an engine is open.
+    // The router is rebuilt per connection, so this is the node's live answer.
+    #[cfg(feature = "ch-ui")]
+    if let Some(ch) = super::clickhouse_ui::console_router(&node) {
+        router = router
+            .route("/ui/ch", get(ui_shell_page))
+            .merge(ch);
+    }
+    router
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(ADMIN_HTTP_BODY_LIMIT))
         .with_state(node)
@@ -1643,6 +1652,21 @@ fn shell_page_response(html: String) -> axum::response::Response {
     resp
 }
 
+/// What the shell should advertise for this node right now.
+fn shell_options(node: &Arc<Node>) -> spacestorage_admin_ui::pages::ShellOptions {
+    #[cfg(feature = "ch-ui")]
+    {
+        return spacestorage_admin_ui::pages::ShellOptions {
+            clickhouse: super::clickhouse_ui::mounted(node),
+        };
+    }
+    #[cfg(not(feature = "ch-ui"))]
+    {
+        let _ = node;
+        spacestorage_admin_ui::pages::ShellOptions::default()
+    }
+}
+
 async fn ui_root(State(node): State<Arc<Node>>) -> axum::response::Response {
     if !node.admin_ui.read().unwrap().slice11_enabled {
         return slice11_required();
@@ -1654,9 +1678,10 @@ async fn ui_overview(State(node): State<Arc<Node>>) -> axum::response::Response 
     if !node.admin_ui.read().unwrap().slice11_enabled {
         return slice11_required();
     }
-    shell_page_response(spacestorage_admin_ui::pages::shell_html(
+    shell_page_response(spacestorage_admin_ui::pages::shell_html_with(
         "/ui/overview",
         spacestorage_admin_ui::shell::ShellSection::Overview,
+        &shell_options(&node),
     ))
 }
 
@@ -1672,7 +1697,11 @@ async fn ui_shell_page(
         spacestorage_admin_ui::shell::ShellSection::from_path(path).unwrap_or(
             spacestorage_admin_ui::shell::ShellSection::Overview,
         );
-    shell_page_response(spacestorage_admin_ui::pages::shell_html(path, section))
+    shell_page_response(spacestorage_admin_ui::pages::shell_html_with(
+        path,
+        section,
+        &shell_options(&node),
+    ))
 }
 
 /// Search-console bridge (`023` T207–T213). The browser reads OpenSearch state
@@ -1835,6 +1864,18 @@ async fn ui_asset(
         "cassandra-ui.css" => (
             [(header::CONTENT_TYPE, "text/css")],
             spacestorage_admin_ui::pages::CASSANDRA_CSS,
+        )
+            .into_response(),
+        #[cfg(feature = "ch-ui")]
+        "ch-ui.js" => (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            spacestorage_admin_ui::clickhouse::CH_UI_JS,
+        )
+            .into_response(),
+        #[cfg(feature = "ch-ui")]
+        "ch-ui.css" => (
+            [(header::CONTENT_TYPE, "text/css")],
+            spacestorage_admin_ui::clickhouse::CH_UI_CSS,
         )
             .into_response(),
         _ => return StatusCode::NOT_FOUND.into_response(),

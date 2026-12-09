@@ -25,10 +25,22 @@ impl CopyFormat {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The join forms the one relational IR can execute (`025` T147). The first two
+/// already existed for the `005` catalog join request; the rest are additive and
+/// keep every earlier variant's meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JoinKind {
     Inner,
     Left,
+    Right,
+    Full,
+    Cross,
+    /// `LEFT SEMI JOIN`: left rows with at least one match, once each.
+    LeftSemi,
+    /// `LEFT ANTI JOIN`: left rows with no match.
+    LeftAnti,
+    /// `ASOF JOIN`: the nearest right row at or before the left row's order key.
+    Asof,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -570,6 +582,9 @@ mod tests {
             },
             projection: Vec::new(),
             alias: None,
+            final_state: false,
+            predicates: Vec::new(),
+            sample: None,
         }))));
 
         assert_eq!(

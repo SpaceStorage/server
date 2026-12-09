@@ -770,12 +770,14 @@ async fn wire_clickhouse_native_must_and_dictionary_must_not() {
     )
     .await;
     assert_native_clickhouse_not_implemented(&s, "MATERIALIZED VIEW");
+    // The `Replicated*` family became a real engine in `025` W4 (`T183`), so
+    // the unbuilt-engine wire shape is exercised with `Kafka`.
     let s = ch_native_query(
         &mut client,
-        "CREATE TABLE rep (id String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/rep', '1') ORDER BY id",
+        "CREATE TABLE rep (id String) ENGINE = Kafka() ORDER BY id",
     )
     .await;
-    assert_native_clickhouse_not_implemented(&s, "ReplicatedMergeTree");
+    assert_native_clickhouse_not_implemented(&s, "Kafka");
     cancel.cancel();
 }
 
@@ -854,7 +856,9 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
     let resp = http_read(&mut client).await;
     assert_clickhouse_not_implemented(&resp, "MATERIALIZED VIEW");
 
-    let rep = "CREATE TABLE rep (id String) ENGINE = ReplicatedMergeTree('/clickhouse/tables/rep', '1') ORDER BY id";
+    // `Replicated*` is a real engine since `025` W4 (`T183`); `Kafka` keeps
+    // the unbuilt-engine refusal shape on the HTTP wire.
+    let rep = "CREATE TABLE rep (id String) ENGINE = Kafka() ORDER BY id";
     client
         .write_all(
             format!(
@@ -866,7 +870,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
         .await
         .unwrap();
     let resp = http_read(&mut client).await;
-    assert_clickhouse_not_implemented(&resp, "ReplicatedMergeTree");
+    assert_clickhouse_not_implemented(&resp, "Kafka");
     cancel.cancel();
 }
 

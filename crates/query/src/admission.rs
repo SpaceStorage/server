@@ -49,6 +49,16 @@ impl AdmissionController {
         }
     }
 
+    /// A per-statement controller that keeps the node's shared accounting but
+    /// applies tighter limits (`T262`). Acquiring through it still counts
+    /// against the same in-flight/memory state as the engine's controller.
+    pub fn with_limits(&self, limits: AdmissionLimits) -> Self {
+        Self {
+            limits,
+            state: Arc::clone(&self.state),
+        }
+    }
+
     /// Acquire concurrent slots then memory. `spillable` (sort/hash/agg) MAY
     /// proceed past the memory cap when spill is on; concurrent overflow NEVER
     /// uses spill (FR-010).
@@ -109,6 +119,14 @@ impl AdmissionController {
 
     pub fn limits(&self) -> &AdmissionLimits {
         &self.limits
+    }
+
+    /// The number of statements currently admitted on this node. A distributed
+    /// coordinator's accounting gate reads this to prove every admission token
+    /// was released and that only the participating node counted the work once
+    /// (`FR-CH-138`).
+    pub fn in_flight(&self) -> u32 {
+        self.state.lock().node_in_flight
     }
 }
 

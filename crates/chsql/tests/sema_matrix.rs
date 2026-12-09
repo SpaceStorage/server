@@ -19,6 +19,7 @@ fn column(name: &str, ordinal: u16, domain: ValueDomain, default: Option<&str>) 
         nullable: false,
         default: default.map(str::to_string),
         comment: None,
+        codec: None,
     }
 }
 
@@ -53,6 +54,7 @@ fn descriptor(name: &str) -> ColumnarTableInfo {
         index_granularity: 8192,
         settings: Default::default(),
         create_query: String::new(),
+        sample_by: None,
         source: TableSource::User {
             database: "default".into(),
             table: name.into(),

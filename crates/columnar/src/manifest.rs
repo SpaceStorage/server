@@ -61,7 +61,10 @@ impl Manifest {
 }
 
 /// One `CLM1` part entry (`contracts/manifest-and-recovery.md` §2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serialized inside the `CCP1` partition-op WAL record (`T158a`/`T158f`), so a
+/// replay can apply the exact part set the committed statement produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestPart {
     pub part_name: String,
     pub partition_id: String,
@@ -227,6 +230,16 @@ impl ManifestFile {
             ));
         }
         let version = u16_at(body, &mut cursor)?;
+        if version > MANIFEST_VERSION {
+            // `T217`: a newer manifest is not a torn file. The generation it
+            // names cannot be read, so boot refuses instead of falling back to
+            // the WAL and re-publishing an older generation over it.
+            return Err(ColumnarError::future_version(
+                "manifest",
+                version,
+                MANIFEST_VERSION,
+            ));
+        }
         if version != MANIFEST_VERSION {
             return Err(ColumnarError::quarantine(
                 "<manifest>",

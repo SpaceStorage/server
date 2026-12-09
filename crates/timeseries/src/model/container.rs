@@ -85,7 +85,7 @@ impl TimeSeriesSchema {
 
     /// The declared domain of a value field.
     pub fn value_domain(&self, name: &str) -> Option<ValueDomain> {
-        self.value_field(name).map(|field| field.domain)
+        self.value_field(name).map(|field| field.domain.clone())
     }
 
     /// The first value field — the default target of a sample that names none.
@@ -541,7 +541,7 @@ impl TimeSeriesContainer {
             .map(|field| {
                 (
                     field.name.clone(),
-                    self.options.encoding_for(&field.name, field.domain),
+                    self.options.encoding_for(&field.name, field.domain.clone()),
                 )
             })
             .collect();

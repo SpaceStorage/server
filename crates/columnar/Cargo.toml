@@ -20,13 +20,23 @@ thiserror = { workspace = true }
 parking_lot = { workspace = true }
 arc-swap = { workspace = true }
 crc32fast = { workspace = true }
+md-5 = { workspace = true }
+sha2 = { workspace = true }
+siphasher = { workspace = true }
+twox-hash = { workspace = true }
+libc = { workspace = true }
+regex = { workspace = true }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 spacestorage-types = { path = "../types" }
 spacestorage-query = { path = "../query" }
 spacestorage-storage = { path = "../storage" }
+spacestorage-authz = { path = "../authz" }
+spacestorage-internode = { path = "../internode" }
 spacestorage-codec = { path = "../codec" }
+spacestorage-crypto = { path = "../crypto" }
 spacestorage-observability = { path = "../observability" }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

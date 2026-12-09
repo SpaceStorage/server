@@ -57,6 +57,13 @@ pub struct Node {
     /// The node's one columnar engine (`025` T132/T133). Empty until
     /// `restore_storage` opens and recovers it, before `NodeState::Ready`.
     pub columnar: Arc<std::sync::RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
+    /// The node's one bounded columnar scheduler (`025` T082/T266). `open_columnar`
+    /// starts it after recovery and `run` drains it before the process exits, so
+    /// the documented merge policy actually runs and a merge is never killed
+    /// mid-write on shutdown.
+    #[cfg(feature = "clickhouse")]
+    pub columnar_scheduler:
+        Arc<std::sync::Mutex<Option<spacestorage_columnar::engine::MergeSchedulerHandle>>>,
     /// Optional `014` envelope KeyAuthority for WAL decrypt-on-restore (T065).
     key_authority: tokio::sync::RwLock<Option<SharedKeyAuthority>>,
     /// Cluster membership (011); `None` when no cluster bootstrap/join/name configured.
@@ -283,6 +290,8 @@ impl Node {
             search_refusal,
             storage: tokio::sync::RwLock::new(None),
             columnar: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(feature = "clickhouse")]
+            columnar_scheduler: Arc::new(std::sync::Mutex::new(None)),
             key_authority: tokio::sync::RwLock::new(None),
             membership: Arc::new(tokio::sync::RwLock::new(None)),
             controlplane: Arc::new(tokio::sync::RwLock::new(None)),
@@ -478,6 +487,17 @@ impl Node {
     }
 
     pub async fn run(self: Arc<Self>) -> Result<(), String> {
+        let result = Arc::clone(&self).run_inner().await;
+        // `025` T266: the columnar merge/flush scheduler is drained after the
+        // listeners stop and before the process exits, on every path (ready,
+        // drain, startup refusal). It is cancelled and awaited, so an in-flight
+        // merge finishes its write instead of being killed mid-part.
+        #[cfg(feature = "clickhouse")]
+        lifecycle::shutdown_columnar(&self).await;
+        result
+    }
+
+    async fn run_inner(self: Arc<Self>) -> Result<(), String> {
         let sig_node = self.clone();
         tokio::spawn(async move {
             lifecycle::watch_os_signals(sig_node).await;

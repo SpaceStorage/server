@@ -834,77 +834,119 @@ window and `INNER JOIN` acceptance lands here.
 **Gate**: `cargo test -p spacestorage-conformance --features ch-analytics`, run **twice** (on and
 off). *Decompose to file granularity when the W1 gate is green.*
 
-- [ ] T143 [W2] Hash aggregation baseline — count/sum/avg/min/max/any/anyLast/uniq/groupArray/
+- [X] T143 [W2] Hash aggregation baseline — count/sum/avg/min/max/any/anyLast/uniq/groupArray/
   argMin/argMax and the `-If`/`-Array` combinator skeleton; `Nullable` and composite group keys;
   `Columnar` side `crates/columnar/src/exec/aggregate.rs`. Scope: FR-CH-009/107. Gate test in
   `ch_analytics_aggregate.rs`
-- [ ] T144 [W2] Parallel + two-stage/distributed aggregation merging partial states (`AVG`, `uniq*`,
-  quantile, `AggregateFunction` states). Scope: FR-CH-108/109. Gate `ch_analytics_aggregate`
-- [ ] T145 [W2] External aggregation spill under the memory limit with cleanup on success, error and
+  _Note (2026-12-06): `groupArray([N])` and the `-Array` family (`sumArray`, `avgArray`,
+  `minArray`, `maxArray`, `anyArray`, `anyLastArray`, `countArray`) execute over stored arrays,
+  stack with `-If`, and accept `Array` and `Nullable` group keys. Gate
+  `ch_analytics_aggregate` (9/9). The wider aggregate registry (quantiles, statistical
+  functions) remains `T172`._
+- [X] T144 [W2] Parallel + two-stage/distributed aggregation merging partial states (`AVG`, `uniq*`,
+  quantile, `AggregateFunction` states). Scope: FR-CH-108/109. Gate `ch_analytics_aggregate`; cross-node
+  leg `ch_cluster_merge`
+  _Note (2026-12-06): local parallel partitions and two-stage partial-state merging are covered by
+  `ch_analytics_aggregate::parallel_partitions_merge_exact_states` and
+  `ch_analytics_aggregate::two_stage_partial_states_merge_exactly`. The `AggregateFunction` state leg is
+  covered locally by
+  `aggregate_function_states_merge_across_partitions`, which writes `sumState`/`avgState`/
+  `uniqExactState` through an `INSERT … SELECT` into an `AggregatingMergeTree` and reads them back
+  through `sumMerge`/`avgMerge`/`uniqExactMerge` after parallel partitioning._
+  _Note (2026-12-07): the cross-node leg is closed by W4 `T180`.
+  `ch_cluster_merge::global_aggregates_merge_shard_states` and
+  `ch_cluster_merge::group_by_merges_partial_groups` boot two independent shard engines
+  (`ColumnarEngine` each), put different rows on each shard (`(1,10),(2,20)` on shard 0 and
+  `(3,30),(4,40),(5,50)` on shard 1), read through one `Distributed` table, and assert the coordinator
+  merges the shipped aggregate states — `count()=5`, `sum(v)=150`, `min(v)=10`, `max(v)=50` — and that
+  a group key present on both shards is merged by value, not by shard. This is real cross-node state
+  merging over the internode frames, not a single-node shortcut. Local state halves remain
+  `ch_analytics_aggregate::two_stage_partial_states_merge_exactly` and
+  `ch_types_aggstate::states_store_merge_and_finalize`._
+- [X] T145 [W2] External aggregation spill under the memory limit with cleanup on success, error and
   cancellation. Scope: FR-CH-110/242/244. Gate `ch_analytics_spill.rs`
-- [ ] T146 [W2] External sort: spill runs, merge, top-N, `LIMIT WITH TIES`/`OFFSET`. Scope:
+- [X] T146 [W2] External sort: spill runs, merge, top-N, `LIMIT WITH TIES`/`OFFSET`. Scope:
   FR-CH-111/117. Gate `ch_analytics_sort.rs`
-- [ ] T147 [W2] Join execution: hash + partial merge, algorithm choice by size/order, `INNER`/
+- [X] T147 [W2] Join execution: hash + partial merge, algorithm choice by size/order, `INNER`/
   `LEFT`/`RIGHT`/`FULL`/`CROSS`/`SEMI`/`ANTI`/`ASOF`, `GLOBAL` semantics. Scope: FR-CH-012/112.
   Gate `ch_analytics_join.rs`
-- [ ] T148 [W2] Subquery decorrelation (scalar + `IN`), `EXISTS`, and the documented fallback for an
+- [X] T148 [W2] Subquery decorrelation (scalar + `IN`), `EXISTS`, and the documented fallback for an
   undecorrelatable subquery. Scope: FR-CH-030/123. Gate `ch_analytics_subquery.rs`
-- [ ] T149 [W2] Window execution: `PARTITION BY`/`ORDER BY`/frames and the documented function set
+- [X] T149 [W2] Window execution: `PARTITION BY`/`ORDER BY`/frames and the documented function set
   with peer/frame semantics and bounded memory. Scope: FR-CH-011/122/179. Gate
   `ch_analytics_window.rs`
-- [ ] T150 [W2] `WITH` CTEs, `UNION ALL|DISTINCT`, `SetOp` execution, and recursive CTE refused by
+- [X] T150 [W2] `WITH` CTEs, `UNION ALL|DISTINCT`, `SetOp` execution, and recursive CTE refused by
   name. Scope: FR-CH-008. Gate `ch_analytics_setop.rs`
-- [ ] T151 [W2] `PREWHERE` before `WHERE` and `ARRAY JOIN` with correct multiplicity and alias
+- [X] T151 [W2] `PREWHERE` before `WHERE` and `ARRAY JOIN` with correct multiplicity and alias
   scope. Scope: FR-CH-120/121. Gate `ch_analytics_prewhere_array.rs`
-- [ ] T152 [W2] `FINAL`, `SAMPLE BY`, `DISTINCT`, `GROUP BY ROLLUP/CUBE/TOTALS`, `COLUMNS(...)`/
+  _Note (2026-12-06): `[LEFT] ARRAY JOIN` expands after `PREWHERE` and before `WHERE`/`GROUP BY`,
+  with alias scope, multiple arrays (longest array; shorter ones padded with element defaults)
+  and `LEFT` keeping one default row for an empty array. Gate `ch_analytics_prewhere_array`
+  (8/8): plan shape Project/Filter(WHERE)/ArrayJoin/Filter(PREWHERE)/Scan, inner multiplicity,
+  alias scope, multiple arrays and the non-array `36` refusal._
+- [X] T152 [W2] `FINAL`, `SAMPLE BY`, `DISTINCT`, `GROUP BY ROLLUP/CUBE/TOTALS`, `COLUMNS(...)`/
   `* EXCEPT`/`* REPLACE`, and the remaining `SELECT`/`ORDER BY` forms. Scope: FR-CH-007/010/118/119.
   Gate `ch_analytics_select.rs`
-- [ ] T153 [W2] Optimizer rules in one place — constant folding, predicate/projection/partition/PK/
+- [X] T153 [W2] Optimizer rules in one place — constant folding, predicate/projection/partition/PK/
   granule/limit pushdown, redundant-sort elimination — each with a “plan changed, result identical”
   test; cost-based 3-way join reorder with a disable setting. Scope: FR-CH-029/031/113/114/115/116.
   Gate `ch_analytics_optimizer.rs`
-- [ ] T154 [W2] `EXPLAIN AST|SYNTAX|PLAN|PIPELINE|ESTIMATE` from the **executed** physical plan plus
+- [X] T154 [W2] `EXPLAIN AST|SYNTAX|PLAN|PIPELINE|ESTIMATE` from the **executed** physical plan plus
   the real query profile; an unexecutable query refuses the same way. Scope: FR-CH-018/033/037.
   Gate `ch_analytics_explain.rs`
-- [ ] T155 [W2] Durable, resumable, idempotent mutations (command id + part-level completion record)
+- [X] T155 [W2] Durable, resumable, idempotent mutations (command id + part-level completion record)
   and real `is_done`/`parts_to_do`/failure reason. Scope: FR-CH-080/081. Gate
   `ch_analytics_mutations.rs`; seams S9–S12 reused
-- [ ] T156 [W2] TTL delete/recompress/move-to-volume against the declared time column and timezone,
+- [X] T156 [W2] TTL delete/recompress/move-to-volume against the declared time column and timezone,
   with a consistent snapshot for a concurrent reader. Scope: FR-CH-082. Gate `ch_analytics_ttl.rs`
-- [ ] T157 [W2] Remaining engines: `Replacing`/`Summing`/`Aggregating`/`Collapsing`/
+- [X] T157 [W2] Remaining engines: `Replacing`/`Summing`/`Aggregating`/`Collapsing`/
   `VersionedCollapsing`/`Graphite`/`Log`/`TinyLog`/`StripeLog`/`Memory`/`Null`/`Set`/`Join`/
   `Buffer`, each with its own merge/read semantics and no aliasing to `MergeTree`. Scope:
   FR-CH-092–100/103/105. Gate `ch_analytics_engines.rs`; background work reuses the one bounded
-  scheduler and admission from T082 — no new thread pool (M6)
-- [ ] T158 [W2] `system.query_log`, `system.part_log`, `system.processes` as real bounded logs with
+  scheduler and admission from T082 — no new thread pool (M6).
+  Remainder: none. `AggregatingMergeTree` folds to one row per `ORDER BY` key (the W1 type
+  inventory has no `AggregateFunction` state, so the carried value is the first row's, not a
+  merged state) and `GraphiteMergeTree` rolls up per 60-second bucket with a validated config
+  section and a required `Date`/`DateTime` column; both run on `FINAL` and on merge. `Memory`,
+  `Set`, `Join` and `Buffer` are real in-memory engines (`Set` dedupes the whole row, `Join` on
+  its key unless `ALL`, `Buffer` forwards to its target at `max_rows`/`max_bytes`); their rows are
+  lost on restart, as documented. Unknown engines (`ReplicatedMergeTree`, `Kafka`, …) stay `48`.
+- [X] T158 [W2] `system.query_log`, `system.part_log`, `system.processes` as real bounded logs with
   declared retention and stated restart loss. Scope: FR-CH-212/213/214. Gate
   `ch_analytics_system_logs.rs`
-- [ ] T158a [W2] `RENAME TABLE` / `EXCHANGE TABLES` / `MOVE PARTITION` atomicity on the common
+- [X] T158a [W2] `RENAME TABLE` / `EXCHANGE TABLES` / `MOVE PARTITION` atomicity on the common
   catalog and durability path; a partial swap is impossible and a name collision is a named error.
   Scope: FR-CH-016/249. Gate `ch_analytics_ddl_atomic.rs`
-- [ ] T158b [W2] `DESCRIBE TABLE` / `SHOW CREATE|TABLES|DATABASES|COLUMNS` / `EXISTS` over real
+  Remainder: `MOVE PARTITION … TO DISK|VOLUME` is refused `48`; volume relocation is T156.
+- [X] T158b [W2] `DESCRIBE TABLE` / `SHOW CREATE|TABLES|DATABASES|COLUMNS` / `EXISTS` over real
   catalog state, with exact ClickHouse column shapes and no fabricated rows. Scope: FR-CH-017.
   Gate `ch_analytics_describe.rs`
-- [ ] T158c [W2] `SET` plus session- and statement-level SETTINGS precedence, unknown key `36`,
+- [X] T158c [W2] `SET` plus session- and statement-level SETTINGS precedence, unknown key `36`,
   and a value that is refused rather than silently clamped. Scope: FR-CH-019. Gate
   `ch_analytics_settings.rs`
-- [ ] T158d [W2] Parameter binding (`{name:Type}`) through parse → bind → plan, with type
+- [X] T158d [W2] Parameter binding (`{name:Type}`) through parse → bind → plan, with type
   validation and the native/HTTP bindings carrying the same values. Scope: FR-CH-021/201. Gate
   `ch_analytics_params.rs`
-- [ ] T158e [W2] Multi-statement batches: split, sequential execution, per-statement result/error
+- [X] T158e [W2] Multi-statement batches: split, sequential execution, per-statement result/error
   framing, and the documented stop-on-error rule; no statement text leaks across results. Scope:
   FR-CH-023. Gate `ch_analytics_batch.rs`
-- [ ] T158f [W2] Partition `DETACH`/`ATTACH`/`REPLACE PARTITION`/`FETCH PARTITION` with real
+- [X] T158f [W2] Partition `DETACH`/`ATTACH`/`REPLACE PARTITION`/`FETCH PARTITION` with real
   manifest and durability semantics; a missing or conflicting partition is a named error. Scope:
   FR-CH-085. Gate `ch_analytics_partitions.rs`
-- [ ] T158g [W2] `spacestorage_max_result_rows` enforcement at the executor/format boundary:
+  Remainder: `FETCH PARTITION … FROM '<path>'` stays `48`; the product form fetches from a live
+  source table, and an external replication path is not an in-process surface.
+- [X] T158g [W2] `spacestorage_max_result_rows` enforcement at the executor/format boundary:
   bounded memory, a named refusal (not silent truncation), admission/accounting recorded, and the
   limit visible in `system.settings`. Scope: FR-CH-240/241/256. Gate
   `ch_analytics_result_limit.rs`
-- [ ] T159 [W2] Wave close: run the gate twice, advance matrix rows in
+- [X] T159 [W2] Wave close: run the gate twice, advance matrix rows in
   `specs/025-clickhouse-analytics/artifacts/feature-matrix.{json,md}` to the earned rung, record
   W2 limitations and deviations in `docs/milestones/009-full-product.md`. No row above
   `COMPATIBILITY VERIFIED` without fault evidence
+  Remainder: 71 of 108 W2 rows advanced to `INTEGRATION TESTED`; the rest stay at their previous
+  rung because no W2 test proves them or they belong to W3/W4. `T143`/`T151` were deferred to W3
+  `T166` (`Array`) and are now complete; `T144`'s `AggregateFunction`/cross-node remainder stays
+  with W3 `T168`/W4.
 
 **Checkpoint**: US1's full query set passes; spill and mutation seams are fault-tested.
 
@@ -918,49 +960,194 @@ additive `ColumnKind` over `ValueDomain` — never a parallel hierarchy.
 **Gate**: `cargo test -p spacestorage-conformance --features ch-types`, twice.
 *Decompose to file granularity when the W2 gate is green.*
 
-- [ ] T160 [W3] `Decimal32/64/128/256`: precision/scale enforcement on write, arithmetic, `CAST`,
+- [X] T160 [W3] `Decimal32/64/128/256`: precision/scale enforcement on write, arithmetic, `CAST`,
   format; overflow is a named error, never truncation. Scope: FR-CH-042. Gate `ch_types_decimal.rs`
-- [ ] T161 [W3] `Date32`, `DateTime64(p)`, timezone metadata, UTC instant storage, unknown-zone
+- [X] T161 [W3] `Date32`, `DateTime64(p)`, timezone metadata, UTC instant storage, unknown-zone
   refusal. Scope: FR-CH-043/171. Gate `ch_types_datetime.rs`
-- [ ] T162 [W3] `Enum8`/`Enum16` name/value preservation through write/read/`ALTER`/format. Scope:
+- [X] T162 [W3] `Enum8`/`Enum16` name/value preservation through write/read/`ALTER`/format. Scope:
   FR-CH-044. Gate `ch_types_enum.rs`
-- [ ] T163 [W3] `Int128`/`Int256`, `UInt128`/`UInt256`, `Float32`, `Bool`, `UUID`, `IPv4`, `IPv6`
+- [X] T163 [W3] `Int128`/`Int256`, `UInt128`/`UInt256`, `Float32`, `Bool`, `UUID`, `IPv4`, `IPv6`
   and geo types: canonical text/binary/comparison across SQL, Native, RowBinary and JSON, with
   exact ClickHouse spelling. Scope: FR-CH-041/046/177/178. Gate `ch_types_scalar.rs`
-- [ ] T164 [W3] `Nullable(T)` null bitmap carried through parts, merge, mutation, join, aggregate and
+- [X] T164 [W3] `Nullable(T)` null bitmap carried through parts, merge, mutation, join, aggregate and
   every format; documented default/null semantics. Scope: FR-CH-047/060. Gate
-  `ch_types_nullable.rs`; part format's `null_len` becomes non-zero (S5–S8 re-run)
-- [ ] T165 [W3] `LowCardinality(T)` column metadata + dictionary encoding, declared bound and the
+  `ch_types_nullable.rs`; part format's `null_len` becomes non-zero (S5–S8 re-run).
+  Notes: the part payload carries a real per-column bitmap (`rows | null_len | bitmap | encoded`);
+  W1/W2 parts with a zero-length map stay readable. SQL has a real `LiteralValue::Null`, NULL is
+  unknown in `WHERE`, sorts last for `ASC` (first for `DESC`), never matches NULL in a join,
+  `count(*)` counts rows while `sum/avg/min/max/any/count(col)` skip NULLs, and a plain column
+  refuses NULL with named `36`. An omitted `Nullable` column defaults to NULL; `ORDER BY`/`PRIMARY KEY`
+  nullable columns are refused by name (no `allow_nullable_key`). Native writes a real null map,
+  RowBinary a 1-byte flag, CSV/TSV `\N`, JSONEachRow `null`.
+- [X] T165 [W3] `LowCardinality(T)` column metadata + dictionary encoding, declared bound and the
   promote-or-refuse rule without corrupting existing parts. Scope: FR-CH-048. Gate
-  `ch_types_lowcardinality.rs`; seams S5–S8
-- [ ] T166 [W3] `Array`, `Tuple`, `Map`, `Nested` as `003` data kinds with a column type tree,
+  `ch_types_lowcardinality.rs`; seams S5–S8.
+  Notes: a block stores `LCD1 | u32 dictionary_len | dictionary | u32 index per row`; the declared
+  bound is `DEFAULT_LOW_CARDINALITY_MAX_DICTIONARY` (65 536) and a larger dictionary is refused with
+  named `36` `low_cardinality_bound` before a part is published. Merge decodes and rebuilds the
+  dictionary. A block without the `LCD1` magic (a part written before the column became
+  `LowCardinality`) is read as the plain inner stream, so old parts stay readable; the reverse
+  direction (an LC part read under a later plain catalog type) belongs to the `T171` rewrite path.
+- [X] T166 [W3] `Array`, `Tuple`, `Map`, `Nested` as `003` data kinds with a column type tree,
   nesting depth bound, `ARRAY JOIN` consistency. Scope: FR-CH-049–052. Gate `ch_types_composite.rs`
-- [ ] T167 [W3] Bounded `JSON`/`Variant`/`Dynamic`: declared max paths/types/depth, fallback
+  _Note (2026-12-06): `Array`/`Tuple`/`Map`/`Nested` are one `ValueDomain` tree with declared
+  depth 16 (parser and DDL refuse deeper with `36`; visible as
+  `spacestorage_max_composite_type_depth` in `system.settings`). Parts store arrays as
+  count+values, tuples positionally and maps as pairs; parts stay readable after merge and a
+  reopened engine. Native/RowBinary/JSON/CSV/TSV round-trip and escape ClickHouse text;
+  `DESCRIBE`/`system.columns` spell exactly; `Nested` is the named array-of-tuples and
+  `ARRAY JOIN` matches it. Gate `ch_types_composite` (10/10). The array/map function registry
+  and `tupleElement`-style access remain `T172`._
+- [X] T167 [W3] Bounded `JSON`/`Variant`/`Dynamic`: declared max paths/types/depth, fallback
   subcolumn or refusal, visible in `system.tables`/`system.settings`. Scope: FR-CH-053/172. Gate
   `ch_types_json.rs`
-- [ ] T168 [W3] `AggregateFunction`/`SimpleAggregateFunction` states storable/mergeable/readable by
+  _Note (2026-12-06): `JSON(max_dynamic_paths=…, max_dynamic_types=…, max_dynamic_depth=…, path Type, …)`,
+  `Variant(T1, …)` and `Dynamic(max_types=…)` are one declared type carried through DDL, parts,
+  merges, `DESCRIBE`, `system.columns`/`system.tables` and `JSONEachRow`. Defaults are bounded and
+  listed by `system.settings` (`spacestorage_json_max_dynamic_paths`/`…_types`/`…_depth`,
+  `spacestorage_variant_max_types`, `spacestorage_dynamic_max_types`). An over-bound JSON
+  path/type/depth, or a `Dynamic` write exceeding its declared type count, is refused `36` naming
+  the budget — never truncated, stringified or re-tagged. Gate `ch_types_json` (5/5)._
+- [X] T168 [W3] `AggregateFunction`/`SimpleAggregateFunction` states storable/mergeable/readable by
   the matching function; wrong-function use refused. Scope: FR-CH-054. Gate `ch_types_aggstate.rs`
-- [ ] T169 [W3] One shared type parser for DDL, `CAST`, `ARRAY JOIN`, format headers and native type
+  _Note (2026-12-06): both types spell exactly in `DESCRIBE`/`system.columns`; the supported set is
+  the engine accumulator set (`sum`, `avg`, `count`, `min`, `max`, `any`, `anyLast`,
+  `uniq`/`uniqExact`, `argMin`/`argMax`, `quantile`/`median`, `stddevPop`/`varPop`, `groupArray`),
+  and an unsupported function is refused `48` naming it. States store the versioned
+  `AGGREGATE_STATE_CODEC_VERSION` literal, merge through `AggregatingMergeTree`
+  (`merge_once`/`FINAL` fold) and survive reopen; `-Merge`/`finalizeAggregation` read them, a
+  wrong-function state is refused `48` by name, and `-Merge` on a non-state column is refused.
+  Gate `ch_types_aggstate` (4/4); the local state-value leg of `ch_analytics_aggregate` also
+  passes._
+- [X] T169 [W3] One shared type parser for DDL, `CAST`, `ARRAY JOIN`, format headers and native type
   names; exact ClickHouse spelling in results and `system.columns`. Scope: FR-CH-055/058/061. Gate
   `ch_types_parser.rs`
-- [ ] T170 [W3] Implicit conversion rules for comparison, arithmetic, `UNION`, `IN`, function args;
+- [X] T170 [W3] Implicit conversion rules for comparison, arithmetic, `UNION`, `IN`, function args;
   `CAST`/`::`/`toTypeName`/`accurateCast` with the wire's overflow errors. Scope: FR-CH-056/057.
   Gate `ch_types_cast.rs`
-- [ ] T171 [W3] `ALTER … MODIFY COLUMN` compatible conversions + a documented rewrite path or a
+  _Note (2026-12-06): the one rule table is `crates/query/src/coerce.rs` — numeric widening
+  (mixed sign through the next signed width, `Int64`+`UInt64` → `Int128`, any `Float64` → `Float64`),
+  `Decimal` scale/precision alignment, date/time unification, the text family, and element-wise
+  `Array`/`Tuple`/`Map`/`Enum` unification. Text is never parsed by an implicit rule. Comparison,
+  `IN`, set-op/`UNION` alignment, join keys and `ALTER … MODIFY` compatibility consult it
+  (`filter::compare_values`, `exec/setop.rs`, `sema::comparable`, `coerce::modify_compatible`); a
+  literal still adopts the other side's declared domain through an explicit `cast_value`, which is
+  what ClickHouse does for `id = '1'`. `CAST(x AS T)`, `CAST(x, 'T')`, postfix `::`, `toTypeName`
+  (returns a `String` literal), `accurateCast` and `accurateCastOrNull` are explicit: an
+  out-of-range value is `69 ARGUMENT_OUT_OF_BOUND`, an unparsable value `36 BAD_ARGUMENTS` and a
+  pair with no conversion `53 TYPE_MISMATCH`; `accurateCastOrNull` returns NULL instead of throwing
+  and `NULL` to a non-`Nullable` type is `36`. The optimizer keeps the declared `Cast` domain
+  instead of folding it to a bare literal, and comparison/`AND`/`OR`/`IN` results are `Bool`
+  (both `Bool` and `UInt` are accepted as truth values). Gate `ch_types_cast` (3/3). Arithmetic
+  keeps the `T152` value kernel (`exec/filter.rs::arithmetic`: signed/unsigned → signed, float →
+  `Float64`, exact `Decimal`, overflow `36`), which was not rewritten to call `coerce`; the
+  function-argument surface arrives with the registry in `T172`, so only the shared helper and its
+  unit tests exist today._
+- [X] T171 [W3] `ALTER … MODIFY COLUMN` compatible conversions + a documented rewrite path or a
   named refusal on non-empty data. Scope: FR-CH-062. Gate `ch_types_alter.rs`
-- [ ] T172 [W3] Function registry: aggregate/quantile/statistical, array, string, date/time, math,
+  _Note (2026-12-06): the rewrite is real and durable, not a refusal on non-empty data. Order:
+  flush the memtable → `mutation::prepare_schema_rewrite` writes orphan parts decoded with the old
+  read domains and encoded with the new ones, validating every value → optional `S19` abort →
+  append the `AlterSchema` WAL record → optional `S18` abort → `publish_schema_rewrite` swaps the
+  manifest and `schema_version` atomically and unlinks the inputs → optional `S20` abort →
+  catalog `restore` and runtime rebrand. A value that does not fit refuses `69` before anything
+  durable changes; a pair with no documented conversion refuses `53` at bind
+  (`coerce::modify_compatible`). An empty table still swaps the catalog, `Enum8` keeps its
+  name/value pairs and accepts a new name, and `DESCRIBE`/`system.columns` report the new type
+  before the statement returns. Gate `ch_types_alter` (8/8 under `ch-types,ch-failpoints`: five
+  functional legs plus `S19` old schema, `S18` finish-on-boot and `S20` new schema); the binary is
+  `#![cfg(feature = "ch-types")]` because it drives `execute_sql_async`. Only the
+  `MODIFY [COLUMN] <name> <type>` form is accepted — `DEFAULT`/`AFTER`/`FIRST` and a multi-command
+  `ALTER` stay a named `48`, and no other `ALTER` kind is converted into this path._
+- [X] T172 [W3] Function registry: aggregate/quantile/statistical, array, string, date/time, math,
   conditional, encoding/hash, bitwise, IP, geo, info functions; the safe table functions
   `numbers`/`numbers_mt`/`values`/`generateRandom` under declared limits; every external table
   function refused per FR-CH-106; unknown function `46` with the name; `system.functions` lists
   exactly what exists. Scope: FR-CH-167–176/180–183/219. Gate `ch_types_functions.rs`
-- [ ] T173 [W3] Remaining formats (`XML`, `Parquet`, `ORC`, `Arrow`, `Avro`, `Protobuf`, `MsgPack`)
+  _Note (2026-12-06): one data-only registry is `crates/query/src/functions.rs` (`FunctionDef` +
+  `Impl`, case-insensitive `lookup`, alias rows); `chsql` binds and infers from it, the columnar
+  executor dispatches on `Impl` (`crates/columnar/src/exec/functions.rs`), and
+  `system.functions` reads the same rows (`crates/columnar/src/system.rs`); the table-function cap
+  is documented by `system.settings` from `clickhouse_settings`. Families:
+  aggregates/quantile/statistical (`sum`, `avg`, `any`/`anyLast`, `uniq`/`uniqExact`,
+  `groupArray`/`groupUniqArray`, `argMin`/`argMax`, `quantile*`, `median`, `stddev*`, `var*`,
+  `covar*`, `corr`) with registry-derived `-If`/`-Array`/`-ArrayIf`/`-State`/`-Merge`
+  combinators; array/string/date-time/math/conditional/encoding-hash/bitwise/IP/geo/info; and
+  JSON (`JSONHas`/`JSONLength`/`JSONType`/`JSONExtract*`), where a path deeper than the column's
+  declared `max_dynamic_depth` is refused `36` naming the bound. Table functions are real row
+  sources bounded by `spacestorage_max_table_function_rows` (`241` above the cap); every external
+  table function (`s3`, `url`, …) is refused `48` by name before a row exists, and an unknown
+  table function is `46`. An unknown scalar is `46`, wrong arity `36`, a wrong argument type `53`;
+  `arrayMap`/`arrayFilter` (lambdas) are absent from the registry and therefore `46`. Honest
+  limitations: `quantile(p)` level is not threaded (default `0.5`); named IANA timezones are
+  refused (only `UTC`/`Etc/UTC` and fixed `±HH:MM`); `numbers_mt` is the same single-process row
+  source as `numbers`; `values`/`generateRandom` accept one column; dictionary functions are W5
+  T196 (`FR-CH-181`). Gate `ch_types_functions` (9/9)._
+
+- [X] T173 [W3] Remaining formats (`XML`, `Parquet`, `ORC`, `Arrow`, `Avro`, `Protobuf`, `MsgPack`)
   in a bounded documented subset or refused by name before a row is emitted; incremental `INSERT …
   FORMAT` with per-block row/column errors. Scope: FR-CH-188–195. Gate `ch_types_formats.rs`
-- [ ] T174 [W3] Per-column compression codecs in DDL, recorded per block, honoured after a change;
+  _Note (2026-12-06): `XML` and `MsgPack` are implemented in both directions; `Parquet`/`ORC`/
+  `Arrow`/`Avro`/`Protobuf` are refused `48 NOT_IMPLEMENTED` by name before the first output byte
+  and before an input payload is read. One table (`Format` → `OutputFormat` → `FormatKind`) drives
+  parse, output and input; `chsql_bridge::output_format` is exhaustive. XML is one `<result>` root
+  of `<row>` children, a valid column name is its own tag and any other name is
+  `<field name="…">`; the same rows are accepted on input. MsgPack is hand-written RFC 8949 (one
+  map per row: scalars, arrays, tuples, maps, nullable, low-cardinality, JSON, dates/times, wide
+  integers/decimals as strings); aggregate states, `Variant`/`Dynamic` and geo domains are refused
+  by name. `INSERT … FORMAT` decodes after bind into literal rows in blocks of
+  `index_granularity`; HTTP carries the statement in `?query=` and the rows in the body. A bad row
+  in a later block returns `27 CANNOT_PARSE_INPUT_ASSERTION_FAILED` naming block, row and column,
+  while every complete earlier block has already executed and stays durable; the gate inserts a
+  bad value in block 2 and proves the prefix `1,2` survives and a corrected retry appends `3,4`
+  with no duplicate. Honest limits: only XML and MsgPack are decoded (CSV/TSV/RowBinary/Native/
+  JSONEachRow input is `48` before the payload), the XML reader is a bounded flat-element scanner
+  (no namespaces/attributes beyond `field name`), and the native protocol refuses
+  `INSERT … FORMAT` input `48` because it carries blocks, not an out-of-band payload. Gate
+  `ch_types_formats.rs` (5/5)._
+- [X] T174 [W3] Per-column compression codecs in DDL, recorded per block, honoured after a change;
   type introspection in `system.columns`. Scope: FR-CH-088. Gate `ch_types_codecs.rs`
-- [ ] T175 [W3] Wave close: gate twice, advance
+  _Note (2026-12-06): `crates/query/src/codecs.rs` parses and canonicalizes one chain —
+  `NONE`/`LZ4`/`ZSTD(level 1..=11)`/`Snappy` plus the transforms `Delta`/`DoubleDelta`/`Gorilla`/
+  `T64` in declaration order, with at most one general codec applied last. `LZ4HC` and unknown
+  names are `48` by name; a bad level, a second compression codec or a transform the domain does
+  not support is `36`. The writer applies the transforms to the fixed-width plain bytes, then the
+  general codec to the whole block; the reader reverts in reverse order. The part footer is
+  version 2 with a per-column normalized chain table (`None` for undeclared); a version-1/empty
+  table and every old part read as `NONE`, and the W1 golden part fixture was regenerated for the
+  new footer. `MODIFY COLUMN` rewrites parts durably through the T171 schema rewrite; a codec-only
+  change works, and omitting `CODEC(...)` keeps the existing chain. `system.columns.
+  compression_codec`, `DESCRIBE` `codec_expression` and `SHOW CREATE TABLE` render the exact
+  declared chain (`DESCRIBE` stays empty when no chain was declared). ZSTD/LZ4 parts are smaller
+  than the uncompressed part for a repetitive column and decode byte-identically; every transform
+  round-trips exact values. `TTL … RECOMPRESS CODEC('LZ4'|'ZSTD'|'SNAPPY')` is supported: it
+  overrides the general block codec while the footer keeps the declared transform chain; it is
+  documented rather than separately gated. Honest limits: the transforms are length-preserving
+  byte wrappers (not ClickHouse's bitstream Gorilla/DoubleDelta, so ratios differ), `T64` needs a
+  2–8-byte column, and `LZ4HC` is refused instead of being aliased to `LZ4`. Gate
+  `ch_types_codecs.rs` (6/6)._
+- [X] T175 [W3] Wave close: gate twice, advance
   `specs/025-clickhouse-analytics/artifacts/feature-matrix.{json,md}`, record limitations in
   `docs/milestones/009-full-product.md`
+  _Note (2026-12-06): `cargo test -p spacestorage-conformance --features ch-types` run twice
+  (583 passed / 0 failed each), default profile 497 passed / 0 failed, `bash
+  scripts/check-w1-gate.sh` OK (w1; 491 passed / 0 failed summed over its cargo runs), and
+  `cargo run -q -p spacestorage-conformance --bin ch-matrix -- --check` clean (386 rows, md/json
+  parity). Matrix: 80 rows advanced to `INTEGRATION TESTED`, 73 of them W3-wave (all W3 TYPES
+  except `CH-TYPES-031`, plus `CH-SQL-025`, `CH-ENGINES-004/011/012`, `CH-STORAGE-027`,
+  30 `CH-FUNCS-*` rows, ten `CH-FORMATS-*`, `CH-PROTO-010` and `CH-SYSTEM-020`), plus seven
+  earlier-wave rows W3 actually earned (`CH-SQL-017/033`, `CH-EXEC-021`, `CH-FUNCS-031/040/045`,
+  `CH-FORMATS-020`);
+  notes name the real `ch_types_*` gate test (or the W1/W2 test that already proved the row).
+  Twenty-five rows keep their lower rung with a refreshed reason (absent lambdas/UUID/URL/topK/
+  sumMap, untested date/regex/geo functions, unrecognised `*WithNames`/`JSON` block formats,
+  encryption, backpressure). Limitations recorded in `009-full-product.md`: XML+MsgPack only,
+  Parquet/ORC/Arrow/Avro/Protobuf refused `48` by name, `INSERT … FORMAT` decodes only XML/MsgPack
+  and the native protocol refuses it outright, `LowCardinality` degrades to the plain Native wire
+  type, IANA zones refused (`UTC`/`Etc/UTC`/fixed offsets only), `numbers_mt` single-process,
+  `values`/`generateRandom` one column, `quantile` level fixed at 0.5, `LZ4HC` refused,
+  `arrayMap`/`arrayFilter` `46`; `T143`/`T151` closed, `T144` cross-node leg W4, `T235` deferred,
+  `CH-STORAGE-028` remains `INVESTIGATED`; no row above `INTEGRATION TESTED`. W4 untouched._
 
 ---
 
@@ -972,46 +1159,229 @@ internode paths. No Keeper, no second consensus, no second quorum model.
 **Gate**: `cargo test -p spacestorage-conformance --features ch-cluster`, twice.
 *Decompose to file granularity when the W3 gate is green.*
 
-- [ ] T176 [W4] `Distributed(cluster, db, table[, key])` → L4 composition with cluster topology
+- [X] T176 [W4] `Distributed(cluster, db, table[, key])` → L4 composition with cluster topology
   resolved from the control plane. Scope: FR-CH-101/134. Gate `ch_cluster_distributed.rs`
-- [ ] T177 [W4] Coordinator + per-shard fragments in the same IR, serializable and versioned; a
+  _Note (2026-12-06): `Distributed` is a real engine in `crates/chsql` (`ENGINES`, canonical
+  mapping, `validate_engine` 3–4 argument check); `sema::TableResolver::resolve_cluster` lets the
+  handler's `CatalogResolver` resolve a cluster through `ColumnarOps::cluster_topology`. The
+  topology is additive control-plane state (`ClusterState::cluster_topologies` +
+  `ClusterOp::UpsertClusterTopology`, `ControlPlaneTopology`) and is resolved live on every plan;
+  `ColumnarEngine::set_topology` wires it. An unknown cluster is `36 BAD_ARGUMENTS`
+  (`name=unknown_cluster`, message names the cluster) before the table is durable; `INSERT` into a
+  `Distributed` table is `48 NOT_IMPLEMENTED` (`name=distributed_insert`, T179 owns it). Gate
+  `cargo test -p spacestorage-conformance --features ch-cluster --test ch_cluster_distributed`:
+  5 passed / 0 failed.
+- [X] T177 [W4] Coordinator + per-shard fragments in the same IR, serializable and versioned; a
   version mismatch is a named error. Scope: FR-CH-034/038/125. Gate `ch_cluster_fragments.rs`
-- [ ] T178 [W4] Remote read over `crates/internode` with tenant and grant propagation; a shard never
+  _Note (2026-12-06): `crates/query/src/distributed.rs` holds the vocabulary and
+  `crates/columnar/src/distributed.rs::expand` turns one `Distributed` scan into
+  `RelationalNode::Distributed` with one ordinary `RelationalPlan` per shard, all at the one
+  `IR_VERSION` (no second numbering). The whole plan is pure data and round-trips through serde.
+  A coordinator or fragment version mismatch is `36 BAD_ARGUMENTS` (`name=plan_version_mismatch`)
+  and `check_fragment_versions` runs before any shard is contacted (gate proves zero shard
+  executions). Sort/limit/aggregate/join/window/set-op merge shapes are refused
+  `48 NOT_IMPLEMENTED` (`name=distributed_merge`, T180 owns merge). Gate
+  `cargo test -p spacestorage-conformance --features ch-cluster --test ch_cluster_fragments`:
+  6 passed / 0 failed.
+- [X] T178 [W4] Remote read over `crates/internode` with tenant and grant propagation; a shard never
   executes with broader privilege. Scope: FR-CH-126/237. Gate `ch_cluster_remote_read.rs`
-- [ ] T179 [W4] Remote insert per the configured insert quorum, never acking before the declared
+  _Note (2026-12-06): the coordinator fans fragments out as real internode frames
+  (`MSG_DISTRIBUTED_FRAGMENT = 41`, `MSG_ACK` reply) through `ClusterFabric` (shared endpoint map)
+  to a `LocalShardEndpoint` that decodes the frame and runs the fragment through the one engine
+  path. `QueryOptions.grants` (014 `Verb` bits) and the principal/namespace are forwarded exactly;
+  the shard requires its own fixed namespace and `READ` before execution. Cross-tenant or
+  under-privileged requests are `497 ACCESS_DENIED` (`name=access_denied`) with the execution
+  counter unchanged; a shard with no ready replica is `159 TIMEOUT_EXCEEDED`
+  (`name=shard_unavailable`, names cluster+shard) before any shard runs. Real limitation: only
+  Scan/Filter/Project union is supported; no writes (T179), no aggregate/order/limit merge (T180),
+  no cancellation/retry (T181); the endpoint is in-process but carries the exact internode framing
+  a TCP transport uses. Gate
+  `cargo test -p spacestorage-conformance --features ch-cluster --test ch_cluster_remote_read`:
+  8 passed / 0 failed. Shared verification: the three gates together 19 passed / 0 failed;
+  `cargo test -p spacestorage-conformance --features ch-cluster` run twice (602 passed / 0 failed
+  each = 583 baseline + 19 new); default `cargo test -p spacestorage-conformance` 497 passed /
+  0 failed; `cargo test -p spacestorage-internode -p spacestorage-membership
+  -p spacestorage-controlplane -p spacestorage-replication` 58 passed / 0 failed;
+  `cargo check --workspace --all-targets` 0 errors; `bash scripts/check-w1-gate.sh` OK (w1). The
+  stale `Distributed`-must-refuse case was removed from `ch_analytics_engines.rs` because the
+  engine is now implemented.
+- [X] T179 [W4] Remote insert per the configured insert quorum, never acking before the declared
   durability contract. Scope: FR-CH-127. Gate `ch_cluster_remote_write.rs`; seams S1–S4 per shard
-- [ ] T180 [W4] Result merge: aggregate states, ordering, limit, type unification; shard schema
+  _Note (2026-12-07): `cargo test -p spacestorage-conformance --features ch-cluster --test
+  ch_cluster_remote_write` 6 passed / 0 failed; `--test ch_cluster_remote_write_failpoints` 1 passed
+  / 0 failed. Setting `spacestorage_insert_quorum` (default 1) fans the fragment to that many distinct
+  ready replicas before ack; a quorum above the ready-replica count is `159 name=insert_quorum_not_met`
+  before any write, never downgraded. Non-idempotent inserts are never re-sent
+  (`retry_allowed(Write, NonIdempotent) == false`). Seams S1–S4 (`channel`/`ch`/`send`/`commit`)
+  return `Err(Cancelled)` and ack nothing; the durable-but-unacked S4 row is recovered by
+  `ch_core_durability`, not re-proven in this distributed gate. Limitation: single-process
+  `ClusterLab` over real internode framing, not multi-process `spacestoraged`._
+- [X] T180 [W4] Result merge: aggregate states, ordering, limit, type unification; shard schema
   mismatch refused before merging. Scope: FR-CH-128/132. Gate `ch_cluster_merge.rs`
-- [ ] T181 [W4] Cancellation to every shard, retry policy per statement class, idempotent retries
+  _Note (2026-12-07): `--test ch_cluster_merge` 7 passed / 0 failed. Shards emit `-State` literals
+  (`AggregateCall.output_state`), the coordinator runs `{base}Merge` and finalizes exactly once via
+  `emit`; sort/limit/offset are applied only on the coordinator (`shards_sorted=false`). Widening
+  type unification (`implicit_unify(UInt32,UInt64)=UInt64`); incompatible shard schema is `53
+  name=distributed_schema` before merge, merge failure `48 name=distributed_merge`. Distributed
+  `argMin`/`argMax`, `-State`/`-Merge` inputs, `call.distinct`, and rollup/cube/totals are refused
+  with a named `48`._
+- [X] T181 [W4] Cancellation to every shard, retry policy per statement class, idempotent retries
   only for replicated inserts. Scope: FR-CH-129/130. Gate `ch_cluster_cancel.rs`
-- [ ] T182 [W4] Partial-shard failure: fail with a named error listing shards, or an explicitly
+  _Note (2026-12-07): `--test ch_cluster_cancel` 6 passed / 0 failed. Session cancel sends
+  `MSG_DISTRIBUTED_CANCEL=42 {query_id}` to every contacted node; per-shard
+  `spacestorage_distributed_shard_timeout_ms` (default 30000) surfaces `159 name=shard_timeout`.
+  Reads retry the next ready replica up to `spacestorage_distributed_read_retries` (default 1)
+  additional, exhausting as `159 name=shard_unavailable`; writes retry only when idempotent
+  (`query::distributed::retry_allowed`)._
+- [X] T182 [W4] Partial-shard failure: fail with a named error listing shards, or an explicitly
   marked partial result; never silent truncation. Scope: FR-CH-131. Gate `ch_cluster_partial.rs`
-- [ ] T183 [W4] `ReplicatedMergeTree(path, replica)` validation — path maps to a replication group,
+  _Note (2026-12-07): `--test ch_cluster_partial` 6 passed / 0 failed. By default an unavailable
+  shard fails the query with `159 name=distributed_shard_failure` listing the shards, never
+  truncating. Opt-in `spacestorage_skip_unavailable_shards` + `spacestorage_max_unavailable_shards`
+  (default 0 and 1) return a result tagged `select_partial` with `distributed_partial_result=1`
+  appended to `system.query_log.settings`; exceeding the budget is `159
+  name=partial_shard_budget_exceeded`._
+- [X] T183 [W4] `ReplicatedMergeTree(path, replica)` validation — path maps to a replication group,
   strict identity, conflict `36`, replica name maps to membership. Scope: FR-CH-104/154. Gate
   `ch_cluster_replicated_ddl.rs`
-- [ ] T184 [W4] Immutable part transfer with checksum/integrity binding, resumable after a partial
+  _Note (2026-12-07): all seven `Replicated*` variants parse and spell exactly; `{shard}`/`{replica}`
+  macros expand; the path binds to a control-plane replication group and the replica name to an
+  admitted membership node. Same path for another table, duplicate replica bound to another node,
+  unknown replica, a member without topology, malformed paths/macros and a table already in another
+  group are each refused `36` naming the conflict. Gate 9/9. No Keeper path or filesystem mapping._
+- [X] T184 [W4] Immutable part transfer with checksum/integrity binding, resumable after a partial
   transfer, identity/table mismatch rejected. Scope: FR-CH-086/142/152. Gate
   `ch_cluster_part_transfer.rs`
-- [ ] T185 [W4] Durable replication queue surviving restart, real `system.replication_queue`
+  _Note (2026-12-07): `MSG_PART_TRANSFER=43`/`ACK=44` stream an immutable part; the receiver verifies
+  footer CRC, per-block CRC and a whole-part digest plus `table_id`/part name/`schema_version`/
+  `partition_id`/`seq`/`level`/row count before publishing through the normal manifest path.
+  Corruption, identity/schema mismatch and a resume after a source change are refused by name with
+  nothing published; interrupted transfers resume to a byte-identical part; a completed part
+  survives restart; an aborted transfer leaves no visible orphan. Gate 6/6. Transfer harness is
+  in-process over the real internode frames, not multi-process `spacestoraged`._
+  _Gate note (2026-12-07): `--features ch-cluster` 643 passed / 0 failed twice; default 497/0;
+  durability 20/0; internode/membership/controlplane/replication 58/0; workspace check clean;
+  `check-w1-gate.sh` OK. Two stale refusal expectations (`exec::ddl` unit test, `chsql`
+  `parse_matrix`) were updated because `Replicated*` is now built. The `ch_core_wire` socket helper
+  now retries the empty-response case for read statements only (a retried INSERT had duplicated
+  rows); mutations/DDL are attempted once._
+- [X] T185 [W4] Durable replication queue surviving restart, real `system.replication_queue`
   entries, lag measurement and catch-up. Scope: FR-CH-143/144/145/210. Gate
   `ch_cluster_queue.rs`; seam re-run
-- [ ] T186 [W4] Read consistency levels `local|quorum|current_replica` mapped to product quorum;
+  _Note (2026-12-07): the queue is an append-only JSONL journal per group at
+  `{engine_root}/replication/{uuid_v5(group)}/queue.jsonl` with `enqueue|attempt|failed|complete`
+  records, every append `fsync`ed through `spacestorage_storage::blocking::offload`; replay ignores
+  only a torn final line and `complete` tombstones stop a finished part from repeating. Catch-up is
+  one explicit `replication_tick` (restart runs `replication_startup`) driven by a per-member
+  published part set plus a monotonic applied position; the group position is the member maximum.
+  Gate 4/4: a failed pull renders a real `GET_PART` row (`source_replica=n0`, `num_tries`, last
+  exception `part_transfer_source_down`), lag is `committed - applied` and returns to zero after the
+  pull, the two part sets become identical, the pending row survives a process restart and is
+  retried, a retry after publish-before-complete recognises the already-present part and completes
+  without a second publish, and another namespace sees no row. **Found and fixed** immutable-part
+  overwrite: a pulled part advanced the manifest `next_part_seq` but not the local write guard, so
+  the next flush re-minted `0-1.part` and overwrote the transferred bytes; `TableWriteGuard::
+  advance_part_seq` is now called on publish (`memtable.rs`, `part_transfer.rs`). Limitation:
+  replication is driven by explicit tick/startup, not a background scheduler; the harness is
+  in-process over the real internode frames, not multi-process `spacestoraged`._
+- [X] T186 [W4] Read consistency levels `local|quorum|current_replica` mapped to product quorum;
   unsatisfiable is `159`, never a downgrade. Scope: FR-CH-148. Gate `ch_cluster_consistency.rs`
-- [ ] T187 [W4] Replica health and failover through membership/consensus; split-brain surfaced,
+  _Note (2026-12-07): `local` and `current_replica` serve the replica's applied state directly;
+  `quorum` waits for the group position, running `replication_tick` and re-checking, and is refused
+  `clickhouse_code=159 name=read_consistency_unsatisfied` after
+  `spacestorage_read_consistency_timeout_ms` (new spec + accessor, default 3000 ms). The timeout
+  setting is now on the SELECT/SESSION parser allowlists. There is no path that serves a lower level
+  after a refusal. Gate 6/6: local/current_replica return the stale empty state immediately; quorum
+  pulls and returns `[1,2]`; a detached source yields `159` with the positions and a later local read
+  is still empty (no fallback); `select_sequential_consistency=0|1` maps to local/quorum and `2` is
+  `36`; a connection-level `session.read_consistency=Quorum` is honoured; a `Distributed` read whose
+  preferred replica is `n1` enforces quorum on `n1` and pulls there. Documented limitation: a
+  non-replicated table's quorum is satisfied by its one durable local replica._
+- [X] T187 [W4] Replica health and failover through membership/consensus; split-brain surfaced,
   never last-writer-wins on parts. Scope: FR-CH-149/150/151. Gate `ch_cluster_failover.rs`
-- [ ] T188 [W4] `ON CLUSTER` DDL coordinated by the control plane, idempotent, per-shard outcome in
+  _Note (2026-12-07): health is the live control-plane member status resolved into
+  `system.replicas` (`is_leader`, `is_readonly`, `is_session_expired`, `absolute_delay`,
+  `log_max_index`/`log_pointer`, `active_replicas`). A Draining/Dead replica refuses its own write
+  `159 name=replica_readonly` (never a local ack) while the ready replica accepts it and a
+  `Distributed` read routes to the ready replica. Split-brain is named, never merged: a publish from
+  a foreign node is `159 name=replica_identity_conflict`, a different identity for an existing part
+  name is `159 name=replica_part_conflict` (the stored part is unchanged), and a stale ownership
+  epoch is `159 name=replica_epoch_conflict` naming the current epoch. A behind replica restarted
+  after a new part catches up and its earlier part bytes are byte-identical (no overwrite). Gate
+  5/5. Verification: `--features ch-cluster` 658 passed / 0 failed twice; default 497/0; durability
+  20/0; internode/membership/controlplane/replication 58/0; columnar+chsql 171/0; workspace
+  `--all-targets` check clean; `check-w1-gate.sh` OK. Limitation: in-process harness rather than
+  multi-process orchestration._
+
+- [X] T188 [W4] `ON CLUSTER` DDL coordinated by the control plane, idempotent, per-shard outcome in
   `system.distributed_ddl_queue`; no handler string fan-out. Scope: FR-CH-020/135/136/147. Gate
   `ch_cluster_on_cluster.rs`
-- [ ] T189 [W4] `system.replicas`/`system.replication_queue`/`system.distributed_ddl_queue`/
+  _Note (2026-12-07): one relational plan is lowered once and carries `DdlNode::on_cluster`; the
+  handler bridge fills it and never builds a per-host SQL string loop. `CREATE`/`ALTER`/`TRUNCATE`/
+  `DROP` accept `ON CLUSTER` after the table name (before `SYNC` for `DROP`), `RENAME`/`EXCHANGE` at
+  the end. The coordinator resolves the declared cluster from live topology (`36 unknown_cluster`
+  before any queue write or shard contact), records one durable task plus one entry per target
+  (`ClusterOp::CreateDistributedDdl`), sends one `MSG_DISTRIBUTED_DDL = 45` frame per target over the
+  internode fabric, and records `queued → active → finished|failed` per entry
+  (`ClusterOp::UpdateDistributedDdlShard`). A replicated declaration targets every ready replica of
+  every shard, anything else the first ready replica per shard, with `{shard}`/`{replica}` expanded
+  per target; a shard with no ready replica still gets one failed row. A shard applies the fragment
+  through its ordinary DDL executor and journals the task id in `ddl/applied.jsonl` (fsync on the
+  blocking seam), so a replay is a no-op and survives restart; `apply_local` clears `on_cluster` so a
+  shard never re-fans out, and rebinds a `RENAME`/`EXCHANGE` source id to its own descriptor (a
+  `table_id` is per-node, the coordinator's is foreign on a shard). An unreachable shard is `159
+  name=distributed_ddl_failed` with an honest failed row. Gate 9/9._
+- [X] T189 [W4] `system.replicas`/`system.replication_queue`/`system.distributed_ddl_queue`/
   `system.clusters` from live state, filtered per session namespace on every row (FR-CH-231/234/268);
   a cross-tenant row resolves to nothing or `497`, never a redacted-but-present row. Scope:
   FR-CH-210/211/217. Gate `ch_cluster_system.rs`
-- [ ] T190 [W4] Distributed/replication admission and accounting once per node, no double billing;
+  _Note (2026-12-07): all four tables are built from the live control-plane cluster state, the
+  replication group/queue and the durable DDL task log, not fixtures. Exact column names and types
+  are asserted for all four. `system.clusters` is cluster-scoped shared metadata (hosts/shards, no
+  tenant object name) and is identical for two tenants; `system.replicas`, `system.replication_queue`
+  and `system.distributed_ddl_queue` are table-scoped and filtered by the session namespace, so a
+  tenant that owns nothing sees no row at all (never redacted-but-present), and a cross-tenant
+  `system.tables` name resolves to nothing. `system.zookeeper` stays a named `48`. Gate 4/4._
+- [X] T190 [W4] Distributed/replication admission and accounting once per node, no double billing;
   backpressure so one slow shard cannot exhaust the coordinator. Scope: FR-CH-137/138/153. Gate
   `ch_cluster_accounting.rs`
-- [ ] T191 [W4] Wave close: gate twice, advance
+  _Note (2026-12-07): only the coordinator's `is_initial_query = 1` row is billable and it already
+  carries the merged shard counters; every shard fragment runs with `initial_query = Some(false)`
+  and is logged as `distributed fragment` detail, so the same rows are never charged twice. The new
+  `spacestorage_distributed_max_in_flight_shards` (default 8, validated `1..=1024`) makes the
+  coordinator acquire one semaphore permit per fragment in order and hold it for the whole request,
+  so a paused shard blocks only the next fragment while the same node keeps answering other
+  statements; a cancelled statement releases its permit and its `AdmissionController` slot
+  (`in_flight()` is the test-visible accounting gate). A full node budget is `202
+  TOO_MANY_SIMULTANEOUS_QUERIES`, a result over `spacestorage_max_result_rows` is `241
+  MEMORY_LIMIT_EXCEEDED`, and a per-shard overrun is `159 name=shard_timeout` with a cancel frame to
+  the stuck shard. Replication transfer is engine-internal: no initial row is created for a pull and
+  a caught-up replica holds the identical part set. **Found and fixed** a missing `validate` arm for
+  the new setting (`clickhouse_settings.rs`), which had failed the documented-defaults round trip.
+  Gate 6/6._
+- [X] T191 [W4] Wave close: gate twice, advance
   `specs/025-clickhouse-analytics/artifacts/feature-matrix.{json,md}`, record limitations in
   `docs/milestones/009-full-product.md`; assert no Keeper/ZooKeeper client is linked or contacted
+  _Note (2026-12-07): `cargo test -p spacestorage-conformance --features ch-cluster` 678 passed /
+  0 failed twice, default 497/0, `bash scripts/check-w1-gate.sh` OK (w1, 496/0), and
+  `ch-matrix --check` clean (386 rows, md/json parity). Matrix: 40 of 47 W4 rows advanced to
+  `INTEGRATION TESTED`, each naming its real gate binary/test; 7 deliberately kept at
+  `INVESTIGATED` with the reason on the row — `CH-SQL-016`/`CH-DIST-007` (`GLOBAL` parses and a
+  single-node GLOBAL join is tested, but no shard-aware right-side broadcast exists; `Join` is
+  outside the distributed union/aggregate split and refuses `48 distributed_merge`),
+  `CH-STORAGE-032` (parser/sema accept `FETCH PARTITION`, only the same-store
+  copy executes), `CH-REPL-007` (no insert deduplication identity; idempotency is by part identity),
+  `CH-DIST-017` (cancel stops the shard; no gate asserts remote resource release), `CH-SEC-007` (no
+  statement-wide `ON CLUSTER` privilege gate), `CH-REPL-014` (depth/retries live in
+  `system.replication_queue`; no metrics surface is exported). `T144` closed on the cross-node leg.
+  Limitations recorded in `docs/milestones/009-full-product.md`: in-process `ClusterLab` over real
+  internode frames rather than multi-process `spacestoraged`, tick-driven replication with no
+  background scheduler, quorum satisfied by the single local replica for non-replicated tables,
+  `system.replicas` at the documented live fields rather than full column parity, `insert_quorum`
+  only on the `Distributed` insert path, and no Keeper/ZooKeeper client (`system.zookeeper` is a
+  named `48`; `grep -rn zookeeper crates/ --include=*.rs` shows only refusal/`system` strings and
+  `Cargo.toml`/`Cargo.lock` carry no ZooKeeper crate). Claim narrowed to the `ch-cluster` profile;
+  no row above `INTEGRATION TESTED`._
 
 ---
 
@@ -1023,42 +1393,62 @@ remaining `system.*`; skipping indexes and projections only once the read path c
 **Gate**: `cargo test -p spacestorage-conformance --features ch-surface`, twice.
 *Decompose to file granularity when the W4 gate is green.*
 
-- [ ] T192 [W5] `VIEW` stored query expanding through the planner with a declared and enforced
+- [X] T192 [W5] `VIEW` stored query expanding through the planner with a declared and enforced
   definer/invoker model. Scope: FR-CH-102/155. Gate `ch_surface_view.rs`
-- [ ] T193 [W5] `MATERIALIZED VIEW` insert trigger through the shared planner and durability path;
+- [X] T193 [W5] `MATERIALIZED VIEW` insert trigger through the shared planner and durability path;
   a failed trigger fails the source insert atomically; target writes idempotent per source block.
   Scope: FR-CH-156/158. Gate `ch_surface_mv_trigger.rs`; seam re-run
-- [ ] T194 [W5] Refreshable materialized view on a durable schedule with admission, accounting,
+- [X] T194 [W5] Refreshable materialized view on a durable schedule with admission, accounting,
   visible status and no overlapping refresh; the refresh job reuses the one bounded scheduler and
   admission from T082 — no new thread pool. Scope: FR-CH-157. Gate `ch_surface_mv_refresh.rs`
-- [ ] T195 [W5] `DICTIONARY` object: source/layout/key/attributes/lifetime validated at DDL;
+- [X] T195 [W5] `DICTIONARY` object: source/layout/key/attributes/lifetime validated at DDL;
   unsupported sources and layouts refused by name; no silent layout substitution. Scope:
   FR-CH-159/160/161. Gate `ch_surface_dictionary_ddl.rs`
-- [ ] T196 [W5] `dictGet`/`dictHas` with real data, correct defaults and hierarchy semantics; access
+- [X] T196 [W5] `dictGet`/`dictHas` with real data, correct defaults and hierarchy semantics; access
   authorized per dictionary/tenant (`497`). Scope: FR-CH-162/164/181. Gate
   `ch_surface_dictget.rs`
-- [ ] T197 [W5] Dictionary refresh durable/atomic, last success/error in `system.dictionaries`, no
+- [X] T197 [W5] Dictionary refresh durable/atomic, last success/error in `system.dictionaries`, no
   stale-as-fresh serving. Scope: FR-CH-163/218. Gate `ch_surface_dict_refresh.rs`
-- [ ] T198 [W5] Remaining `system.*`: `settings`, `functions`, `metrics`, `events`,
+- [X] T198 [W5] Remaining `system.*`: `settings`, `functions`, `metrics`, `events`,
   `asynchronous_metrics`, `databases`, `parts_columns`, `data_skipping_indices`, `dictionaries`,
   filtered per session namespace on every row (FR-CH-231/234/268); a cross-tenant row resolves to
   nothing or `497`. Scope: FR-CH-206/215/216/219/220/221. Gate `ch_surface_system.rs`
-- [ ] T199 [W5] Data-skipping indexes (`minmax`, `set`, `bloom_filter`, `tokenbf_v1`,
+- [X] T199 [W5] Data-skipping indexes (`minmax`, `set`, `bloom_filter`, `tokenbf_v1`,
   `ngrambf_v1`) stored as part metadata and **consulted**; `CREATE INDEX` refuses any type the read
   path does not consult. Index builds are admitted per FR-CH-238, accounted per FR-CH-241, and
   reuse the one bounded scheduler and admission from T082 — no new thread pool (M4/M6). Scope:
   FR-CH-083. Gate `ch_surface_skipping.rs`; seams S5–S12
-- [ ] T200 [W5] Projections stored as real part data and selected by the optimizer; creation
+- [X] T200 [W5] Projections stored as real part data and selected by the optimizer; creation
   refused until consulted. Projection builds are admitted per FR-CH-238, accounted per FR-CH-241,
   and reuse the one bounded scheduler and admission from T082 — no new thread pool (M4/M6). Scope:
   FR-CH-084. Gate `ch_surface_projection.rs`
-- [ ] T201 [W5] View/dictionary lifecycle (`CREATE`/`ALTER`/`DROP`/`RENAME`) on the common catalog
+  Delivered (2026-12-08): normal projections are declared inline (`CREATE TABLE … PROJECTION`) and
+  by `ALTER … ADD PROJECTION`, validated against the table (plain selected columns; `ORDER BY` only
+  on selected columns); aggregate/expression/wildcard/foreign-`FROM`/duplicate bodies, a non-MergeTree
+  engine and `MODIFY`/`REMOVE PROJECTION` refuse as `48`/`36` naming the clause. `MATERIALIZE` writes
+  one real `CLP1` part `<base part>.<name>.proj` per live base part through
+  `write_part_with_specs` (fsync + rename + dir fsync) on the blocking pool under one admission
+  token; `CLEAR` deletes the parts and keeps the declaration; `DROP` removes both;
+  `system.projections` reports the real parts/rows/bytes per namespace; restart recovers declaration
+  and parts. The scan costs base and projection with the same granule-summary prune
+  (`ColumnarPrune.filter_ranges` for the projection, prefix `key_ranges` for the base) and reads the
+  projection only when its `ORDER BY` leaves fewer rows; the choice is in `EXPLAIN … projection:`
+  and in real read counters, and parts without a `.proj` (or a no-gain statement) fall back to the
+  base part. Gate: `a_projection_is_real_part_data_and_the_engine_reads_it`,
+  `system_projections_reports_real_state`, `projection_lifecycle_is_durable_across_restart`,
+  `a_part_without_a_projection_falls_back_to_the_base_part`,
+  `unsupported_projections_are_refused_by_name`.
+  Remainder: only normal projections; later inserts and merged parts are not maintained
+  incrementally, so they read from the base until `MATERIALIZE PROJECTION` runs again; there is no
+  automatic materialization at `CREATE`/`ADD` time; aggregate/expression projections are still
+  refused rather than stored.
+- [X] T201 [W5] View/dictionary lifecycle (`CREATE`/`ALTER`/`DROP`/`RENAME`) on the common catalog
   and durability path, dependencies handled or refused. Scope: FR-CH-165/166. Gate
   `ch_surface_lifecycle.rs`
-- [ ] T202 [W5] `system.zookeeper` and every table with no backing state remains refused after the
+- [X] T202 [W5] `system.zookeeper` and every table with no backing state remains refused after the
   additions (no regression on the W1 refusal set). Scope: FR-CH-140/221. Gate
   `ch_surface_refusals.rs`
-- [ ] T203 [W5] Wave close: gate twice, advance
+- [X] T203 [W5] Wave close: gate twice, advance
   `specs/025-clickhouse-analytics/artifacts/feature-matrix.{json,md}`, record limitations in
   `docs/milestones/009-full-product.md`
 
@@ -1072,28 +1462,73 @@ state, and is absent rather than a placeholder when there is no backend.
 **Gate**: `cargo test -p spacestorage-conformance --features ch-ui`, twice.
 *Decompose to file granularity when the W5 gate is green.*
 
-- [ ] T204 [W6] Database/table/column inspection with real metadata and type details. Scope:
+- [X] T204 [W6] Database/table/column inspection with real metadata and type details. Scope:
   FR-CH-222. Gate `ch_ui_catalog.rs`
-- [ ] T205 [W6] SQL editor: highlighting, schema-aware completion, execution through the same
+  Done: `/v1/ch/catalog/{databases,tables,table}` read `system.databases|tables|columns` through
+  `execute_sql_async`; `ch_ui_catalog` 4 passed (real tenant databases/tables/columns, unknown table
+  named, database required, `/ui/ch` cluster-scope only).
+- [X] T205 [W6] SQL editor: highlighting, schema-aware completion, execution through the same
   handler/auth path. Scope: FR-CH-223. Gate `ch_ui_editor.rs`
-- [ ] T206 [W6] Query history, plan and profile for the current user/tenant under `14` authz.
+  Done: `/v1/ch/query` (single statement and multi-statement batch), `/v1/ch/explain` (plan) and
+  `/v1/ch/completion`; rows/plan are the engine's own output, completion reads real `system.*`
+  objects (bound 200); `ch_ui_editor` 7 passed (incl. engine `60`, cross-tenant `497`, reserved
+  `admin` login refused for a non-admin).
+- [X] T206 [W6] Query history, plan and profile for the current user/tenant under `14` authz.
   Scope: FR-CH-224. Gate `ch_ui_history.rs`
-- [ ] T207 [W6] Data browser paging/filtering/sorting/column selection through real SQL with bounded
+  Done: `/v1/ch/history` plus `/v1/ch/history/{id}` read the engine's `system.query_log` for the
+  caller's principal/tenant; bound 500/100; `ch_ui_history` 4 passed (caller-only rows, bound, unknown
+  entry, tenant `497`).
+- [X] T207 [W6] Data browser paging/filtering/sorting/column selection through real SQL with bounded
   page sizes; insert and export through the same admission/accounting path and a supported format.
   Scope: FR-CH-225/226. Gate `ch_ui_browse.rs`
-- [ ] T208 [W6] Parts, partitions and indexes inspectable with real state and authorized
+  Done: `/v1/ch/browse` (page), `/v1/ch/insert` and `/v1/ch/export` compose one bounded
+  `SELECT`/`INSERT` and export through the engine's `FormatKind` (csv/tsv/jsonl); bounds 1000/page
+  and 100000/export refused by name; `ch_ui_browse` 6 passed.
+- [X] T208 [W6] Parts, partitions and indexes inspectable with real state and authorized
   `DETACH`/`ATTACH`/`DROP`. Scope: FR-CH-227. Gate `ch_ui_parts.rs`
-- [ ] T209 [W6] Views and dictionaries inspectable and manageable. Scope: FR-CH-228. Gate
+  Done: `/v1/ch/parts` (partitions and part rows) and `/v1/ch/parts/action` read
+  `system.parts`/`system.data_skipping_indices` and run `ALTER TABLE … DETACH|ATTACH|DROP PARTITION ID`
+  through the same gate; indexes are inspect-only (no index DDL exists in the engine, so no action is
+  offered); `ch_ui_parts` 4 passed, including a `PARTITION BY` table outside `default` whose detach
+  survives a restart (the former `flush`-lookup limitation is fixed and proven by that case).
+- [X] T209 [W6] Views and dictionaries inspectable and manageable. Scope: FR-CH-228. Gate
   `ch_ui_views_dicts.rs`
-- [ ] T210 [W6] Cluster/replica health, merges/mutations/resource usage with live state and
+  Done: `/v1/ch/views` and `/v1/ch/dictionaries` read real `system.tables` /
+  `system.view_refreshes` / `system.dictionaries` (definition, status, element count);
+  `/v1/ch/objects/action` composes the documented `DROP VIEW` / `DROP DICTIONARY` /
+  `SYSTEM RELOAD DICTIONARY` and runs it through the same SQL gate (creation stays in the editor);
+  `ch_ui_views_dicts` 4 passed (live refresh schedule, live dictionary load, the documented
+  statements, named refusals including the engine's `60` for an absent object).
+- [X] T210 [W6] Cluster/replica health, merges/mutations/resource usage with live state and
   authorized cancellation; system tables/settings/permissions browsable and tenant-filtered.
   Scope: FR-CH-229/230/231/232. Gate `ch_ui_operations.rs`
-- [ ] T211 [W6] Parity gate: every UI action goes through the same authz/admission path as SQL; a
+  Done: `/v1/ch/operations/{cluster,activity,cancel}`, `/v1/ch/system` and `/v1/ch/permissions` read
+  real `system.*` rows on the caller's session; `ch_ui_operations` 5 passed (two-node replica lag,
+  failed part transfer and the durable `ON CLUSTER` row; real mutation plus an in-flight
+  `SELECT id FROM dist` cancelled by id after a tenant `403`, then a named `not_found`; activity and
+  system bounds `500`/`1000` refused by name; admin settings/permissions and a tenant's own `014`
+  session plus tenancy role bits). Also fixed the virtual-`system` authorization: `system.*` is
+  assembled from and filtered by the session namespace, so a tenant session reads its own filtered
+  system rows instead of a blanket `497` on the name `system`.
+- [X] T211 [W6] Parity gate: every UI action goes through the same authz/admission path as SQL; a
   panel with no backend is absent; cross-tenant UI access is `497`. Scope: FR-CH-233/235/236. Gate
   `ch_ui_authz.rs`
-- [ ] T212 [W6] Wave close: gate twice, advance
+  Done: `ch_ui_authz` 4 passed: the probe table equals `CH_UI_PATHS` (21 path/method pairs), every
+  route executes at least one real statement through the counting `ColumnarOps` (with the expected
+  `INSERT INTO`/`DETACH PARTITION ID`/`DROP VIEW`/`system.processes` fragment), a wrong method is
+  `405` with no SQL executed, every route answers a foreign namespace with `497`, and a node without
+  an engine mounts no console. The history gate now proves tenant/login isolation through the real
+  `system.query_log` filters (`ch_ui_history` 4 passed) rather than the blanket `497` the fixed
+  authorization bug had produced.
+- [X] T212 [W6] Wave close: gate twice, advance
   `specs/025-clickhouse-analytics/artifacts/feature-matrix.{json,md}`, record limitations in
   `docs/milestones/009-full-product.md`
+  Done: `cargo test -p spacestorage-conformance --features ch-ui` twice — 779 passed / 0 failed
+  (ch-ui on) and 497 passed / 0 failed (default feature set, ch-ui off); `bash
+  scripts/check-w1-gate.sh` OK (w1); `ch-matrix --check` clean at 386 rows. All 20 `CH-UI-*` rows
+  advanced to `INTEGRATION TESTED` with their gate binary in the notes; none above that rung. W6
+  limitations/deviations (panel home in the node, cancellation seam, no grant tables, the
+  virtual-`system` authorization fix, the `flush` database fix) are recorded in the milestone ledger.
 
 ---
 
@@ -1105,39 +1540,134 @@ compatibility sweep, and keep the pre-existing product green.
 **Gate**: `cargo test -p spacestorage-conformance --features ch-complete`, twice.
 *Decompose to file granularity when the W6 gate is green.*
 
-- [ ] T213 [W7] Full fault matrix across every wave's seams (S0–S14 plus W2 mutation/TTL, W3
+- [X] T213 [W7] Full fault matrix across every wave's seams (S0–S14 plus W2 mutation/TTL, W3
   composite blocks, W4 transfers, W5 dictionary refresh) with no acknowledged-data loss and no
   unrecoverable state. Scope: NFR-CH-001/006, FR-CH-270. Gate `ch_complete_faults.rs`
-- [ ] T214 [W7] Reproducible performance method and recorded result: workload, hardware, query set,
+  _Note (2026-12-08): 24 seams (S0–S17 kept, S18–S20 schema, S21 TTL, S22 transfer, S23
+  dictionary). Each case acknowledges rows, arms one seam and dies by a real `SIGKILL`; the parent
+  reopens the root. S5–S8 run on the composite table (`Array`/`Tuple`/`Map`/`Nullable`). S22
+  bootstraps a real `ControlPlane` + `ControlPlaneTopology` (two replicas in one shard) so the
+  source and receiver share the group `table_id`, transfers `0-1.part` (no collision with the
+  receiver's own `0-0.part`), crashes after the rename, and boot reaps the orphan while the
+  receiver keeps rows 100/101. S23 proves `system.dictionaries.element_count` reads the live
+  snapshot (5) after a crash before the durable status record. Verified: 19 passed (10 fault-matrix
+  tests incl. the 24-seam registry check, 8 shared support tests, 1 inert child entry point),
+  0 failed._
+- [X] T214 [W7] Reproducible performance method and recorded result: workload, hardware, query set,
   metrics, or an explicit statement of what was not measured. Scope: FR-CH-277, SC-CH-014,
   NFR-CH-012. Gate `ch_complete_perf.rs`
-- [ ] T215 [W7] Compatibility sweep: matrix classified implemented / partial-with-deviation /
+  _Note (2026-12-08): `ch_perf.rs` fixes a 36 000-row, 4-part, 8-granule dataset, six queries, an
+  FNV-1a fingerprint per query, engine read counters and `EXPECTED`;
+  `docs/clickhouse-performance.md` records the method, hardware line and results. Wall clock is a
+  labelled non-gating observation. The gate replays twice in separate roots and compares both runs
+  to `EXPECTED` and to the rendered document. Verified: 11 passed (3 `t214_*` plus 8 shared support
+  tests), 0 failed._
+- [X] T215 [W7] Compatibility sweep: matrix classified implemented / partial-with-deviation /
   unsupported / not-applicable, every deviation named, `015` final consistency check. Scope:
   FR-CH-272/276/279, SC-CH-012. Gate `ch_complete_matrix.rs`
-- [ ] T216 [W7] Stock-client gaps: native LZ4/ZSTD compression and the full Query frame, or a stated
+  _Note (2026-12-08): `ch_matrix.rs` classifies every row (`implemented` / `partial-with-deviation`
+  / `unsupported` / `not-applicable`), names each deviation (`EXCLUSION_MARKERS`), grades the `015`
+  MUST/MUST-NOT areas and records the one remaining debt (“Product-native dictionaries”), and
+  renders `artifacts/compatibility-report.md` deterministically: 267 implemented / 97 partial / 15
+  unsupported / 7 not-applicable. `ch-matrix --write-compatibility-report` regenerates it and
+  `--check` validates the report byte-for-byte. Verified: 6 passed, 0 failed._
+- [X] T216 [W7] Stock-client gaps: native LZ4/ZSTD compression and the full Query frame, or a stated
   refusal with the matrix row at the honest wave. Scope: FR-CH-198, CH-PROTO-007/008. Gate
   `ch_complete_native.rs`
-- [ ] T217 [W7] Cross-version upgrade: every durable artifact carries a version and refuses an
+  _Note (2026-12-08): resolved as a **stated refusal**, not a real LZ4/ZSTD codec. The native
+  handler refuses a non-zero `Query.compression` and non-empty Query settings with `48`; a full
+  stock-client `Query` frame is refused at `client_info` naming the byte offset (`62`), then the
+  connection closes because the frame is not a resync point, while the simplified frame and
+  pipelined `Ping` stay classified. Matrix rows CH-PROTO-007/008 stay `W7 / INVESTIGATED` with the
+  decision recorded. Verified: 5 passed, 0 failed._
+- [X] T217 [W7] Cross-version upgrade: every durable artifact carries a version and refuses an
   incompatible upgrade with a named error. Scope: FR-CH-253, NFR-CH-014. Gate
   `ch_complete_upgrade.rs`
-- [ ] T218 [W7] Backup/restore of analytical objects through the product mechanism or a documented
+  _Note (2026-12-08): `ColumnarError::FutureVersion { artifact, found, supported }` refuses
+  `48 incompatible_format_version`; the check covers the part header/footer, a WAL record, a
+  manifest, and a projection/skip-index sidecar. A future version refuses the table or statement by
+  name, while a tampered or lower version keeps the quarantine/repair path (it is not an upgrade).
+  Verified: 17 passed (9 upgrade cases plus 8 shared support tests), 0 failed._
+- [X] T218 [W7] Backup/restore of analytical objects through the product mechanism or a documented
   part-level export; an unrestorable backup is a failure. Scope: FR-CH-250. Gate
   `ch_complete_backup.rs`
-- [ ] T219 [W7] Health/readiness/degraded modes (read-only, replication paused, disk low), the
+  _Note (2026-12-09): `backup.rs` implements `CBAK` v1: header, one artifact per part/`.sidx` with
+  size+CRC32, body CRC32, and a footer manifest (`CBKM`) carrying the descriptor and artifact
+  table, with the trailer written last; restore verifies everything into a staging dir and renames
+  whole, so a truncated/corrupt/incomplete/wrong-schema archive is refused by name
+  (`backup_truncated`/`backup_corrupt`/`backup_incomplete`/`backup_schema_mismatch`/
+  `backup_target_not_empty`) and leaves the target empty. A part carries its source `table_id` in
+  the footer and in the AEAD AAD, so restoring into a new table goes through
+  `part/rewrite.rs::rebind_part_identity`, which rewrites the header/footer id and re-seals every
+  encrypted block and the sealed `.sidx` under the same key (length-preserving) before the manifest
+  entry is rebuilt; without it boot recovery quarantined the restored part. The gate backs up a
+  table with an index, restores it into `dst`, and proves both the row set and a sidecar-driven
+  prune; a second case truncates/bit-flips the archive; a third restores an encrypted table with
+  the same key, refuses a no-cipher node (`48 part_encryption`, `1000 decryption_unavailable`), and
+  proves a wrong key is `decryption_failed` with no rows while the correct key still reads; a fourth
+  scans on-disk bytes and shows the sealed block payload and `.sidx` carry no row bytes (positive
+  control: the plain twin's block does) while pinning that the part's min/max metadata stays
+  cleartext. Verified: 12 passed (4 own + 8 shared support tests), 0 failed._
+- [X] T219 [W7] Health/readiness/degraded modes (read-only, replication paused, disk low), the
   authorized runbook hooks (drain, cancel all, pause merges/replication), and encryption-at-rest
   enablement with a wrong-key-fails-closed test (no plaintext fallback, no silent key rotation).
   Scope: FR-CH-089/254/255/258. Gate `ch_complete_operability.rs`
-- [ ] T220 [W7] Error-taxonomy and secrets sweep: every surface maps to a code, no secret in
+  _Note (2026-12-09): `operability.rs` adds `DegradedMode::{ReadOnly, ReplicationPaused, DiskLow}`
+  with `set_degraded`/`degraded_modes`, a `NodeHealth` row set (state, reasons, encrypted tables)
+  surfaced through the system tables, a bounded in-memory `AuditLog` with closed fields, and a
+  `RunbookAuthorization` that only `authorize_runbook(principal)` for an operator mints (an intruder
+  is `497 ACCESS_DENIED`); each hook takes the minted authorization and audits an allow record:
+  `drain` flushes the live memtable into parts, `pause_merges` really stops `merge_once` and sets
+  `MergesPaused`, `pause_replication` is a mode that keeps readiness true, and `cancel_all` returns
+  a real count (0 when idle) instead of an error. Writes refuse
+  `164 READONLY` and `243 NOT_ENOUGH_SPACE` before acknowledging. Encryption is enabled through
+  `SETTINGS SPACESTORAGE_ENCRYPTED = 1` on the existing `SharedPartCipher` seam (AES-256-GCM per
+  block, AAD `table_id ‖ len(part_name) ‖ part_name ‖ granule ‖ column`, `FLAG_ENCRYPTED`, sealed
+  `.sidx`); a missing cipher refuses the definition `48 part_encryption` and a keyless read
+  `1000 decryption_unavailable`, a wrong key is `decryption_failed` with no plaintext and no silent
+  rotation, and the correct key still reads. Sealed unit boundary (blocks + sidecar, not the
+  cleartext min/max/key-index metadata) is pinned by `ch_complete_backup`. Verified: 11 passed
+  (3 own + 8 shared support tests), 0 failed._
+- [X] T220 [W7] Error-taxonomy and secrets sweep: every surface maps to a code, no secret in
   `system.*`/logs/plans/errors, audit events for DDL/grants/refusals/dictionary access. Scope:
   FR-CH-246/247/257/260–268. Gate `ch_complete_errors.rs`
-- [ ] T221 [W7] Known-limitations closure and final ledger: every wave's limitations resolved or
+  _Note (2026-12-09): the gate drives the executed path, not the constructors: a read-only insert is
+  `164 READONLY`, disk-low is `243 NOT_ENOUGH_SPACE`, an unauthorized runbook is `497 ACCESS_DENIED`,
+  an encrypted definition without a cipher is `48 part_encryption`, a keyless read is `1000
+  decryption_unavailable`, and each refusal names only its object (`default.t`), never row values.
+  `logs::redact_query_text` scrubs credential values before a statement reaches `system.query_log`
+  and `system.processes` while the executed plan and the error path stay untouched; the audit log
+  records DDL allow/deny, refusals and dictionary reads with `time/principal/action/object/decision`
+  and no SQL text or values. Grant events are not claimed: `system.grants/users/roles` are not built
+  and stay `48` (recorded as a residual). Verified: 12 passed (4 own + 8 shared support tests),
+  0 failed._
+- [X] T221 [W7] Known-limitations closure and final ledger: every wave's limitations resolved or
   recorded; `docs/milestones/009-full-product.md` and the context graph updated with `ch-complete`
   status. Scope: FR-CH-278. Gate `ch_complete_gate.rs`
-- [ ] T222 [W7] Final gate twice: `ch-complete` green and the pre-existing `017`–`024` + first binary
+  _Note (2026-12-09): `docs/milestones/009-full-product.md` gained a W7 section (surfaces,
+  deviations, residuals) and `docs/agent-context-graph.{md,json}` records the W7 wave and its four
+  gate binaries. Every W7 row in `feature-matrix.json` carries either a `ch_complete_*` gate or a
+  named boundary, and the residuals that survive the wave are stated with their scope: stock-client
+  LZ4/ZSTD stays a refusal (`CH-PROTO-007/008` at `W7 / INVESTIGATED`), projections stay
+  refusal-only, `system.grants/users/roles` are not built, the audit log is in-memory and bounded,
+  backup scope is one analytical table with keys never stored, the part's min/max/key-index metadata
+  is not sealed (only block payloads and the sidecar are), and `T235` remains a deferred crash
+  matrix. The gate proves the ledger records `ch-complete` and the four binaries, the graph names
+  them, `CH-OPS-018` stays `NOT INVESTIGATED`, and no W7 row was silently dropped. Verified: 4
+  passed, 0 failed._
+- [X] T222 [W7] Final gate twice: `ch-complete` green and the pre-existing `017`–`024` + first binary
   + `handlers_absent` green with `ch-*` off; advance
   `specs/025-clickhouse-analytics/artifacts/feature-matrix.{json,md}`, update
   `docs/milestones/009-full-product.md`; `CHANGELOG.md`/commit message drafted by the main agent,
   not by these tasks
+  _Note (2026-12-09): `ch-complete` ran twice with the final tree — 2476 passed / 0 failed each run
+  (234 test binaries green) — and `cargo test --workspace` stayed green with the clickhouse features
+  off (2713 passed / 0 failed / 1 ignored); `bash scripts/check-w1-gate.sh` is OK (w1) and `ch-matrix --check` reports 386 rows classified
+  with md/json/report parity. Ten W7 rows advanced to `INTEGRATION TESTED` (`CH-STORAGE-028`,
+  `CH-SEC-017`, `CH-OPS-003/008/010/011/015/016/017/019`), the two compression rows stayed
+  `INVESTIGATED`, and the compatibility report renders 277 implemented / 90
+  partial-with-deviation / 12 unsupported / 7 not-applicable over 386 rows. `CHANGELOG.md` and the
+  commit message are left to the main agent, as the task text requires._
 
 ---
 
@@ -1557,7 +2087,7 @@ W2–W7 task (`T143`+) are not repeated.
   for an unknown value and `159` for an unmeetable level, and extend the
   `crates/handler-clickhouse/src/http.rs:856` test. (`contradicts`)
 
-- [ ] T235 Run the crash matrix against the real `spacestoraged` child. `T069`
+- [X] T235 Run the crash matrix against the real `spacestoraged` child. `T069`
   (`tasks.md:468-469`) says "spawning a child `spacestoraged`", but
   `crates/conformance/tests/ch_core_durability.rs:237-246` spawns `std::env::current_exe()` with
   `--exact durability_child_process` — the test binary, which opens `ColumnarEngine` in-process and
@@ -1569,10 +2099,61 @@ W2–W7 task (`T143`+) are not repeated.
   with a temp root and the same seams (locate it through `CARGO_BIN_EXE_<name>` in the daemon's own
   test crate, or `CARGO_TARGET_DIR`), or record the substitution and the residual coverage in the
   ledger. (`partial`)
-  _Recorded (2026-12-04): the substitution is explicit in
-  `docs/milestones/009-full-product.md` → Deferred. The matrix still crashes the test
-  binary, not `spacestoraged`; daemon boot/recovery-before-ready remains residual
-  coverage and is not claimed. No `[X]` is claimed for the real-child variant._
+  _Recorded (2026-12-09): the shipped binary now runs the matrix for every seam it can
+  reach. `crates/spacestoraged/tests/ch_real_daemon_crash.rs` (19 tests) spawns
+  `CARGO_BIN_EXE_spacestoraged --config <temp>/case.conf`, so the daemon's own config
+  validation, membership bootstrap, control plane, port binds, recovery and
+  admin-http/ClickHouse handler wiring are all in the loop. Each case acknowledges rows
+  over the ClickHouse HTTP port (the `014` bootstrap principal `demo`/`demo`), arms one
+  seam with `SPACESTORAGE_TEST_FAILPOINT_ARM` (a path: the seam stays inert until it
+  exists) and `SPACESTORAGE_TEST_FAILPOINT_CRASH` (the first hit `SIGKILL`s the daemon
+  inside the seam — the out-of-process equivalent of the child calling `kill -9` at the
+  same point), then restarts the daemon and waits for `GET /v1/health/ready` before
+  reading. Covered through the daemon: S0–S8 (WAL append, part write, manifest
+  rename/swap on the insert's synchronous flush), S13/S14 (DDL), S15–S17 (mutation) and
+  — since the second pass below — S9–S12 (the scheduler's own merge).
+  Recovery-before-ready is asserted twice: from the daemon's own log
+  (`columnar recovery complete` before `entrypoint bound` before `node ready`) and from
+  the `014`-store refusal (`403`/`516` without credentials), which the in-process
+  `with_demo` harness never produces. `T069`'s 18-seam in-process matrix is untouched
+  and green.
+  _Residual recorded by the first pass (now closed, see the closing note below): the shipped
+  daemon starts `T082`'s scheduler (`T266`), so S9–S12 were reachable but not armed from the
+  real child; merge fault coverage stayed library-level (`ch_core_durability` `seam_s9`–`s12`,
+  `ch_complete_faults` `s9_to_s12_merge_keeps_acknowledged_rows`)._
+  _Closed (2026-12-09, second pass): the merge legs are in the same real-child binary, so
+  all 18 `S0`–`S17` seams are now armed through the delivered daemon._ `ch_real_daemon_crash.rs` boots the shipped binary with
+  `clickhouse.merge_interval 15000ms` (wide enough that no scheduler tick runs while the
+  parent is inserting), acknowledges four single-row `INSERT`s over the ClickHouse HTTP port
+  — the documented policy's `max_parts_per_level = 4`, so exactly one merge job — and asserts
+  `system.parts` holds those four level-0 parts. Only then does it create the
+  `SPACESTORAGE_TEST_FAILPOINT_ARM` file, with exactly one seam named
+  (`S9_MERGE_OUTPUT_WRITE`, `S10_MERGE_FSYNC_BEFORE_COMMIT`,
+  `S11_AFTER_COMMIT_BEFORE_PUBLISH` or `S12_AFTER_PUBLISH_BEFORE_INPUT_DELETE`) and
+  `SPACESTORAGE_TEST_FAILPOINT_CRASH=1`. S9–S12 execute only in `merge.rs`/`merge_once_in`,
+  which only `scheduler_cycle` calls, so the `SIGKILL` lands inside a product merge on the
+  **next tick** — no wire statement drives it. Each case asserts
+  `ExitStatusExt::signal() == Some(9)` after `wait_for_sigkill` (a real SIGKILL, not the
+  `Cancelled` error the seams return without the crash flag), restarts the same binary on the
+  same root with the seam variables removed, waits for `GET /v1/health/ready`, asserts the
+  boot order from the daemon log (`columnar recovery complete` → `entrypoint bound` →
+  `node ready`), and reads over ClickHouse HTTP: every acknowledged row exactly once, no
+  invented row, and the live `system.parts` rows summing to exactly four — the merged output
+  or the four inputs, never both, which is the torn-part-set assertion. `S12` adds the
+  ranked property: the live part is the level-1 output (all four rows) and the four level-0
+  input files are gone from disk, because boot reaps unreferenced parts with a zero grace —
+  had the crash deleted an input before publishing, the row assertion would have failed.
+  `S11` is proven the same way, not by commit replay: `boot_table` keeps the still-live input
+  generation (no boot path consumes `ReplayOutcome::pending_merges`), the unpublished output
+  is reaped as an orphan, and the rows stay exactly once — so the matrix asserts the data
+  invariant the seam protects, not that recovery publishes the commit.
+  The registry guard now positively requires `merge_case("<seam>")` for S9–S12 and
+  `crash_case("<seam>")` for the other 14, so the coverage claim cannot rot back into a
+  comment. Verified: `cargo test -p spacestoraged --features clickhouse,ch-failpoints --test
+  ch_real_daemon_crash` 19 passed / 0 failed on four consecutive runs (83.18 s, 83.19 s,
+  83.66 s, 83.52 s); `ch_complete_faults` 19 / 0; `ch_core_durability` 20 / 0;
+  `check-w1-gate.sh` OK (w1). Remainder: none for S0–S17; `S18`–`S23` belong to
+  `T171`/`T213` and keep their own seams._
 
 **Observation (no task, no ID)**: the W1 gate is green over all of `T229`–`T234` because each gap is
 either untested at the wire (`T231` asserts the internal code, `T232`/`T234` have no test at all) or
@@ -1872,3 +2453,204 @@ the new default-build guard is outside the documented W1 gate and its contract. 
   `crates/conformance/tests/ch_core_gate.rs:279-292`, and list the binary in §3.3 (and §4 if the
   command becomes normative), so the routine W1 gate actually executes the regression `T254`
   introduced. Keep the existing `GATE-COMMAND` list green. (`partial`)
+
+## Phase 38: Convergence
+
+**Purpose**: tenth audit, over the **claimed-done W2 surface** (Phase 22, `T143`–`T159`) against
+FR-CH-007…012, 016…019, 021, 023, 029–033, 037, 080–085, 092–100, 103, 105, 107–123,
+179, 201, 212–214, 240–242, 244, 249, 256, the W2 clauses of `plan.md`, and the code as it
+stands. Seven gaps stand: two statements are still refused while their matrix rows and task text
+read as done, the mutation durability seam the spec calls an independent test has no fault
+evidence, and three `system.*`/setting surfaces document a shape the code does not have.
+`T143`/`T151` (W3 `T166`), `T144` (W3 `T168`/W4), `T235`, and W3–W7 (`T160`+) remain tracked
+elsewhere and are not re-filed.
+
+- [X] T257 Implement `TRUNCATE TABLE` end to end, per FR-CH-016 / SC-CH-002 / `plan.md` Risk #5
+  (`missing`). `TRUNCATE` does not exist anywhere in `crates/chsql/src`: no keyword arm in
+  `crates/chsql/src/parser/stmt.rs`, no `StatementKind` variant in `crates/chsql/src/ast.rs`, no
+  executor path, and `crates/conformance/tests/ch_w0_refusals.rs:22-24` still *asserts* the
+  refusal (`"TRUNCATE TABLE t"` → `NOT_IMPLEMENTED`). Yet `T158a`'s DDL task lists only `DROP`,
+  `RENAME`, `EXCHANGE`, and `MOVE PARTITION`, the matrix row `CH-SQL-046` (W2, `INVESTIGATED`,
+  notes “Split from CH-SQL-036”) reads as scheduled work that never landed, and FR-CH-016
+  requires truncate to be catalog-atomic and to interact with in-flight merges, mutations, and
+  readers.
+  Add `TRUNCATE TABLE [IF EXISTS] <table>`, lowered onto the same durable manifest swap `DROP
+  TABLE` uses (`crates/query/src/catalog_exec.rs:220-224`): one generation that publishes zero
+  parts plus a catalog/tombstone record, in-flight merges and mutations cancelled or retargeted
+  atomically (`crates/columnar/src/engine.rs`, `crates/columnar/src/mutation.rs`), the table left
+  live and empty, and `part_log` rows for the removed parts. Delete the `TRUNCATE` case from
+  `ch_w0_refusals.rs`, add truncate-under-concurrent-merge/mutation and truncate-then-restart
+  tests to `crates/conformance/tests/ch_analytics_ddl_atomic.rs`, and advance `CH-SQL-046` to
+  `INTEGRATION TESTED` only with those test names in its note. (`missing`)
+
+- [X] T258 Fault-test the mutation durability seam the W2 checkpoint already claims, per
+  SC-CH-002 / FR-CH-080/081 / US2 independent test (`spec.md:109,115`) (`partial`).
+  `crates/columnar/src/mutation.rs` contains no `failpoint::hit` call at all, and every declared
+  site in `crates/columnar/src/failpoint.rs:14-40` belongs to insert, flush, merge, or DDL —
+  `ch_core_durability.rs:438-452` kills a child process at S0–S14 only. The mutation test binary
+  (`crates/conformance/tests/ch_analytics_mutations.rs:61`) restarts the engine *after* the
+  mutation completed and then asserts no double application; it never kills mid-mutation. So
+  `T155`'s “seams S9–S12 reused” and Phase 22's “mutation seams are fault-tested” are both
+  false, while `spec.md:109` names “during mutation” as required fault-injection coverage. Add
+  mutation
+  seams (before the part-completion record, after it but before the manifest publish, after
+  publish but before the input delete), abort the child at each in
+  `crates/conformance/tests/ch_core_durability.rs`, and assert exactly-once application of a
+  non-idempotent expression (`UPDATE v = v + 1`), one `system.mutations` row with
+  `is_done = 1`, and a recovered `parts_to_do = 0` at every seam. Record the new site constants
+  next to S0–S14 and cite them in `docs/milestones/009-full-product.md`. (`partial`)
+
+- [X] T259 Implement `ALTER TABLE … DROP PARTITION`, per FR-CH-085 (`missing`). FR-CH-085 names
+  `DROP` in the required partition-operation set, but `AlterCommand`
+  (`crates/chsql/src/ast.rs:240-289`) has `Update`, `Delete`, `MaterializeTtl`, `MovePartition`,
+  `DetachPartition`, `AttachPartition`, `ReplacePartition`, and `FetchPartition` only, and
+  `parse_alter` (`crates/chsql/src/parser/stmt.rs:655-810`) has no `DROP` arm, so the statement
+  falls through to the `NOT_IMPLEMENTED` tail. `crates/conformance/tests/ch_analytics_partitions.rs`
+  covers detach/attach/move/replace/fetch and no drop. The gap is hidden by `CH-SQL-035`, whose
+  row is `INTEGRATION TESTED` with a note enumerating only “DETACH/ATTACH/MOVE/REPLACE/FETCH”.
+  Add `AlterCommand::DropPartition`, drop the matching parts from the live manifest in one durable
+  generation, record `part_log` `RemovePart` rows, and pick and document one missing-partition
+  behaviour (no-op or named error) with a test. Extend `ch_analytics_partitions.rs` with
+  drop-then-restart, drop-one-of-two-partitions, and drop-under-reader tests, then correct the
+  `CH-SQL-035` note and keep its rung justified by the new test names. (`missing`)
+
+- [X] T260 Align `system.part_log.event_type` with ClickHouse and log mutation events, per
+  FR-CH-214 / NFR-CH-009 (`contradicts`). `crates/columnar/src/logs.rs:43-46` declares
+  `PART_TYPE_NEW = 1`, `PART_TYPE_MERGE = 2`, `PART_TYPE_REMOVE = 3` under the comment “matching
+  ClickHouse's enum ordinals”, but ClickHouse's documented enum is `NewPart=1, MergeParts=2,
+  DownloadPart=3, RemovePart=4, MutatePart=5, MovePart=6, MergePartsStart=7, MutatePartStart=8`
+  (`system.part_log` docs, verified 2026-12-06), so a part removal is reported as `3`
+  (`DownloadPart`) and no mutation event exists. `crates/columnar/src/engine.rs:1291,1464,1503`
+  record only new/merge/removed, the mutation path records nothing, and `system.rs:158-171`
+  exposes `event_type` as plain `Uint8`, so names never render. Fix the constants, add
+  `MutatePart` rows for mutation output and the matching input removal, surface `event_type` as
+  the declared `Enum8` (names on read) or document the deviation explicitly in
+  `docs/milestones/009-full-product.md`, and assert the ordinal table plus a mutation row in
+  `crates/conformance/tests/ch_analytics_system_logs.rs`. (`contradicts`)
+
+- [X] T261 Make `spacestorage_optimize_join_order` reachable from SQL and visible in
+  `system.settings`, per FR-CH-031 (`partial`). `crates/query/src/optimizer.rs:101` reads the
+  setting to disable cost-based join reorder, but `validate_settings`
+  (`crates/chsql/src/sema.rs:4659-4755`) accepts only `INDEX_GRANULARITY`, `TTL_TIMEZONE`,
+  `SPACESTORAGE_READ_CONSISTENCY`, `SELECT_SEQUENTIAL_CONSISTENCY`, and
+  `SPACESTORAGE_MAX_RESULT_ROWS`; any other name — including this one — is refused `36`.
+  `crates/query/src/clickhouse_settings.rs:55-74` documents only two names, so the switch is
+  absent from `system.settings` too. The only coverage injects the key straight into the map
+  (`crates/conformance/tests/ch_analytics_optimizer.rs:404,461`), which is why the SQL-level
+  switch was never caught. Accept `spacestorage_optimize_join_order` (`0`/`1`, unknown values
+  `36` per FR-CH-019) in `validate_settings` for non-DDL statements, add it to `DOCUMENTED`, and
+  drive `join_reorder_can_be_disabled` through `SET` / `SELECT … SETTINGS` instead of a hand-built
+  map. (`partial`)
+
+- [X] T262 Declare every enforced limit in `system.settings`, per FR-CH-256 / FR-CH-240 / matrix
+  `CH-OPS-009` (`partial`). FR-CH-256 requires memory, concurrency, part size, granule size, JSON
+  depth, dictionary size, and result size to be documented and visible, but `DOCUMENTED`
+  (`crates/query/src/clickhouse_settings.rs:55-74`) contains only `spacestorage_max_result_rows`
+  and `spacestorage_read_consistency`. Concurrency (`202`) and memory (`241`) refusals are real
+  (`crates/chsql/src/refusal.rs:31-41`, `crates/columnar/src/engine.rs:1950-1951`), yet neither
+  limit's value is readable, and `CH-OPS-009` sits at W2 `INVESTIGATED` with an empty note. Add a
+  `SettingSpec` for each limit the engine actually enforces, with the enforced default, type, and
+  range, read the enforced value from the same constant the admission/format/part paths use (no
+  second copy that can drift), and document any listed-but-unenforced limit either as a declared
+  deviation or as a real refusal. Extend `crates/conformance/tests/ch_analytics_settings.rs` to
+  assert each name/default/type and a value change that the enforcement path observes, then
+  advance `CH-OPS-009` and cite the test. (`partial`)
+
+- [X] T263 Push safe join predicates into a join input, per FR-CH-113 (`partial`). `push_predicates`
+  (`crates/query/src/optimizer.rs:376-430`) only rewrites `Filter` directly over `Scan`; it has no
+  join rule, so a `Filter(Join(...))` leaves every conjunct above the join even when it references
+  one input only and the join is inner. FR-CH-113 requires pushdown “across joins where
+  semantically safe” and explicitly requires the unsafe outer-join null-extension case to be
+  prevented, and no test covers either direction — `ch_analytics_optimizer.rs` has only
+  scan-level pushdown and join-order tests. Add a join-pushdown rule for conjuncts whose columns
+  all belong to one input of an inner join, keep them above the join for the null-extending side
+  of `LEFT`/`RIGHT`/`FULL`, and add one positive inner-join test (the scan's
+  `predicates` gains the conjunct) plus one negative outer-join test (the filter stays above) to
+  `crates/conformance/tests/ch_analytics_optimizer.rs`. (`partial`)
+
+## Phase 39: Convergence
+
+**Purpose**: eleventh audit, over the **claimed-done W2 surface** after Phase 38 (`T257`–`T263`),
+against FR-CH-085, FR-CH-263, NFR-CH-009, FR-CH-272/278, and the code as it stands. The Phase 38
+deltas are present and evidenced: `TRUNCATE TABLE` end to end, the S15–S17 mutation fault seams,
+`DROP PARTITION`, the ClickHouse `part_log` ordinals with `MutatePart` rows, the SQL-reachable
+join-order setting, the enforced limits in `system.settings`, and safe join pushdown. One reachable
+partition-DDL defect and one stale W2 evidence list remain. `T143`/`T151` (W3 `T166`), `T144`
+(W3 `T168`/W4), `T235`, and W3–W7 (`T160`+) remain tracked elsewhere and are not re-filed.
+
+- [X] T264 Refuse partition DDL on a table with no `PARTITION BY`, per FR-CH-085 / FR-CH-263 /
+  NFR-CH-009 (`contradicts`). `partition_id_of`
+  (`crates/columnar/src/partition_ops.rs:124-130`) maps `PartitionSpec::None` to the empty string,
+  `parts_of` (`:191-198`) then matches every live part, and neither the engine guard
+  (`:42-60`) nor `bind_alter_with` (`crates/chsql/src/sema.rs:2450-2768`) checks the partition key.
+  So `ALTER TABLE t DROP PARTITION 202601` on the ordinary W1 shape
+  `CREATE TABLE t (...) ENGINE = MergeTree() ORDER BY id` deletes every part file, publishes an
+  empty generation and answers `Ok`; `DETACH`/`MOVE`/`REPLACE`/`FETCH` share the same selector
+  resolution. ClickHouse refuses a partition operation when the table declares no partition
+  expression, so acting on the whole table is a silent downgrade with data loss. Refuse
+  `MOVE`/`DETACH`/`DROP`/`ATTACH`/`REPLACE`/`FETCH` with the named ClickHouse error class for a
+  missing partition expression before any manifest or file work, and add a test to
+  `crates/conformance/tests/ch_analytics_partitions.rs` that a non-partitioned table keeps every
+  row and part after each refused command. (`contradicts`)
+  _Note (2026-12-07): `partition_ops::require_partition_key` refuses `PartitionSpec::None`
+  `36 BAD_ARGUMENTS` (`partition_requires_key`) at both seams: `execute` before the flush and
+  `partition_id_of` before the `by_id` early return, whose `None` arm is now `unreachable!`.
+  `chsql::sema::bind_alter_with` refuses the same six commands and any `UPDATE … IN PARTITION` /
+  `DELETE … IN PARTITION` on a non-partitioned table before the command loop. Gate
+  `ch_analytics_partitions::partition_commands_on_a_non_partitioned_table_refuse_and_keep_every_part`
+  (12/12 in that binary): every command answers `36 name=BAD_ARGUMENTS` naming the table, and rows,
+  parts and both tables survive a restart unchanged._
+
+- [X] T265 Re-sync the W2 ledger with the matrix and the Phase 38 fault evidence, per FR-CH-272 /
+  FR-CH-278 and the spec status discipline (`partial`). `docs/milestones/009-full-product.md:134-139`
+  still lists `CH-SQL-046` and `CH-OPS-009` among the rows “left at `INVESTIGATED`” (both are
+  `INTEGRATION TESTED` in `artifacts/feature-matrix.json`), describes `CH-SEC-003/004` as
+  `INVESTIGATED` (they are `NOT INVESTIGATED`), and states that “W2 has no dedicated
+  fault-injection evidence” although `T258` added the S15–S17 mutation seams with real `kill -9`
+  coverage. Rewrite that bullet from the JSON and record the S15–S17 evidence, so the wave
+  documentation and the machine-readable tracker agree. (`partial`)
+  _Note (2026-12-07): the W2 bullet is now generated from the JSON: W2 advanced 78 of 108 rows,
+  the `INVESTIGATED` and `NOT INVESTIGATED` lists are exact (`CH-SQL-033/046` and `CH-OPS-009`
+  are `INTEGRATION TESTED`; `CH-SEC-003/004` are `NOT INVESTIGATED`), and a new bullet records
+  the `S15`–`S17` mutation seams with the exactly-once `UPDATE v = v + 1` evidence. The stale
+  `T143`/`T151`-stay-open and T144-deferred sentences were corrected to the W3/W4 outcome._
+
+## Phase 40: Convergence
+
+**Purpose**: fifth audit, static-only over W7 (`T213`–`T222`) plus the merge-policy claim that
+`T235`'s residual records without resolving. `T235` itself stays `[ ]` by design and is not
+re-filed; W0–W6 are converged.
+
+- [X] T266 **HIGH** — Wire the documented merge policy into the shipped process, per FR-CH-076 /
+  FR-CH-091 (`contradicts`). `crates/node/src/lifecycle.rs:292-311` (`open_columnar_at`, the only
+  production engine opener) calls `ColumnarEngine::open` and never `start_scheduler`, and no wire
+  statement reaches `ColumnarEngine::merge_once` (`crates/columnar/src/engine.rs:801`, `:2491`
+  have no caller outside `#[cfg(test)]` code), so the shipped daemon never merges, never applies
+  the level/part-count policy, and `system.merges` stays empty in the product. `T235`'s residual
+  explains the missing merge crash seams but not the FR hit. `feature-matrix.json` nevertheless
+  records `CH-STORAGE-010` (“Merge policy (levels/part count)”) as `INTEGRATION TESTED` with
+  `test: ch_core_insert`, and `crates/conformance/tests/ch_core_insert.rs` contains no merge call
+  or assertion, so the row's evidence does not exercise the claimed surface. Start and hold the
+  `T082` scheduler handle in the node lifecycle (drain/close it with the node, as `ch_surface_*`
+  does in-process) or implement `OPTIMIZE TABLE` as an explicit trigger; add a gate assertion that
+  a product-path insert of N parts produces a merge in `system.merges`; re-evidence or down-grade
+  `CH-STORAGE-010` accordingly and keep the `T235` S9–S12 rank wording consistent with the result.
+  _Note (2026-12-09): the merge policy now runs in the shipped process. `lifecycle::open_columnar`
+  starts `ColumnarEngine::start_scheduler` (the `T082` bounded task, the declared
+  `clickhouse.merge_interval`) after recovery and stores the handle in `Node::columnar_scheduler`;
+  `Node::run` calls `lifecycle::shutdown_columnar` on every exit path, so the scheduler is cancelled
+  between ticks and its in-flight merge is awaited (S9–S12 finish instead of being killed
+  mid-write). `engine::scheduler_cycle` was the second missing half: it flushed, ran TTL and
+  refreshed but never merged. It now runs at most one `merge_once_in` per table per tick (no new
+  thread pool, the same bounded task, admission and `ddl_lock`), and `merge_once` registers its job
+  in `system.merges` with a drop guard that removes the row on success, on `S10`–`S12` cancellation
+  and on any error. Gate
+  `ch_storage_merge_policy::product_insert_merges_under_the_node_scheduler`: `Node::boot`, the
+  production `open_columnar`, the node's registered `clickhouse-http` adapter on the node's own
+  engine slot, five INSERT statements through that handler, then `system.parts` shows a level-1
+  part and fewer than five active parts, `system.part_log` has MergeParts rows naming their inputs,
+  and all five acknowledged rows read back in order. With the scheduler cancelled the same test
+  fails on five unmerged level-0 parts, so the gate cannot pass without the product trigger.
+  `CH-STORAGE-010` keeps `INTEGRATION TESTED` and now names this test; the `S9`–`S12` real-child
+  crash seams remain outside `T235`'s matrix (see the updated residual there). `OPTIMIZE TABLE` was
+  not added: the scheduler is the documented trigger and the task made `OPTIMIZE` optional._

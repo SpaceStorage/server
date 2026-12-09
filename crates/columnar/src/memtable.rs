@@ -368,6 +368,15 @@ impl TableWriteGuard {
         self.state.lock().next_part_seq
     }
 
+    /// `025` W4 T185/T187: a transferred/merged part may carry a sequence a
+    /// local flush has not allocated yet. Raising the allocator here is what
+    /// keeps the next flush from reusing an immutable part name and overwriting
+    /// the bytes another replica published.
+    pub fn advance_part_seq(&self, next: u64) {
+        let mut state = self.state.lock();
+        state.next_part_seq = state.next_part_seq.max(next);
+    }
+
     /// The insert sequence: allocate under the guard, append **outside** it,
     /// then re-take the guard. The debug hook fires at the await boundary.
     pub async fn append_sequenced<F, Fut>(&self, append: F) -> Result<u64, ColumnarError>
@@ -419,6 +428,7 @@ mod tests {
                     column_id: 0,
                     domain: ValueDomain::Uint64,
                     plain,
+                    nulls: None,
                 },
             )]),
             min_ts: None,

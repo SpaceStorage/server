@@ -78,8 +78,10 @@ mod tests {
                     column_id: 0,
                     domain: ValueDomain::Uint64,
                     plain: encode_column(ValueDomain::Uint64, &values).unwrap(),
+                    nulls: None,
                 },
             )]),
+            column_codecs: vec![],
             min_ts: None,
             max_ts: None,
         };
@@ -110,6 +112,7 @@ mod tests {
         let snapshot = ReadSnapshot {
             manifest: Arc::new(manifest),
             dir: dir.path().to_path_buf(),
+            cipher: None,
         };
         let descriptor = ColumnarTableInfo {
             table_id: Uuid::from_u128(1),
@@ -124,6 +127,7 @@ mod tests {
                 nullable: false,
                 default: None,
                 comment: None,
+                codec: None,
             }],
             order_by: vec!["id".into()],
             primary_key: vec!["id".into()],
@@ -132,6 +136,7 @@ mod tests {
             index_granularity: 2,
             settings: BTreeMap::new(),
             create_query: String::new(),
+            sample_by: None,
             source: TableSource::User {
                 database: "db".into(),
                 table: "t".into(),
@@ -142,9 +147,12 @@ mod tests {
             partitions: Vec::new(),
             partition_pruned: false,
             key_ranges: Vec::new(),
+            skip_probes: Vec::new(),
+            filter_ranges: Vec::new(),
             projected_columns: vec![0],
             limit_hint: Some(2),
             read_columns: 1,
+            projection: None,
             source: TableSource::User {
                 database: "db".into(),
                 table: "t".into(),
@@ -157,6 +165,12 @@ mod tests {
             prune: &prune,
             cancel: &cancel,
             system: None,
+            sources: &[],
+            join_max_bytes: 0,
+            progress: None,
+            inline: None,
+            dictionaries: None,
+            settings: None,
         };
         let mut data = scan(&ctx, &[0], Some(2), &mut crate::exec::ResultBudget::unbounded()).unwrap();
         assert!(data.counters.granules_read < 3, "read all granules");

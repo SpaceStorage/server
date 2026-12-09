@@ -93,7 +93,7 @@ matrix [`specs/023-opensearch/artifacts/capability-matrix.json`](../specs/023-op
 (generate/verify with `cargo run -p spacestorage-search --bin os-capability-matrix -- --check`),
 ledger [`009-full-product`](milestones/009-full-product.md) Track 4.
 
-## ClickHouse analytics (025, W0/W1)
+## ClickHouse analytics (025, W0–W7)
 
 `025` adds a ClickHouse-compatible surface to the same process and the same type
 hierarchy. `handler-clickhouse` keeps only wire framing; the new front end lowers into
@@ -118,7 +118,8 @@ flowchart LR
 The `clickhouse` feature is a chain: `spacestoraged/clickhouse` →
 `node/clickhouse` → `handler-clickhouse/clickhouse` → optional `chsql` + `columnar`.
 Neither front end nor engine is linked in a default build, so the legacy classifier
-still answers; `ch-core` selects the W0/W1 core and `ch-analytics` the W2+ breadth.
+still answers; `ch-core` selects the W0/W1 core, `ch-analytics` the W2+ breadth,
+`ch-surface` the W5 surface and `ch-complete` the W7 hardening/compatibility merge gate.
 
 **One planner (invariant for every later wave).** `crates/query` stays the only planner
 and executor. `chsql` emits additive relational IR (`Project`, `Filter`, `Join`,
@@ -129,6 +130,26 @@ execution path, or a `system.*`/dictionary bypass (FR-CH-025–037, NFR-CH-011).
 
 W1 gate: `bash scripts/check-w1-gate.sh --full` (the literal §4 command set in
 `specs/025-clickhouse-analytics/contracts/conformance-profiles.md`).
+
+W7 gate: `cargo test -p spacestorage-conformance --features ch-complete`, run twice at the wave
+close, plus `check-w1-gate.sh`, `cargo test --workspace` and `ch-matrix --check`. Evidence lives in
+the gate binaries, not in prose:
+
+| Gate | Proves |
+|------|--------|
+| `ch_complete_faults.rs` | 24 crash seams (`S0`–`S23`) with no acknowledged-data loss |
+| `ch_complete_perf.rs` | reproducible method/result in [`clickhouse-performance.md`](clickhouse-performance.md) |
+| `ch_complete_matrix.rs` | compatibility classification + rendered report parity |
+| `ch_complete_native.rs` | native LZ4/ZSTD is a stated refusal (`CH-PROTO-007/008` stay `INVESTIGATED`) |
+| `ch_complete_upgrade.rs` | every durable artifact version refuses an incompatible upgrade by name |
+| `ch_complete_backup.rs` | `CBAK` v1 part+sidecar backup/verify/restore incl. wrong-key failure and new-table identity rebind |
+| `ch_complete_operability.rs` | degraded modes/health/runbook authorization, real scheduler pause, encryption at rest |
+| `ch_complete_errors.rs` | code+name taxonomy, credential redaction, DDL/refusal/dictionary audit |
+| `ch_complete_gate.rs` | ledger/context-graph/matrix agree; residuals keep their scope |
+
+Residual boundaries are recorded in the ledger's W7 section (`T235`, projections refusal-only,
+native compression refusal, no grant tables, in-memory audit, single-table backup, optional
+differential parity) — none of them is an unpaid slice.
 
 ## First-binary implement waves
 

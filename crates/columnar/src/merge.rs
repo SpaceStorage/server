@@ -22,10 +22,10 @@ use crate::error::ColumnarError;
 use crate::manifest::{ManifestFile, ManifestPart};
 use crate::part::reader::PartReader;
 use crate::part::writer::{
-    reorder_column, sort_order, write_part_with, PartWriteRequest, PartWriterConfig,
+    sort_order, write_part_with, write_part_with_specs, PartWriteRequest, PartWriterConfig,
 };
 use crate::part::PartMeta;
-use crate::plain::{decode_column, encode_column, BlockColumn};
+use crate::plain::{decode_column, decode_column_data, encode_column, encode_column_data, BlockColumn};
 
 // -- policy and planning ----------------------------------------------------
 
@@ -94,6 +94,34 @@ pub fn select_merge(parts: &[ManifestPart], policy: &MergePolicy) -> Option<Merg
     None
 }
 
+/// A merge the row policy would not schedule yet, but that a folding engine
+/// needs: a single level-0 part still has duplicate or cancelling rows to fold.
+/// Only one partition is compacted per call, so a forced merge never crosses a
+/// partition boundary.
+pub fn forced_engine_merge(parts: &[ManifestPart], engine: &str) -> Option<MergeJob> {
+    if !crate::semantics::folds_on_merge(engine) {
+        return None;
+    }
+    let mut by_partition: BTreeMap<String, Vec<ManifestPart>> = BTreeMap::new();
+    for part in parts.iter().filter(|part| part.level == 0) {
+        by_partition
+            .entry(part.partition_id.clone())
+            .or_default()
+            .push(part.clone());
+    }
+    let (partition, mut inputs) = by_partition.into_iter().next()?;
+    inputs.sort_by(|left, right| {
+        (left.seq, left.part_name.as_str()).cmp(&(right.seq, right.part_name.as_str()))
+    });
+    let output_seq = parts.iter().map(|part| part.seq).max().unwrap_or(0) + 1;
+    Some(MergeJob {
+        inputs,
+        output_level: 1,
+        output_seq,
+        output_partition: partition,
+    })
+}
+
 // -- merge execution --------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -107,9 +135,23 @@ pub struct MergeSpec {
     pub flushed_lsn: u64,
     pub index_granularity: u32,
     pub key_columns: Vec<u16>,
+    /// Engine name and arguments, so a merge folds rows with the same semantics
+    /// a `FINAL` read uses (`T157`).
+    pub engine: String,
+    pub engine_args: Vec<String>,
+    pub column_ordinals: BTreeMap<String, u16>,
     /// Domain for every ordinal, from the catalog descriptor.
     pub domains: Vec<ValueDomain>,
+    /// Declared codec chain per ordinal, from the catalog descriptor (`T174`).
+    pub column_codecs: Vec<Option<String>>,
     pub max_block_bytes: usize,
+    /// `025` W5 `T199`: the declaration the merge output rebuilds, so an index
+    /// survives compaction instead of silently disappearing.
+    pub skip_specs: Vec<crate::index::skip::SkipIndexSpec>,
+    /// `025` W7 `T219`: the table cipher. Inputs are opened with it and the
+    /// output is sealed with it, so a merge of an encrypted table never writes
+    /// a cleartext part.
+    pub cipher: Option<crate::part::crypto::SharedPartCipher>,
 }
 
 /// Read every input and write one sorted output part. Rows are preserved
@@ -119,7 +161,7 @@ pub fn merge_parts(
     output_path: &Path,
     spec: &MergeSpec,
     cancel: &CancellationToken,
-) -> Result<PartMeta, ColumnarError> {
+) -> Result<Option<PartMeta>, ColumnarError> {
     if cancel.is_cancelled() {
         return Err(ColumnarError::Cancelled);
     }
@@ -133,7 +175,7 @@ pub fn merge_parts(
         if cancel.is_cancelled() {
             return Err(ColumnarError::Cancelled);
         }
-        let reader = PartReader::open(path)?;
+        let reader = PartReader::open_with_cipher(path, spec.cipher.as_ref())?;
         let count = reader.column_count();
         if let Some(expected) = column_count {
             if count != expected {
@@ -148,7 +190,12 @@ pub fn merge_parts(
         let batches = reader.read_all(&spec.domains, None)?;
         for batch in batches {
             for column in batch.columns {
-                let values = decode_column(column.domain, &column.plain, batch.rows as usize)?;
+                let values = decode_column_data(
+                    &column.domain,
+                    &column.plain,
+                    column.nulls.as_deref(),
+                    batch.rows as usize,
+                )?;
                 decoded.entry(column.ordinal).or_default().extend(values);
             }
         }
@@ -170,16 +217,17 @@ pub fn merge_parts(
 
     let mut columns = BTreeMap::new();
     for (ordinal, values) in &decoded {
-        let domain = *spec.domains.get(*ordinal as usize).ok_or_else(|| {
+        let domain = spec.domains.get(*ordinal as usize).cloned().ok_or_else(|| {
             ColumnarError::bad_argument("merge_domains", format!("no domain for {ordinal}"))
         })?;
-        let plain = encode_column(domain, values)?;
+        let plain = encode_column_data(&domain, values)?;
         columns.insert(
             *ordinal,
             BlockColumn {
                 column_id: *ordinal,
-                domain,
-                plain,
+                domain: domain.clone(),
+                plain: plain.plain,
+                nulls: plain.nulls,
             },
         );
     }
@@ -188,15 +236,58 @@ pub fn merge_parts(
     if cancel.is_cancelled() {
         return Err(ColumnarError::Cancelled);
     }
+
+    // Reorder the decoded values once, then let the engine fold them. A merge
+    // and a `FINAL` read therefore apply exactly the same row semantics.
+    let mut data = crate::exec::DataSet::default();
+    for (ordinal, values) in &decoded {
+        let ordered: Vec<LiteralValue> = order
+            .iter()
+            .map(|row| values[*row as usize].clone())
+            .collect();
+        data.domains.insert(
+            *ordinal as usize,
+            spec.domains.get(*ordinal as usize).cloned().ok_or_else(|| {
+                ColumnarError::bad_argument("merge_domains", format!("no domain for {ordinal}"))
+            })?,
+        );
+        data.columns.insert(*ordinal, ordered);
+    }
+    data.rows = row_count as usize;
+    crate::semantics::finalize_rows(
+        &mut data,
+        &spec.engine,
+        &spec.engine_args,
+        &spec.key_columns,
+        &spec.domains,
+        &spec.column_ordinals,
+    )?;
+    if cancel.is_cancelled() {
+        return Err(ColumnarError::Cancelled);
+    }
+    // `SummingMergeTree` or `CollapsingMergeTree` may fold every row away. There
+    // is no part to write; the caller publishes the input removal instead.
+    if data.rows == 0 {
+        return Ok(None);
+    }
+
+    let final_rows: u32 = data
+        .rows
+        .try_into()
+        .map_err(|_| ColumnarError::bad_argument("merge_rows", "more than u32::MAX rows"))?;
     let mut sorted = BTreeMap::new();
-    for (ordinal, column) in &columns {
-        let plain = reorder_column(column.domain, &column.plain, row_count, &order)?;
+    for (ordinal, values) in &data.columns {
+        let domain = data.domains.get(&(*ordinal as usize)).cloned().ok_or_else(|| {
+            ColumnarError::bad_argument("merge_domains", format!("no domain for {ordinal}"))
+        })?;
+        let plain = encode_column_data(&domain, values)?;
         sorted.insert(
             *ordinal,
             BlockColumn {
                 column_id: *ordinal,
-                domain: column.domain,
-                plain,
+                domain: domain.clone(),
+                plain: plain.plain,
+                nulls: plain.nulls,
             },
         );
     }
@@ -211,19 +302,21 @@ pub fn merge_parts(
         flushed_lsn: spec.flushed_lsn,
         index_granularity: spec.index_granularity,
         key_columns: spec.key_columns.clone(),
-        row_count,
+        row_count: final_rows,
         columns: sorted,
+        column_codecs: spec.column_codecs.clone(),
         min_ts: None,
         max_ts: None,
     };
-    let config = PartWriterConfig::default_with_max_block_bytes(spec.max_block_bytes);
+    let mut config = PartWriterConfig::default_with_max_block_bytes(spec.max_block_bytes);
+    config.cipher = spec.cipher.clone();
     // S9: the merge output is about to be written; a crash leaves the inputs
     // and no output, so nothing is lost or duplicated.
     if crate::failpoint::hit(crate::failpoint::site::S9_MERGE_OUTPUT_WRITE) {
         return Err(ColumnarError::Cancelled);
     }
-    match write_part_with(output_path, &request, &config) {
-        Ok(meta) => Ok(meta),
+    match write_part_with_specs(output_path, &request, &config, &spec.skip_specs) {
+        Ok(meta) => Ok(Some(meta)),
         Err(error) => {
             // A cancel that raced the write must not leave a partial output.
             let _ = std::fs::remove_file(output_path.with_extension("part.tmp"));
@@ -240,7 +333,7 @@ pub async fn merge_parts_blocking(
     output: PathBuf,
     spec: MergeSpec,
     cancel: CancellationToken,
-) -> Result<PartMeta, ColumnarError> {
+) -> Result<Option<PartMeta>, ColumnarError> {
     offload(log, "merge", move || {
         merge_parts(&inputs, &output, &spec, &cancel)
     })
@@ -414,8 +507,14 @@ mod tests {
             flushed_lsn: 100,
             index_granularity: 2,
             key_columns: vec![0],
+            engine: "MergeTree".into(),
+            engine_args: Vec::new(),
+            column_ordinals: BTreeMap::from([("k".into(), 0u16), ("name".into(), 1u16)]),
             domains: vec![ValueDomain::Uint64, ValueDomain::Utf8],
+            column_codecs: vec![],
             max_block_bytes: 64 * 1024 * 1024,
+            skip_specs: Vec::new(),
+            cipher: None,
         }
     }
 
@@ -443,6 +542,7 @@ mod tests {
                         column_id: 0,
                         domain: ValueDomain::Uint64,
                         plain: encode_column(ValueDomain::Uint64, &key_values).unwrap(),
+                        nulls: None,
                     },
                 ),
                 (
@@ -451,9 +551,11 @@ mod tests {
                         column_id: 1,
                         domain: ValueDomain::Utf8,
                         plain: encode_column(ValueDomain::Utf8, &name_values).unwrap(),
+                        nulls: None,
                     },
                 ),
             ]),
+            column_codecs: vec![],
             min_ts: None,
             max_ts: None,
         };
@@ -494,7 +596,8 @@ mod tests {
             &spec(Uuid::from_u128(1), "merged.part", 1, 9),
             &cancel,
         )
-        .unwrap();
+        .unwrap()
+        .expect("merge part");
         assert_eq!(meta.rows, 6);
 
         let reader = PartReader::open(&output).unwrap();
@@ -604,7 +707,8 @@ mod tests {
             &spec(Uuid::from_u128(1), "out.part", 1, 3),
             &cancel,
         )
-        .unwrap();
+        .unwrap()
+        .expect("merge part");
 
         let manifest = ManifestFile {
             version: crate::manifest::MANIFEST_VERSION,
@@ -657,7 +761,8 @@ mod tests {
             CancellationToken::new(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("merge part");
         assert_eq!(meta.rows, 3);
         assert!(output.exists());
         assert_eq!(log.site("merge").len(), 1);
@@ -704,7 +809,8 @@ mod tests {
             &spec(Uuid::from_u128(1), "out.part", 1, 3),
             &CancellationToken::new(),
         )
-        .unwrap();
+        .unwrap()
+        .expect("merge part");
         let manifest = ManifestFile {
             version: crate::manifest::MANIFEST_VERSION,
             generation: 1,

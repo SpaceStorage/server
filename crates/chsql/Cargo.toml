@@ -14,6 +14,8 @@ ch-core = []
 
 [dependencies]
 uuid = { workspace = true }
+regex = { workspace = true }
+serde_json = { workspace = true }
 spacestorage-types = { path = "../types" }
 spacestorage-query = { path = "../query" }
 

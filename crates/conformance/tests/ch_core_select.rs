@@ -69,7 +69,7 @@ async fn select_projection_order_and_aliases() {
     assert_eq!(
         columns
             .iter()
-            .map(|(name, domain, _)| (name.as_str(), *domain))
+            .map(|(name, domain, _)| (name.as_str(), domain.clone()))
             .collect::<Vec<_>>(),
         vec![
             ("s", ValueDomain::Utf8),

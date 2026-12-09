@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use spacestorage_query::capability::ColumnarCatalog;
-use spacestorage_query::columnar_ir::ColumnarTableInfo;
+use spacestorage_query::columnar_ir::{ColumnarTableInfo, TableSource};
+use spacestorage_query::relational::{RenameTableOp, TableIdentity};
 use spacestorage_query::ExecError;
 use spacestorage_types::catalog::TypeCatalog;
 use uuid::Uuid;
@@ -29,6 +30,18 @@ fn key(namespace: &str, database: Option<&str>, table: &str) -> Key {
         database.filter(|db| !db.is_empty()).unwrap_or("default").to_string(),
         table.to_string(),
     )
+}
+
+/// The ClickHouse code for "table already exists".
+const TABLE_ALREADY_EXISTS: u16 = 57;
+
+fn apply_identity(info: &mut ColumnarTableInfo, identity: &TableIdentity) {
+    info.database = identity.database.clone();
+    info.name = identity.table.clone();
+    info.source = TableSource::User {
+        database: info.database.clone(),
+        table: info.name.clone(),
+    };
 }
 
 #[derive(Debug)]
@@ -146,6 +159,20 @@ impl DescriptorCatalog {
             .collect()
     }
 
+    /// Every namespace this catalog holds a descriptor for. Startup catch-up
+    /// (`T185`) needs the real set, not a guessed one.
+    pub fn namespaces(&self) -> Vec<String> {
+        let state = self.state.read();
+        let mut names: Vec<String> = state
+            .tables
+            .keys()
+            .map(|(owner, _, _)| owner.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Replace a descriptor in place (schema evolution is W3; this exists so
     /// recovery can restore a durable definition).
     pub fn restore(&self, namespace: &str, info: ColumnarTableInfo) {
@@ -156,6 +183,118 @@ impl DescriptorCatalog {
         }
         state.ids.insert(info.table_id, key.clone());
         state.tables.insert(key, info);
+    }
+
+    /// `RENAME TABLE a TO b [, …]` (`T158a`): one atomic catalog write.
+    ///
+    /// Every source must exist and carry the identity the binder resolved. A
+    /// target name may be occupied only by a table that this same statement is
+    /// renaming away; any other collision is `57` and nothing is written.
+    pub fn rename(
+        &self,
+        namespace: &str,
+        pairs: &[RenameTableOp],
+    ) -> Result<(), ColumnarError> {
+        let mut state = self.state.write();
+        let source_ids: std::collections::BTreeSet<Uuid> = pairs
+            .iter()
+            .map(|pair| pair.from.table_id)
+            .collect();
+
+        // Resolve and verify every source before touching anything.
+        let mut resolved = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let from_key = key(namespace, Some(&pair.from.database), &pair.from.table);
+            let existing = state.tables.get(&from_key).ok_or_else(|| {
+                ColumnarError::unknown_table(pair.from.table.clone())
+            })?;
+            if existing.table_id != pair.from.table_id {
+                return Err(ColumnarError::unknown_table(pair.from.table.clone()));
+            }
+            resolved.push((from_key, pair.to.clone(), existing.clone()));
+        }
+
+        // A target may collide only with a table renamed away by this statement.
+        let mut targets = std::collections::BTreeMap::new();
+        for (_, to, _) in &resolved {
+            let to_key = key(namespace, Some(&to.database), &to.table);
+            if let Some(occupant) = state.tables.get(&to_key) {
+                if !source_ids.contains(&occupant.table_id) {
+                    return Err(ColumnarError::refused(
+                        TABLE_ALREADY_EXISTS,
+                        "table_already_exists",
+                        to.table.clone(),
+                    ));
+                }
+            }
+            if let Some(previous) = targets.insert(to_key, to.table.clone()) {
+                return Err(ColumnarError::refused(
+                    TABLE_ALREADY_EXISTS,
+                    "table_already_exists",
+                    previous,
+                ));
+            }
+        }
+
+        // Remove every source first, so chained renames (`a→b, b→c`) work.
+        for (from_key, _, _) in &resolved {
+            if let Some(info) = state.tables.remove(from_key) {
+                state.ids.remove(&info.table_id);
+            }
+        }
+        for (_, to, mut info) in resolved {
+            let to_key = key(namespace, Some(&to.database), &to.table);
+            info.database = to.database;
+            info.name = to.table;
+            info.source = TableSource::User {
+                database: info.database.clone(),
+                table: info.name.clone(),
+            };
+            state.ids.insert(info.table_id, to_key.clone());
+            state.tables.insert(to_key, info);
+        }
+        Ok(())
+    }
+
+    /// `EXCHANGE TABLES a AND b` (`T158a`): the two names swap descriptors under
+    /// one write lock. Both names stay occupied by the same `table_id`s.
+    pub fn exchange(
+        &self,
+        namespace: &str,
+        first: &TableIdentity,
+        second: &TableIdentity,
+    ) -> Result<(), ColumnarError> {
+        let mut state = self.state.write();
+        let first_key = key(namespace, Some(&first.database), &first.table);
+        let second_key = key(namespace, Some(&second.database), &second.table);
+        let mut first_info = state
+            .tables
+            .remove(&first_key)
+            .ok_or_else(|| ColumnarError::unknown_table(first.table.clone()))?;
+        if first_info.table_id != first.table_id {
+            state.tables.insert(first_key, first_info);
+            return Err(ColumnarError::unknown_table(first.table.clone()));
+        }
+        let mut second_info = match state.tables.remove(&second_key) {
+            Some(info) => info,
+            None => {
+                state.tables.insert(first_key, first_info);
+                return Err(ColumnarError::unknown_table(second.table.clone()));
+            }
+        };
+        if second_info.table_id != second.table_id {
+            state.tables.insert(first_key, first_info);
+            state.tables.insert(second_key, second_info);
+            return Err(ColumnarError::unknown_table(second.table.clone()));
+        }
+        // Each descriptor takes the other's name; its `table_id` is unchanged.
+        apply_identity(&mut first_info, second);
+        apply_identity(&mut second_info, first);
+        state.ids.insert(first_info.table_id, second_key.clone());
+        state.ids.insert(second_info.table_id, first_key.clone());
+        state.tables.insert(first_key, second_info);
+        state.tables.insert(second_key, first_info);
+        Ok(())
     }
 }
 
@@ -194,6 +333,7 @@ mod tests {
                 nullable: false,
                 default: None,
                 comment: None,
+                codec: None,
             }],
             order_by: vec!["id".into()],
             primary_key: vec!["id".into()],
@@ -202,6 +342,7 @@ mod tests {
             index_granularity: 8192,
             settings: BTreeMap::new(),
             create_query: String::new(),
+            sample_by: None,
             source: TableSource::User {
                 database: "default".into(),
                 table: table.into(),
@@ -246,5 +387,57 @@ mod tests {
         let kept = catalog.lookup("n", None, "t").unwrap();
         assert_eq!(kept.table_id, Uuid::from_u128(1));
         assert_eq!(kept.columns[0].name, "id");
+    }
+
+    fn ident(table: &str, id: u128) -> TableIdentity {
+        TableIdentity {
+            database: "default".into(),
+            table: table.into(),
+            table_id: Uuid::from_u128(id),
+        }
+    }
+
+    /// T158a: a chained rename (`a→b, b→c`) is atomic and keeps `table_id`s.
+    #[test]
+    fn rename_is_atomic_and_supports_chains() {
+        let catalog = DescriptorCatalog::new();
+        catalog.create("n", info("n", "a", 1)).unwrap();
+        catalog.create("n", info("n", "b", 2)).unwrap();
+        let pairs = vec![
+            RenameTableOp { from: ident("a", 1), to: ident("b", 1) },
+            RenameTableOp { from: ident("b", 2), to: ident("c", 2) },
+        ];
+        catalog.rename("n", &pairs).unwrap();
+        assert!(catalog.lookup("n", None, "a").is_err());
+        assert_eq!(catalog.lookup("n", None, "b").unwrap().table_id, Uuid::from_u128(1));
+        assert_eq!(catalog.lookup("n", None, "c").unwrap().table_id, Uuid::from_u128(2));
+        assert_eq!(catalog.by_id(Uuid::from_u128(1)).unwrap().name, "b");
+    }
+
+    /// T158a: an occupied target that is not renamed away refuses `57` and
+    /// leaves the catalog unchanged.
+    #[test]
+    fn rename_onto_an_occupied_foreign_name_refuses_57() {
+        let catalog = DescriptorCatalog::new();
+        catalog.create("n", info("n", "a", 1)).unwrap();
+        catalog.create("n", info("n", "b", 2)).unwrap();
+        let pairs = vec![RenameTableOp { from: ident("a", 1), to: ident("b", 1) }];
+        let error = catalog.rename("n", &pairs).unwrap_err();
+        assert_eq!(error.code(), 57);
+        assert_eq!(catalog.lookup("n", None, "a").unwrap().table_id, Uuid::from_u128(1));
+        assert_eq!(catalog.lookup("n", None, "b").unwrap().table_id, Uuid::from_u128(2));
+    }
+
+    /// T158a: `EXCHANGE TABLES` swaps the two names and keeps both ids.
+    #[test]
+    fn exchange_swaps_names_and_keeps_ids() {
+        let catalog = DescriptorCatalog::new();
+        catalog.create("n", info("n", "a", 1)).unwrap();
+        catalog.create("n", info("n", "b", 2)).unwrap();
+        catalog.exchange("n", &ident("a", 1), &ident("b", 2)).unwrap();
+        assert_eq!(catalog.lookup("n", None, "a").unwrap().table_id, Uuid::from_u128(2));
+        assert_eq!(catalog.lookup("n", None, "b").unwrap().table_id, Uuid::from_u128(1));
+        assert_eq!(catalog.by_id(Uuid::from_u128(1)).unwrap().name, "b");
+        assert_eq!(catalog.by_id(Uuid::from_u128(2)).unwrap().name, "a");
     }
 }

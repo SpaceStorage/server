@@ -32,6 +32,25 @@ pub const KIND_INSERT_BLOCK: u8 = 1;
 pub const KIND_CREATE_TABLE: u8 = 2;
 pub const KIND_DROP_TABLE: u8 = 3;
 pub const KIND_MERGE_COMMIT: u8 = 4;
+/// `ALTER TABLE … UPDATE|DELETE` (`T155`, `FR-CH-080/081`): the durable command.
+pub const KIND_MUTATION_COMMAND: u8 = 5;
+/// One finished input part of a mutation (`T155`): the part-level completion
+/// record that makes a restart resume instead of redo.
+pub const KIND_MUTATION_PART: u8 = 6;
+/// `RENAME TABLE` (`T158a`, `FR-CH-016/249`): one durable record for the whole
+/// rename set, so a crash cannot leave half a rename committed.
+pub const KIND_RENAME_TABLES: u8 = 7;
+/// One partition operation (`T158a`/`T158f`, `FR-CH-085/249`): the committed
+/// part set for `MOVE`/`DETACH`/`ATTACH`/`REPLACE`/`FETCH`.
+pub const KIND_PARTITION_OP: u8 = 8;
+/// One durable schema change (`T171`, `FR-CH-062`): the old and new table
+/// descriptors around an `ALTER … MODIFY COLUMN` rewrite.
+pub const KIND_ALTER_SCHEMA: u8 = 9;
+/// One atomic source insert and its `MATERIALIZED VIEW` derived writes
+/// (`T193`, `FR-CH-156/158`): the source block and every target block are one
+/// durable unit, so a trigger failure can never leave a source row whose
+/// derived row is missing.
+pub const KIND_INSERT_TRANSACTION: u8 = 10;
 
 /// One decoded columnar WAL record.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +67,12 @@ pub enum Ccp1Body {
     CreateTable(CreateTable),
     DropTable(DropTable),
     MergeCommit(MergeCommit),
+    MutationCommand(MutationCommand),
+    MutationPart(MutationPart),
+    RenameTables(RenameTables),
+    PartitionOp(PartitionOp),
+    AlterSchema(AlterSchema),
+    InsertTransaction(InsertTransaction),
 }
 
 impl Ccp1Record {
@@ -57,6 +82,12 @@ impl Ccp1Record {
             Ccp1Body::CreateTable(_) => KIND_CREATE_TABLE,
             Ccp1Body::DropTable(_) => KIND_DROP_TABLE,
             Ccp1Body::MergeCommit(_) => KIND_MERGE_COMMIT,
+            Ccp1Body::MutationCommand(_) => KIND_MUTATION_COMMAND,
+            Ccp1Body::MutationPart(_) => KIND_MUTATION_PART,
+            Ccp1Body::RenameTables(_) => KIND_RENAME_TABLES,
+            Ccp1Body::PartitionOp(_) => KIND_PARTITION_OP,
+            Ccp1Body::AlterSchema(_) => KIND_ALTER_SCHEMA,
+            Ccp1Body::InsertTransaction(_) => KIND_INSERT_TRANSACTION,
         }
     }
 
@@ -82,6 +113,77 @@ impl Ccp1Record {
     pub fn merge_commit(&self) -> Option<&MergeCommit> {
         match &self.body {
             Ccp1Body::MergeCommit(commit) => Some(commit),
+            _ => None,
+        }
+    }
+
+    pub fn mutation_command(&self) -> Option<&MutationCommand> {
+        match &self.body {
+            Ccp1Body::MutationCommand(command) => Some(command),
+            _ => None,
+        }
+    }
+
+    pub fn mutation_part(&self) -> Option<&MutationPart> {
+        match &self.body {
+            Ccp1Body::MutationPart(part) => Some(part),
+            _ => None,
+        }
+    }
+
+    pub fn rename_tables(&self) -> Option<&RenameTables> {
+        match &self.body {
+            Ccp1Body::RenameTables(rename) => Some(rename),
+            _ => None,
+        }
+    }
+
+    pub fn partition_op(&self) -> Option<&PartitionOp> {
+        match &self.body {
+            Ccp1Body::PartitionOp(op) => Some(op),
+            _ => None,
+        }
+    }
+
+    pub fn alter_schema(&self) -> Option<&AlterSchema> {
+        match &self.body {
+            Ccp1Body::AlterSchema(change) => Some(change),
+            _ => None,
+        }
+    }
+
+    /// `T193`: the source block plus every derived target block committed by one
+    /// durable record.
+    pub fn insert_transaction(&self) -> Option<&InsertTransaction> {
+        match &self.body {
+            Ccp1Body::InsertTransaction(transaction) => Some(transaction),
+            _ => None,
+        }
+    }
+
+    /// Every table this record writes. Recovery uses it to boot a target whose
+    /// only rows arrive through a materialized-view trigger.
+    pub fn touched_table_ids(&self) -> Vec<Uuid> {
+        let mut out = vec![self.table_id];
+        match &self.body {
+            Ccp1Body::InsertTransaction(transaction) => {
+                out.extend(transaction.derived.iter().map(|derived| derived.table_id));
+            }
+            Ccp1Body::PartitionOp(op) => {
+                if let Some(other) = op.other_table_id {
+                    out.push(other);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The second table a partition op touches (`MOVE`/`REPLACE`/`FETCH`), so
+    /// replay can attribute the record to either side.
+    pub fn other_table_id(&self) -> Option<Uuid> {
+        match &self.body {
+            Ccp1Body::PartitionOp(op) => op.other_table_id,
             _ => None,
         }
     }
@@ -137,6 +239,127 @@ pub struct MergeCommit {
     pub inputs: Vec<String>,
 }
 
+/// The durable `ALTER TABLE … UPDATE|DELETE|MATERIALIZE TTL` command (`T155`).
+///
+/// `mutation_id` is assigned once, before any part is touched, so replay after a
+/// crash resumes the same mutation rather than starting a second one. `targets`
+/// is the exact input set accepted at that moment: an insert that lands after
+/// the command is not silently swept into it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MutationCommand {
+    pub mutation_id: Uuid,
+    pub schema_version: u64,
+    /// The lowered commands, replayed verbatim by recovery.
+    pub commands: Vec<spacestorage_query::relational::AlterOp>,
+    pub targets: Vec<String>,
+    pub create_time_ms: u64,
+    /// The rendered command text, for `system.mutations.command`.
+    pub command: String,
+}
+
+/// One finished input part of a mutation (`T155`).
+///
+/// `output_part_name == None` means the mutation removed every row of the input,
+/// so the input is simply dropped. A committed record whose output is not yet
+/// listed is republished by recovery exactly once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MutationPart {
+    pub mutation_id: Uuid,
+    pub input_part_name: String,
+    pub output_part_name: Option<String>,
+    pub output_partition: String,
+    pub output_level: u8,
+    pub output_seq: u64,
+    pub output_rows: u64,
+    pub output_bytes: u64,
+    pub output_footer_crc32: u32,
+    pub output_min_key: Option<Vec<u8>>,
+    pub output_max_key: Option<Vec<u8>>,
+    pub output_min_ts: Option<i64>,
+    pub output_max_ts: Option<i64>,
+}
+
+/// One durable `RENAME TABLE` (`T158a`): the whole pair set is one record, so a
+/// crash cannot commit half a rename.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameTables {
+    pub pairs: Vec<spacestorage_query::relational::RenameTableOp>,
+}
+
+/// The operation a [`PartitionOp`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartitionOpKind {
+    /// `MOVE PARTITION … TO TABLE`: remove from `table_id`, add to `other`.
+    Move,
+    /// `DETACH PARTITION`: remove from the live set.
+    Detach,
+    /// `DROP PARTITION`: remove from the live set and delete the files.
+    Drop,
+    /// `ATTACH PARTITION`: add to the live set.
+    Attach,
+    /// `REPLACE PARTITION … FROM`: `other`'s parts replace `table_id`'s.
+    Replace,
+    /// `FETCH PARTITION … FROM`: copy `other`'s parts into `table_id`.
+    Fetch,
+    /// `TRUNCATE TABLE`: remove every live part of `table_id` in one generation.
+    /// `partition_id` is empty because the operation spans every partition; the
+    /// removed part list carries each part's own partition id for replay.
+    Truncate,
+}
+
+/// One committed partition operation (`T158a`/`T158f`): the exact part set the
+/// operation removed and added on each side. Replay applies it idempotently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionOp {
+    pub kind: PartitionOpKind,
+    pub partition_id: String,
+    pub table_id: Uuid,
+    pub removed: Vec<crate::manifest::ManifestPart>,
+    pub added: Vec<crate::manifest::ManifestPart>,
+    #[serde(default)]
+    pub other_table_id: Option<Uuid>,
+    #[serde(default)]
+    pub other_removed: Vec<crate::manifest::ManifestPart>,
+    #[serde(default)]
+    pub other_added: Vec<crate::manifest::ManifestPart>,
+}
+
+/// One durable `ALTER … MODIFY COLUMN` (`T171`, `FR-CH-062`).
+///
+/// The record is written **before** any new part is published, and carries both
+/// descriptors: a crash after the record but before the atomic part-set swap
+/// is finished on boot by rewriting the live (old-schema) parts with `from`
+/// domains into `to` domains. `to.schema_version` is what the manifest and every
+/// rewritten part carry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlterSchema {
+    pub from: ColumnarTableInfo,
+    pub to: ColumnarTableInfo,
+    /// The column ordinal and the old/new domains, kept explicit so recovery
+    /// does not have to diff two descriptors to find what changed.
+    pub columns: Vec<(u16, spacestorage_types::ValueDomain, spacestorage_types::ValueDomain)>,
+}
+
+/// One atomic insert transaction (`T193`, `FR-CH-156/158`).
+///
+/// The source block and every `MATERIALIZED VIEW` target block produced from it
+/// share one `CCP1` record. They are appended together and made durable by the
+/// same `fdatasync`, so recovery can never observe a source row without its
+/// derived row. Each derived block carries its own target `table_id` and
+/// `block_seq`, which is what makes replay idempotent per source block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertTransaction {
+    pub source: InsertBlock,
+    pub derived: Vec<DerivedInsert>,
+}
+
+/// One target block written by a materialized-view trigger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivedInsert {
+    pub table_id: Uuid,
+    pub block: InsertBlock,
+}
+
 impl Ccp1Record {
     /// Encode the envelope, body and CRC.
     pub fn encode(&self) -> Vec<u8> {
@@ -148,6 +371,14 @@ impl Ccp1Record {
                 put_u64(&mut body, drop.schema_version);
             }
             Ccp1Body::MergeCommit(commit) => encode_merge(commit, &mut body),
+            Ccp1Body::MutationCommand(command) => encode_mutation_command(command, &mut body),
+            Ccp1Body::MutationPart(part) => encode_mutation_part(part, &mut body),
+            Ccp1Body::RenameTables(rename) => encode_rename_tables(rename, &mut body),
+            Ccp1Body::PartitionOp(op) => encode_partition_op(op, &mut body),
+            Ccp1Body::AlterSchema(change) => encode_alter_schema(change, &mut body),
+            Ccp1Body::InsertTransaction(transaction) => {
+                encode_insert_transaction(transaction, &mut body)
+            }
         }
 
         let mut out = Vec::with_capacity(body.len() + 64);
@@ -205,6 +436,14 @@ impl Ccp1Record {
                 format!("ccp1 crc32={stored_crc}"),
             ));
         }
+        if version > CCP1_VERSION {
+            // `T217`: a record written by a newer product version is an
+            // incompatible upgrade. Silently skipping it would drop an
+            // acknowledged write, so the table is refused by name instead.
+            return Err(ColumnarError::future_version(
+                label, version, CCP1_VERSION,
+            ));
+        }
         if version != CCP1_VERSION {
             return Err(ColumnarError::quarantine(
                 label,
@@ -229,6 +468,18 @@ impl Ccp1Record {
                 Ccp1Body::DropTable(DropTable { schema_version })
             }
             KIND_MERGE_COMMIT => Ccp1Body::MergeCommit(decode_merge(body, &label)?),
+            KIND_MUTATION_COMMAND => {
+                Ccp1Body::MutationCommand(decode_mutation_command(body, &label)?)
+            }
+            KIND_MUTATION_PART => Ccp1Body::MutationPart(decode_mutation_part(body, &label)?),
+            KIND_RENAME_TABLES => {
+                Ccp1Body::RenameTables(decode_rename_tables(body, &label)?)
+            }
+            KIND_PARTITION_OP => Ccp1Body::PartitionOp(decode_partition_op(body, &label)?),
+            KIND_ALTER_SCHEMA => Ccp1Body::AlterSchema(decode_alter_schema(body, &label)?),
+            KIND_INSERT_TRANSACTION => {
+                Ccp1Body::InsertTransaction(decode_insert_transaction(body, &label)?)
+            }
             other => {
                 return Err(ColumnarError::quarantine(
                     label,
@@ -246,6 +497,74 @@ impl Ccp1Record {
     }
 }
 
+/// A W3 domain whose parameters (precision, scale, mapping, timezone) do not fit
+/// the compact tag + fixed width pair is written with this tag followed by a
+/// length-prefixed JSON `ValueDomain`.
+const EXTENDED_DOMAIN_TAG: u8 = 255;
+
+fn domain_needs_json(domain: &spacestorage_types::ValueDomain) -> bool {
+    matches!(
+        domain,
+        spacestorage_types::ValueDomain::DateTime64 { .. }
+            | spacestorage_types::ValueDomain::Decimal { .. }
+            | spacestorage_types::ValueDomain::Enum8 { .. }
+            | spacestorage_types::ValueDomain::Enum16 { .. }
+            | spacestorage_types::ValueDomain::Nullable { .. }
+            | spacestorage_types::ValueDomain::LowCardinality { .. }
+    )
+}
+
+fn encode_insert_transaction(transaction: &InsertTransaction, out: &mut Vec<u8>) {
+    put_u32(out, transaction.derived.len() as u32);
+    encode_block_frame(&transaction.source, out);
+    for derived in &transaction.derived {
+        out.extend_from_slice(derived.table_id.as_bytes());
+        encode_block_frame(&derived.block, out);
+    }
+}
+
+fn encode_block_frame(block: &InsertBlock, out: &mut Vec<u8>) {
+    let mut encoded = Vec::new();
+    encode_insert(block, &mut encoded);
+    put_u32(out, encoded.len() as u32);
+    out.extend_from_slice(&encoded);
+}
+
+fn decode_insert_transaction(
+    body: &[u8],
+    label: &str,
+) -> Result<InsertTransaction, ColumnarError> {
+    let mut cursor = 0usize;
+    let derived_count = read_u32(body, &mut cursor, label)? as usize;
+    let source = decode_block_frame(body, &mut cursor, label)?;
+    let mut derived = Vec::with_capacity(derived_count);
+    for _ in 0..derived_count {
+        let table_id = Uuid::from_slice(take(body, &mut cursor, 16, label)?).map_err(|_| {
+            ColumnarError::quarantine(label, QuarantineReason::BadLength, "derived table_id")
+        })?;
+        let block = decode_block_frame(body, &mut cursor, label)?;
+        derived.push(DerivedInsert { table_id, block });
+    }
+    if cursor != body.len() {
+        return Err(ColumnarError::quarantine(
+            label,
+            QuarantineReason::BadLength,
+            "insert_transaction trailing bytes",
+        ));
+    }
+    Ok(InsertTransaction { source, derived })
+}
+
+fn decode_block_frame(
+    body: &[u8],
+    cursor: &mut usize,
+    label: &str,
+) -> Result<InsertBlock, ColumnarError> {
+    let len = read_u32(body, cursor, label)? as usize;
+    let encoded = take(body, cursor, len, label)?;
+    decode_insert(encoded, label)
+}
+
 fn encode_insert(block: &InsertBlock, out: &mut Vec<u8>) {
     put_u64(out, block.block_seq);
     put_u64(out, block.schema_version);
@@ -256,10 +575,33 @@ fn encode_insert(block: &InsertBlock, out: &mut Vec<u8>) {
     put_u16(out, block.columns.len() as u16);
     for (ordinal, column) in &block.columns {
         put_u16(out, *ordinal);
-        out.push(domain_tag(column.domain).unwrap_or(0));
-        put_u16(out, fixed_width(column.domain));
+        match domain_tag(column.domain.clone()) {
+            Some(tag) if !domain_needs_json(&column.domain) => {
+                out.push(tag);
+                put_u16(out, fixed_width(column.domain.clone()));
+            }
+            _ => {
+                out.push(EXTENDED_DOMAIN_TAG);
+                let json = serde_json::to_vec(&column.domain)
+                    .expect("ValueDomain JSON encoding cannot fail");
+                put_u32(out, json.len() as u32);
+                out.extend_from_slice(&json);
+            }
+        }
         put_u32(out, column.plain.len() as u32);
         out.extend_from_slice(&column.plain);
+        // Only a `Nullable` column has a bitmap. Old records predate every
+        // nullable domain, so their payload still ends after `plain` and
+        // remains decodable (`025` T164).
+        if column.domain.is_nullable() {
+            match &column.nulls {
+                None => put_u32(out, 0),
+                Some(bitmap) => {
+                    put_u32(out, bitmap.len() as u32);
+                    out.extend_from_slice(bitmap);
+                }
+            }
+        }
     }
 }
 
@@ -276,22 +618,45 @@ fn decode_insert(body: &[u8], label: &str) -> Result<InsertBlock, ColumnarError>
     for _ in 0..column_count {
         let ordinal = read_u16(body, &mut cursor, label)?;
         let tag = take(body, &mut cursor, 1, label)?[0];
-        let fixed_len = read_u16(body, &mut cursor, label)?;
+        let domain = if tag == EXTENDED_DOMAIN_TAG {
+            let json_len = read_u32(body, &mut cursor, label)? as usize;
+            let json = take(body, &mut cursor, json_len, label)?;
+            serde_json::from_slice(json).map_err(|error| {
+                ColumnarError::quarantine(
+                    label,
+                    QuarantineReason::UnknownEncoding,
+                    format!("extended domain json: {error}"),
+                )
+            })?
+        } else {
+            let fixed_len = read_u16(body, &mut cursor, label)?;
+            domain_from_tag(tag, fixed_len).ok_or_else(|| {
+                ColumnarError::quarantine(
+                    label,
+                    QuarantineReason::UnknownEncoding,
+                    format!("domain_tag={tag}"),
+                )
+            })?
+        };
         let plain_len = read_u32(body, &mut cursor, label)? as usize;
         let plain = take(body, &mut cursor, plain_len, label)?.to_vec();
-        let domain = domain_from_tag(tag, fixed_len).ok_or_else(|| {
-            ColumnarError::quarantine(
-                label,
-                QuarantineReason::UnknownEncoding,
-                format!("domain_tag={tag}"),
-            )
-        })?;
+        let nulls = if domain.is_nullable() {
+            let null_len = read_u32(body, &mut cursor, label)? as usize;
+            if null_len == 0 {
+                None
+            } else {
+                Some(take(body, &mut cursor, null_len, label)?.to_vec())
+            }
+        } else {
+            None
+        };
         columns.insert(
             ordinal,
             BlockColumn {
                 column_id: ordinal,
                 domain,
                 plain,
+                nulls,
             },
         );
     }
@@ -397,6 +762,79 @@ fn decode_merge(body: &[u8], label: &str) -> Result<MergeCommit, ColumnarError> 
         output_footer_crc32,
         output_flushed_lsn,
         inputs,
+    })
+}
+
+fn encode_mutation_command(command: &MutationCommand, out: &mut Vec<u8>) {
+    encode_json(command, out);
+}
+
+fn decode_mutation_command(
+    body: &[u8],
+    label: &str,
+) -> Result<MutationCommand, ColumnarError> {
+    decode_json(body, label, "mutation_command")
+}
+
+fn encode_mutation_part(part: &MutationPart, out: &mut Vec<u8>) {
+    encode_json(part, out);
+}
+
+fn decode_mutation_part(body: &[u8], label: &str) -> Result<MutationPart, ColumnarError> {
+    decode_json(body, label, "mutation_part")
+}
+
+fn encode_rename_tables(rename: &RenameTables, out: &mut Vec<u8>) {
+    encode_json(rename, out);
+}
+
+fn decode_rename_tables(body: &[u8], label: &str) -> Result<RenameTables, ColumnarError> {
+    decode_json(body, label, "rename_tables")
+}
+
+fn encode_partition_op(op: &PartitionOp, out: &mut Vec<u8>) {
+    encode_json(op, out);
+}
+
+fn decode_partition_op(body: &[u8], label: &str) -> Result<PartitionOp, ColumnarError> {
+    decode_json(body, label, "partition_op")
+}
+
+fn encode_alter_schema(change: &AlterSchema, out: &mut Vec<u8>) {
+    encode_json(change, out);
+}
+
+fn decode_alter_schema(body: &[u8], label: &str) -> Result<AlterSchema, ColumnarError> {
+    decode_json(body, label, "alter_schema")
+}
+
+fn encode_json<T: Serialize>(value: &T, out: &mut Vec<u8>) {
+    let json = serde_json::to_vec(value).unwrap_or_default();
+    put_u32(out, json.len() as u32);
+    out.extend_from_slice(&json);
+}
+
+fn decode_json<T: for<'de> Deserialize<'de>>(
+    body: &[u8],
+    label: &str,
+    what: &str,
+) -> Result<T, ColumnarError> {
+    let mut cursor = 0usize;
+    let len = read_u32(body, &mut cursor, label)? as usize;
+    let json = take(body, &mut cursor, len, label)?;
+    if cursor != body.len() {
+        return Err(ColumnarError::quarantine(
+            label,
+            QuarantineReason::BadLength,
+            format!("{what} trailing bytes={}", body.len() - cursor),
+        ));
+    }
+    serde_json::from_slice(json).map_err(|error| {
+        ColumnarError::quarantine(
+            label,
+            QuarantineReason::BadLength,
+            format!("{what} json: {error}"),
+        )
     })
 }
 
@@ -512,6 +950,7 @@ mod tests {
                             column_id: 0,
                             domain: ValueDomain::Uint64,
                             plain: encode_column(ValueDomain::Uint64, &ids).unwrap(),
+                            nulls: None,
                         },
                     ),
                     (
@@ -520,6 +959,7 @@ mod tests {
                             column_id: 1,
                             domain: ValueDomain::Utf8,
                             plain: encode_column(ValueDomain::Utf8, &names).unwrap(),
+                            nulls: None,
                         },
                     ),
                 ]),
@@ -543,6 +983,7 @@ mod tests {
                 nullable: false,
                 default: None,
                 comment: None,
+                codec: None,
             }],
             order_by: vec!["id".into()],
             primary_key: vec!["id".into()],
@@ -551,6 +992,7 @@ mod tests {
             index_granularity: 8192,
             settings: BTreeMap::new(),
             create_query: "CREATE TABLE events (id UInt64) ENGINE=MergeTree ORDER BY id".into(),
+            sample_by: None,
             source: TableSource::User {
                 database: "default".into(),
                 table: "events".into(),
@@ -599,6 +1041,81 @@ mod tests {
         }
     }
 
+    fn partition_part(name: &str, seq: u64) -> crate::manifest::ManifestPart {
+        crate::manifest::ManifestPart {
+            part_name: name.into(),
+            partition_id: "202601".into(),
+            level: 0,
+            seq,
+            rows: 3,
+            bytes: 128,
+            min_key: Some(vec![1, 2]),
+            max_key: Some(vec![3, 4]),
+            min_ts: Some(10),
+            max_ts: Some(20),
+            flushed_lsn: 5,
+            footer_crc32: 0x1234_5678,
+        }
+    }
+
+    fn rename_tables() -> Ccp1Record {
+        use spacestorage_query::relational::{RenameTableOp, TableIdentity};
+        let from = TableIdentity {
+            database: "default".into(),
+            table: "a".into(),
+            table_id: table_id(),
+        };
+        let to = TableIdentity {
+            database: "default".into(),
+            table: "b".into(),
+            table_id: table_id(),
+        };
+        Ccp1Record {
+            table_id: table_id(),
+            command_id: Uuid::from_u128(0x811),
+            lsn: 11,
+            body: Ccp1Body::RenameTables(RenameTables {
+                pairs: vec![RenameTableOp { from, to }],
+            }),
+        }
+    }
+
+    fn partition_op() -> Ccp1Record {
+        Ccp1Record {
+            table_id: table_id(),
+            command_id: Uuid::from_u128(0x812),
+            lsn: 12,
+            body: Ccp1Body::PartitionOp(PartitionOp {
+                kind: PartitionOpKind::Move,
+                partition_id: "202601".into(),
+                table_id: table_id(),
+                removed: vec![partition_part("202601/0-7.part", 7)],
+                added: vec![partition_part("202601/0-8.part", 8)],
+                other_table_id: Some(Uuid::from_u128(0x9999)),
+                other_removed: vec![],
+                other_added: vec![partition_part("202601/0-9.part", 9)],
+            }),
+        }
+    }
+
+    /// T158a/T158f: the rename and partition-op records round-trip and use the
+    /// `Put` record type like every other `CCP1` payload.
+    #[test]
+    fn rename_and_partition_op_records_round_trip() {
+        for record in [rename_tables(), partition_op()] {
+            let bytes = record.encode();
+            let decoded = Ccp1Record::decode(&bytes).unwrap();
+            assert_eq!(decoded, record, "kind={}", record.kind());
+            assert_eq!(record.record_type(), WalRecordType::Put);
+        }
+        assert_eq!(rename_tables().kind(), KIND_RENAME_TABLES);
+        assert_eq!(partition_op().kind(), KIND_PARTITION_OP);
+        assert_eq!(
+            partition_op().other_table_id(),
+            Some(Uuid::from_u128(0x9999))
+        );
+    }
+
     /// T058: every record kind round-trips and uses `WalRecordType::Put`.
     #[test]
     fn ccp1_round_trips_every_record_kind() {
@@ -611,12 +1128,25 @@ mod tests {
         }
     }
 
-    /// T058: a version mismatch quarantines the record and names the table so
-    /// recovery can stop only that table.
+    /// T058/T217: a version mismatch quarantines the record and names the table
+    /// so recovery can stop only that table. A version **above** this build's is
+    /// an upgrade incompatibility (refused), not damage (quarantined).
     #[test]
     fn ccp1_version_mismatch_quarantines_the_record_and_stops_the_table() {
         let mut bytes = insert().encode();
         bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[..bytes.len() - 4]);
+        let len = bytes.len();
+        bytes[len - 4..].copy_from_slice(&crc.to_le_bytes());
+        let error = Ccp1Record::decode(&bytes).unwrap_err();
+        assert!(error.is_future_version(), "{error}");
+        assert_eq!(error.name(), "incompatible_format_version");
+        assert!(error.to_string().contains("supported:1"), "{error}");
+
+        // A tampered version inside the readable range stays a quarantine that
+        // names the table.
+        let mut bytes = insert().encode();
+        bytes[4..6].copy_from_slice(&0u16.to_le_bytes());
         let crc = crc32fast::hash(&bytes[..bytes.len() - 4]);
         let len = bytes.len();
         bytes[len - 4..].copy_from_slice(&crc.to_le_bytes());
@@ -642,9 +1172,9 @@ mod tests {
         let decoded = Ccp1Record::decode(&bytes).unwrap();
         let block = decoded.insert_block().unwrap();
         for (ordinal, column) in &block.columns {
-            let values = decode_column(column.domain, &column.plain, block.row_count as usize)
+            let values = decode_column(column.domain.clone(), &column.plain, block.row_count as usize)
                 .unwrap();
-            let reencoded = encode_column(column.domain, &values).unwrap();
+            let reencoded = encode_column(column.domain.clone(), &values).unwrap();
             assert_eq!(&reencoded, &column.plain, "ordinal={ordinal}");
         }
     }

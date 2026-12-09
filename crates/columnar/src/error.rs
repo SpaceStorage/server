@@ -88,6 +88,16 @@ pub enum ColumnarError {
     /// The statement was cancelled.
     #[error("cancelled")]
     Cancelled,
+    /// `025` T217: a durable artifact was written by a newer product version
+    /// than this build understands. Reading it would reinterpret bytes of an
+    /// unknown layout, so the table is refused by name instead of quarantined
+    /// and silently rebuilt (an upgrade is an operator decision, not a repair).
+    #[error("incompatible_format_version{{artifact:{artifact},found:{found},supported:{supported}}}")]
+    FutureVersion {
+        artifact: String,
+        found: u16,
+        supported: u16,
+    },
 }
 
 impl ColumnarError {
@@ -135,6 +145,24 @@ impl ColumnarError {
         Self::refused(60, "unknown_table", detail)
     }
 
+    /// `025` T217: a durable artifact declares a version this build cannot
+    /// read. `artifact` names the file (part, manifest, WAL, sidecar), so the
+    /// refusal is diagnosable without a debug dump.
+    pub fn future_version(artifact: impl Into<String>, found: u16, supported: u16) -> Self {
+        Self::FutureVersion {
+            artifact: artifact.into(),
+            found,
+            supported,
+        }
+    }
+
+    /// `025` T217: whether this failure is a forward-version incompatibility.
+    /// Boot must refuse the table for these; a corrupt artifact keeps its
+    /// quarantine-and-rebuild path.
+    pub fn is_future_version(&self) -> bool {
+        matches!(self, Self::FutureVersion { .. })
+    }
+
     /// The ClickHouse error code this failure reports.
     pub fn code(&self) -> u16 {
         match self {
@@ -143,6 +171,8 @@ impl ColumnarError {
             Self::NotEnoughSpace { .. } => 243,
             Self::Quarantine { .. } | Self::Format { .. } | Self::Io(_) | Self::Storage(_) => 1000,
             Self::Cancelled => 1000,
+            // An upgrade refusal is a real, named refusal of the table (`48`).
+            Self::FutureVersion { .. } => 48,
         }
     }
 
@@ -157,6 +187,7 @@ impl ColumnarError {
             Self::NotEnoughSpace { .. } => "not_enough_space",
             Self::Storage(_) => "storage",
             Self::Cancelled => "cancelled",
+            Self::FutureVersion { .. } => "incompatible_format_version",
         }
     }
 

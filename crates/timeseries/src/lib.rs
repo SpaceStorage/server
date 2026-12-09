@@ -1439,7 +1439,7 @@ impl TimeSeriesEngine {
             }
             let newest = self.newest_ts_for(id);
             for sample in &series.samples {
-                sample.value.validate(&field, domain)?;
+                sample.value.validate(&field, domain.clone())?;
                 if sample.exemplar.is_some() && !self.container.options.exemplars {
                     return Err(TimeseriesError::ExemplarStorageDisabled { ts: sample.ts }.into());
                 }

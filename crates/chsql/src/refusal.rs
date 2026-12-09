@@ -11,7 +11,7 @@ use std::fmt;
 
 /// `BAD_ARGUMENTS` — limit/offset, `FixedString(N)`, setting value, INSERT columns.
 pub const BAD_ARGUMENTS: u32 = 36;
-/// `UNKNOWN_FUNCTION` — any function call in W1, including `CAST` and `count`.
+/// `UNKNOWN_FUNCTION` — a function outside the implemented registry.
 pub const UNKNOWN_FUNCTION: u32 = 46;
 /// `UNKNOWN_IDENTIFIER` — unknown column or alias.
 pub const UNKNOWN_IDENTIFIER: u32 = 47;
@@ -25,6 +25,8 @@ pub const TABLE_ALREADY_EXISTS: u32 = 57;
 pub const UNKNOWN_TABLE: u32 = 60;
 /// `SYNTAX_ERROR` — lexer/parser error, trailing tokens.
 pub const SYNTAX_ERROR: u32 = 62;
+/// `ARGUMENT_OUT_OF_BOUND` — an explicit cast whose value does not fit.
+pub const ARGUMENT_OUT_OF_BOUND: u32 = 69;
 /// `UNKNOWN_DATABASE` — unknown SQL database.
 pub const UNKNOWN_DATABASE: u32 = 81;
 /// `TIMEOUT_EXCEEDED` — unsatisfiable read consistency, query deadline.
@@ -52,6 +54,7 @@ pub const CODE_TABLE: &[(u32, &str)] = &[
     (57, "TABLE_ALREADY_EXISTS"),
     (60, "UNKNOWN_TABLE"),
     (62, "SYNTAX_ERROR"),
+    (69, "ARGUMENT_OUT_OF_BOUND"),
     (81, "UNKNOWN_DATABASE"),
     (159, "TIMEOUT_EXCEEDED"),
     (201, "QUOTA_EXCEEDED"),
@@ -199,6 +202,7 @@ mod tests {
             (57, "TABLE_ALREADY_EXISTS"),
             (60, "UNKNOWN_TABLE"),
             (62, "SYNTAX_ERROR"),
+            (69, "ARGUMENT_OUT_OF_BOUND"),
             (81, "UNKNOWN_DATABASE"),
             (159, "TIMEOUT_EXCEEDED"),
             (201, "QUOTA_EXCEEDED"),
@@ -209,7 +213,7 @@ mod tests {
             (1000, "POCO_EXCEPTION"),
         ];
         assert_eq!(CODE_TABLE, documented);
-        assert_eq!(CODE_TABLE.len(), 16);
+        assert_eq!(CODE_TABLE.len(), 17);
 
         let mut names = HashSet::new();
         for &(code, name) in documented {

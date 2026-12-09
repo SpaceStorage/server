@@ -36,6 +36,26 @@ pub const MSG_JOB_STATUS: u16 = 34;
 /// `FR-OS-1505`). The payload is `{index, body}` and the reply is
 /// `{ok, response}` or `{ok:false, error}`.
 pub const MSG_SEARCH_QUERY: u16 = 40;
+/// One `025` W4 distributed shard fragment (`FR-CH-034/126`). The payload is an
+/// encoded `spacestorage_columnar::distributed::DistributedReadRequest`; the
+/// reply is an encoded `DistributedShardResponse` in an `MSG_ACK` frame.
+pub const MSG_DISTRIBUTED_FRAGMENT: u16 = 41;
+/// `025` W4 `FR-CH-129`: cancel one in-flight distributed fragment. The payload
+/// is `{query_id}`; the shard cancels the registered token and stops the work.
+pub const MSG_DISTRIBUTED_CANCEL: u16 = 42;
+/// `025` W4 `FR-CH-086/142/152`: one immutable-part transfer request/resume.
+/// The payload is an encoded
+/// `spacestorage_columnar::part_transfer::PartTransferRequest`; the reply is an
+/// encoded `PartTransferChunk` in an `MSG_ACK` frame.
+pub const MSG_PART_TRANSFER: u16 = 43;
+/// `025` W4 `FR-CH-142`: acknowledge/refuse one part-transfer chunk. Reserved so
+/// a resumable transfer has its own reply type instead of overloading a
+/// distributed-fragment ack.
+pub const MSG_PART_TRANSFER_ACK: u16 = 44;
+/// `025` W4 `FR-CH-020/135`: one `ON CLUSTER` DDL fragment. The payload is an
+/// encoded `spacestorage_query::distributed::DistributedDdlRequest`; the reply
+/// is an encoded `DistributedDdlResponse` in an `MSG_ACK` frame.
+pub const MSG_DISTRIBUTED_DDL: u16 = 45;
 
 pub fn is_known(msg_type: u16) -> bool {
     matches!(
@@ -62,6 +82,11 @@ pub fn is_known(msg_type: u16) -> bool {
             | MSG_STAGE_ABORT
             | MSG_JOB_STATUS
             | MSG_SEARCH_QUERY
+            | MSG_DISTRIBUTED_FRAGMENT
+            | MSG_DISTRIBUTED_CANCEL
+            | MSG_PART_TRANSFER
+            | MSG_PART_TRANSFER_ACK
+            | MSG_DISTRIBUTED_DDL
     )
 }
 

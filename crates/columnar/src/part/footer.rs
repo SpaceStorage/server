@@ -16,8 +16,9 @@ pub const PART_MAGIC: [u8; 4] = *b"CLP1";
 pub const FOOTER_MAGIC: [u8; 4] = *b"CLF1";
 /// Current part format version (also written into the header).
 pub const FORMAT_VERSION: u16 = 1;
-/// Current footer encoding version.
-pub const FOOTER_VERSION: u16 = 1;
+/// Current footer encoding version. Version 2 adds the per-column codec chain
+/// table (`T174`); both 1 and 2 are accepted on read.
+pub const FOOTER_VERSION: u16 = 2;
 /// Block magic inside a part.
 pub const BLOCK_MAGIC: [u8; 4] = *b"SSB1";
 
@@ -95,6 +96,16 @@ impl PartHeader {
             ));
         }
         let version = u16::from_le_bytes(take(bytes, &mut cursor, 2)?.try_into().unwrap());
+        if version > FORMAT_VERSION {
+            // `025` T217: the header (read before the footer) is the first place
+            // a newer part announces itself. Refuse it by name instead of
+            // quarantining an acknowledged part as if it were corrupt.
+            return Err(ColumnarError::future_version(
+                "part header",
+                version,
+                FORMAT_VERSION,
+            ));
+        }
         if version != FORMAT_VERSION {
             return Err(ColumnarError::quarantine(
                 "<header>",
@@ -154,11 +165,22 @@ pub struct PartFooter {
     pub marks_offset: u64,
     pub summaries_offset: u64,
     pub parts_count: u16,
+    /// The declared `CODEC(...)` chain per column ordinal, normalized, as
+    /// recorded when the part was written (`T174`). Empty for a version-1 part
+    /// or a part written without any declared codec.
+    pub column_codecs: Vec<Option<String>>,
     /// Over the body; `0` until [`Self::seal`] (the encoder recomputes it).
     pub footer_crc32: u32,
 }
 
 impl PartFooter {
+    /// The recorded codec chain for one column ordinal, if any.
+    pub fn column_codec(&self, ordinal: u16) -> Option<&str> {
+        self.column_codecs
+            .get(ordinal as usize)
+            .and_then(|codec| codec.as_deref())
+    }
+
     /// Recompute and store the CRC over the body.
     pub fn seal(&mut self) {
         self.footer_crc32 = 0;
@@ -189,6 +211,12 @@ impl PartFooter {
         out.extend_from_slice(&self.key_index_offset.to_le_bytes());
         out.extend_from_slice(&self.marks_offset.to_le_bytes());
         out.extend_from_slice(&self.summaries_offset.to_le_bytes());
+        // Version 2: the per-column codec table, one normalized chain (or the
+        // empty string for none) per column ordinal.
+        out.extend_from_slice(&(self.column_codecs.len() as u32).to_le_bytes());
+        for codec in &self.column_codecs {
+            put_str_u32(&mut out, codec.as_deref().unwrap_or_default());
+        }
         let body_len = out.len() + 4 + 2; // this field + `parts_count`
         out.extend_from_slice(&(body_len as u32).to_le_bytes());
         out.extend_from_slice(&self.parts_count.to_le_bytes());
@@ -260,7 +288,16 @@ pub fn decode_footer(
             .try_into()
             .unwrap(),
     );
-    if footer_version != FOOTER_VERSION {
+    if footer_version > FOOTER_VERSION {
+        // `T217`: a newer footer is an incompatible upgrade, not damage. The
+        // bytes after this field are unknown, so nothing is reinterpreted.
+        return Err(ColumnarError::future_version(
+            format!("part {part_label} footer"),
+            footer_version,
+            FOOTER_VERSION,
+        ));
+    }
+    if footer_version != 1 && footer_version != FOOTER_VERSION {
         return Err(ColumnarError::quarantine(
             part_label,
             QuarantineReason::BadVersion,
@@ -272,6 +309,13 @@ pub fn decode_footer(
             .try_into()
             .unwrap(),
     );
+    if part_format_version > FORMAT_VERSION {
+        return Err(ColumnarError::future_version(
+            format!("part {part_label}"),
+            part_format_version,
+            FORMAT_VERSION,
+        ));
+    }
     if part_format_version != FORMAT_VERSION {
         return Err(ColumnarError::quarantine(
             part_label,
@@ -355,6 +399,30 @@ pub fn decode_footer(
             .try_into()
             .unwrap(),
     );
+    let column_codecs = if footer_version >= 2 {
+        let count = u32::from_le_bytes(
+            take_slice(body, &mut cursor, 4, part_label)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if count != column_count as usize {
+            return Err(ColumnarError::quarantine(
+                part_label,
+                QuarantineReason::BadLength,
+                format!("codec table count={count} column_count={column_count}"),
+            ));
+        }
+        let mut codecs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let text = read_str_u32(body, &mut cursor).map_err(|_| {
+                ColumnarError::quarantine(part_label, QuarantineReason::BadLength, "column codec")
+            })?;
+            codecs.push((!text.is_empty()).then_some(text));
+        }
+        codecs
+    } else {
+        Vec::new()
+    };
     let footer_body_len = u32::from_le_bytes(
         take_slice(body, &mut cursor, 4, part_label)?
             .try_into()
@@ -396,6 +464,7 @@ pub fn decode_footer(
         marks_offset,
         summaries_offset,
         parts_count,
+        column_codecs,
         footer_crc32: stored_crc,
     };
     footer.validate(header, file_len, footer_start, part_label)?;
@@ -577,6 +646,7 @@ mod tests {
             marks_offset: 260,
             summaries_offset: 300,
             parts_count: 1,
+            column_codecs: vec![None, None],
             footer_crc32: 0,
         };
         footer.seal();
@@ -647,18 +717,38 @@ mod tests {
             Some(QuarantineReason::BadMagic)
         );
 
-        // Footer version.
+        // Footer version: `T217` classifies a newer footer as an incompatible
+        // upgrade (the remaining bytes have an unknown layout), never as damage
+        // the repair path may silently rebuild over.
         let mut file = assemble(&footer, 400);
-        file[footer_start + 4..footer_start + 6].copy_from_slice(&2u16.to_le_bytes());
+        file[footer_start + 4..footer_start + 6].copy_from_slice(&3u16.to_le_bytes());
         reseal_at(&mut file, footer_start, body_len);
-        assert_eq!(
-            decode_footer(&file, &header, "p").unwrap_err().quarantine_reason(),
-            Some(QuarantineReason::BadVersion)
-        );
+        assert!(matches!(
+            decode_footer(&file, &header, "p").unwrap_err(),
+            ColumnarError::FutureVersion {
+                found: 3,
+                supported: FOOTER_VERSION,
+                ..
+            }
+        ));
 
         // Part format version.
         let mut file = assemble(&footer, 400);
         file[footer_start + 6..footer_start + 8].copy_from_slice(&2u16.to_le_bytes());
+        reseal_at(&mut file, footer_start, body_len);
+        assert!(matches!(
+            decode_footer(&file, &header, "p").unwrap_err(),
+            ColumnarError::FutureVersion {
+                found: 2,
+                supported: FORMAT_VERSION,
+                ..
+            }
+        ));
+
+        // A tampered version below the supported range is damage, and keeps the
+        // quarantine path (`T217`).
+        let mut file = assemble(&footer, 400);
+        file[footer_start + 6..footer_start + 8].copy_from_slice(&0u16.to_le_bytes());
         reseal_at(&mut file, footer_start, body_len);
         assert_eq!(
             decode_footer(&file, &header, "p").unwrap_err().quarantine_reason(),
@@ -705,6 +795,6 @@ mod tests {
         assert_eq!(&FOOTER_MAGIC, b"CLF1");
         assert_eq!(&BLOCK_MAGIC, b"SSB1");
         assert_eq!(FORMAT_VERSION, 1);
-        assert_eq!(FOOTER_VERSION, 1);
+        assert_eq!(FOOTER_VERSION, 2);
     }
 }

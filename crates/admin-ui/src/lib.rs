@@ -1,6 +1,8 @@
 //! Cerebro-like cluster map and Kibana-like console (009).
 
 pub mod audit;
+#[cfg(feature = "ch-ui")]
+pub mod clickhouse;
 pub mod console;
 pub mod ui_time;
 pub mod cluster_ops;

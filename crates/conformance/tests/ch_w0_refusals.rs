@@ -17,41 +17,14 @@ use spacestorage_chsql::parse;
 /// A parser-level refusal: statement text, code and the identifier the message
 /// must name.
 const PARSE_ROWS: &[(&str, &str, u32, &str)] = &[
-    (
-        "statement",
-        "TRUNCATE TABLE t",
-        NOT_IMPLEMENTED,
-        "TRUNCATE",
-    ),
-    (
-        "select clause",
-        "SELECT a FROM t GROUP BY a",
-        NOT_IMPLEMENTED,
-        "GROUP BY",
-    ),
-    (
-        "select clause",
-        "SELECT DISTINCT a FROM t",
-        NOT_IMPLEMENTED,
-        "DISTINCT",
-    ),
-    (
-        "subquery",
-        "SELECT a FROM (SELECT a FROM t)",
-        spacestorage_chsql::refusal::SYNTAX_ERROR,
-        "subquery",
-    ),
-    (
-        "function",
-        "SELECT count(a) FROM t",
-        UNKNOWN_FUNCTION,
-        "count",
-    ),
+    // `025` T257 implemented TRUNCATE, so the statement surface keeps a row
+    // with a verb that is still refused by name.
+    ("statement", "KILL QUERY WHERE 1", NOT_IMPLEMENTED, "KILL"),
     (
         "partition helper",
-        "SELECT toYYYYMM(d) FROM t",
+        "SELECT dictGet('d', 'v') FROM t",
         UNKNOWN_FUNCTION,
-        "toYYYYMM",
+        "dictGet",
     ),
     (
         "table function",
@@ -72,22 +45,27 @@ const PARSE_ROWS: &[(&str, &str, u32, &str)] = &[
         "LIKE",
     ),
     (
+        // `025` T168 implements AggregateFunction; a type outside the inventory
+        // keeps the surface refused by name.
         "type",
-        "CREATE TABLE t (a Nullable(UInt64)) ENGINE = MergeTree() ORDER BY a",
+        "CREATE TABLE t (a Interval) ENGINE = MergeTree() ORDER BY a",
         NOT_IMPLEMENTED,
-        "Nullable",
+        "Interval",
     ),
     (
+        // `Replicated*` left this row in `025` W4 (`T183`): the family is a
+        // real engine now, so an engine the product still does not build keeps
+        // the parser-level refusal covered.
         "engine",
-        "CREATE TABLE t (a UInt64) ENGINE = Log() ORDER BY a",
+        "CREATE TABLE t (a UInt64) ENGINE = Kafka() ORDER BY a",
         NOT_IMPLEMENTED,
-        "Log",
+        "Kafka",
     ),
     (
         "DDL clause",
-        "CREATE TABLE t (a UInt64) ENGINE = MergeTree() ORDER BY a TTL a",
+        "CREATE TABLE t (a UInt64) ENGINE = MergeTree() ORDER BY a SETTINGS index_granularity = 8192 PROJECTION p (SELECT a)",
         NOT_IMPLEMENTED,
-        "TTL",
+        "PROJECTION",
     ),
     (
         "DDL setting",
@@ -96,23 +74,34 @@ const PARSE_ROWS: &[(&str, &str, u32, &str)] = &[
         "storage_policy",
     ),
     (
-        "insert form",
-        "INSERT INTO t FORMAT TSV",
-        NOT_IMPLEMENTED,
-        "INSERT ... FORMAT",
-    ),
-    (
-        "format",
-        "SELECT * FROM t FORMAT XML",
-        NOT_IMPLEMENTED,
-        "XML",
-    ),
-    (
         "multi-statement",
         "SELECT a FROM t; SELECT a FROM t",
         NOT_IMPLEMENTED,
         "multi-statement",
     ),
+];
+
+/// W0 matrix rows that W2 (`025` T143/T145/T152) now implements. They keep
+/// their surface in the matrix, but the row asserts the accepted path —
+/// direct and under `EXPLAIN` — instead of a refusal, so a regression that
+/// restores the `48`/`UNKNOWN_FUNCTION` fails here too.
+const IMPLEMENTED_ROWS: &[(&str, &str)] = &[
+    ("select clause", "SELECT s FROM t GROUP BY s"),
+    ("select clause", "SELECT DISTINCT s FROM t"),
+    ("function", "SELECT count(id) FROM t"),
+    (
+        "type",
+        "CREATE TABLE t (g String, s AggregateFunction(sum, UInt64)) ENGINE = AggregatingMergeTree() ORDER BY g",
+    ),
+    ("subquery", "SELECT s FROM (SELECT s FROM t) AS d"),
+    ("engine", "CREATE TABLE t (a UInt64) ENGINE = Log"),
+    // `025` T172 makes the date helpers real; the partition-helper surface is
+    // still covered above by a name the registry does not implement.
+    ("partition helper", "SELECT toYYYYMM(d) FROM t"),
+    // `025` T173 recognizes `FORMAT` in both directions; the surface stays in
+    // the matrix and asserts that it parses and binds.
+    ("insert form", "INSERT INTO t FORMAT TSV"),
+    ("format", "SELECT * FROM t FORMAT XML"),
 ];
 
 fn assert_named(sql: &str, code: u32, needle: &str) -> spacestorage_chsql::ClickHouseError {
@@ -127,6 +116,20 @@ fn wave0_refusal_matrix_names_every_surface() {
     let mut surfaces = std::collections::BTreeSet::new();
     for (surface, sql, code, needle) in PARSE_ROWS {
         assert_named(sql, *code, needle);
+        surfaces.insert(*surface);
+    }
+
+    // W2 implements these former refusals; the surface stays in the matrix and
+    // the accepted binding path is asserted.
+    for (surface, sql) in IMPLEMENTED_ROWS {
+        let parsed = parse(sql).unwrap_or_else(|error| panic!("{sql} must parse: {error}"));
+        spacestorage_chsql::sema::bind_with(
+            &parsed,
+            &spacestorage_chsql::sema::SingleTable(&support::ch::descriptor()),
+            "default",
+            "default",
+        )
+        .unwrap_or_else(|error| panic!("{sql} must bind: {error}"));
         surfaces.insert(*surface);
     }
 
@@ -210,11 +213,28 @@ fn wave0_refusal_matrix_names_every_surface() {
 fn wave0_explain_refuses_like_execution() {
     for (surface, sql, code, needle) in PARSE_ROWS {
         let direct = assert_named(sql, *code, needle);
-        let explained = parse(&format!("EXPLAIN {sql}")).expect_err(surface);
+        let explained = support::ch::refusal_of(&format!("EXPLAIN {sql}"));
         assert_eq!(explained.code, direct.code, "{surface}: {explained}");
         assert!(
             explained.message.contains(needle),
             "{surface}: EXPLAIN dropped {needle:?}: {explained}"
         );
+    }
+
+    // The same binding path now accepts what W2 implements, with and without
+    // `EXPLAIN`: the plan is delegated to the inner statement.
+    for (surface, sql) in IMPLEMENTED_ROWS {
+        let direct = parse(sql).unwrap_or_else(|error| panic!("{surface}: {error}"));
+        let explained = parse(&format!("EXPLAIN {sql}"))
+            .unwrap_or_else(|error| panic!("{surface}: EXPLAIN {error}"));
+        for parsed in [&direct, &explained] {
+            spacestorage_chsql::sema::bind_with(
+                parsed,
+                &spacestorage_chsql::sema::SingleTable(&support::ch::descriptor()),
+                "default",
+                "default",
+            )
+            .unwrap_or_else(|error| panic!("{surface}: {error}"));
+        }
     }
 }

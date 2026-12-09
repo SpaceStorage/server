@@ -28,8 +28,15 @@ where
                 if position > 0 {
                     out.push_byte(b'\t')?;
                 }
-                let text = value_text(column.domain, &decoded[position][row])?;
-                write_escaped(&text, out)?;
+                let value = &decoded[position][row];
+                if matches!(value, spacestorage_query::relational::LiteralValue::Null) {
+                    // ClickHouse TSV spells NULL as the literal `\N`, not as an
+                    // escaped empty field (`FR-CH-047`).
+                    out.push(b"\\N")?;
+                } else {
+                    let text = value_text(column.domain.clone(), value)?;
+                    write_escaped(&text, out)?;
+                }
             }
             out.push_byte(b'\n')?;
         }
@@ -67,15 +74,15 @@ mod tests {
         ColumnarResult {
             schema: vec![ColumnMeta {
                 name: "v".into(),
-                domain,
+                domain: domain.clone(),
                 nullable: false,
             }],
             batches: vec![ColumnBatch {
                 rows,
                 columns: vec![EncodedColumn {
                     ordinal: 0,
-                    domain,
-                    plain: crate::plain::encode_column(domain, &values).unwrap(),
+                    domain: domain.clone(),
+                    plain: crate::plain::encode_column(domain.clone(), &values).unwrap(),
                     nulls: None,
                 }],
             }],

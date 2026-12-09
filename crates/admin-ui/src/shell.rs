@@ -21,6 +21,9 @@ pub enum ShellSection {
     Browse,
     // Native CQL engine console (`cassandra-ui.js`). Cluster-scoped only.
     Cassandra,
+    // ClickHouse analytics console (`ch-ui.js`, `FR-CH-222`–`FR-CH-227`).
+    // Cluster-scoped only and mounted only when a ClickHouse engine is open.
+    ClickHouse,
     // `023` search console (`FR-OS-1614`). Every section is deep-linkable.
     Indices,
     Shards,
@@ -38,6 +41,8 @@ pub enum ShellSection {
 impl ShellSection {
     pub fn from_path(path: &str) -> Option<Self> {
         let path = path.trim_end_matches('/');
+        // The ClickHouse console only exists in a build that links it.
+        let clickhouse = cfg!(feature = "ch-ui");
         match path {
             "/ui/overview" => Some(Self::Overview),
             p if p == "/ui/namespaces" || p.starts_with("/ui/namespaces/") => {
@@ -52,6 +57,7 @@ impl ShellSection {
             "/ui/map" => Some(Self::Map),
             "/ui/browse" => Some(Self::Browse),
             p if p == "/ui/cassandra" || p.starts_with("/ui/cassandra/") => Some(Self::Cassandra),
+            p if clickhouse && (p == "/ui/ch" || p.starts_with("/ui/ch/")) => Some(Self::ClickHouse),
             p if p == "/ui/indices" || p.starts_with("/ui/indices/") => Some(Self::Indices),
             "/ui/shards" => Some(Self::Shards),
             "/ui/data-streams" => Some(Self::DataStreams),
@@ -78,6 +84,7 @@ impl ShellSection {
             Self::Map => "map",
             Self::Browse => "browse",
             Self::Cassandra => "cassandra",
+            Self::ClickHouse => "clickhouse",
             Self::Indices => "indices",
             Self::Shards => "shards",
             Self::DataStreams => "data-streams",
@@ -103,6 +110,7 @@ impl ShellSection {
             Self::Map => "Cluster map",
             Self::Browse => "Browse",
             Self::Cassandra => "Cassandra",
+            Self::ClickHouse => "ClickHouse",
             Self::Indices => "Indices",
             Self::Shards => "Shards",
             Self::DataStreams => "Data streams",
@@ -129,6 +137,7 @@ impl ShellSection {
             Self::Map => "/ui/map",
             Self::Browse => "/ui/browse",
             Self::Cassandra => "/ui/cassandra",
+            Self::ClickHouse => "/ui/ch",
             Self::Indices => "/ui/indices",
             Self::Shards => "/ui/shards",
             Self::DataStreams => "/ui/data-streams",
@@ -156,6 +165,7 @@ impl ShellSection {
                 | Self::Map
                 | Self::Browse
                 | Self::Cassandra
+                | Self::ClickHouse
         )
     }
 
@@ -200,6 +210,7 @@ pub fn nav_sections(aff: &UiAffordances) -> Vec<ShellSection> {
         Map,
         Browse,
         Cassandra,
+        ClickHouse,
         Indices,
         Shards,
         DataStreams,

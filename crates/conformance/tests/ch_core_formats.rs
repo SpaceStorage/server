@@ -104,18 +104,18 @@ fn all_types() -> (ColumnarResult, Vec<Vec<LiteralValue>>) {
     let mut columns = Vec::new();
     let mut schema = Vec::new();
     let mut expected = Vec::new();
-    for (ordinal, domain) in DOMAINS.iter().copied().enumerate() {
-        let values = sample(domain);
+    for (ordinal, domain) in DOMAINS.iter().cloned().enumerate() {
+        let values = sample(domain.clone());
         expected.push(values.clone());
         columns.push(EncodedColumn {
             ordinal: ordinal as u16,
-            domain,
-            plain: spacestorage_columnar::plain::encode_column(domain, &values).unwrap(),
+            domain: domain.clone(),
+            plain: spacestorage_columnar::plain::encode_column(domain.clone(), &values).unwrap(),
             nulls: None,
         });
         schema.push(ColumnMeta {
             name: format!("c{ordinal}"),
-            domain,
+            domain: domain.clone(),
             nullable: false,
         });
     }
@@ -241,10 +241,10 @@ fn decode_native(bytes: &[u8]) -> Vec<NativeBlock> {
             assert_eq!(reader.byte(), 0, "custom_serialization");
             let domain = DOMAINS
                 .get(ordinal)
-                .copied()
+                .cloned()
                 .unwrap_or_else(|| panic!("block has more columns than domains"));
             let column: Vec<LiteralValue> =
-                (0..rows).map(|_| read_value(&mut reader, domain)).collect();
+                (0..rows).map(|_| read_value(&mut reader, domain.clone())).collect();
             values.push(column);
         }
         blocks.push(NativeBlock {
@@ -355,6 +355,7 @@ fn expected_text(value: &LiteralValue) -> String {
             other => panic!("no text for DateTime({other})"),
         }
         .into(),
+        other => panic!("no W1 text for {other:?}"),
     }
 }
 
@@ -370,6 +371,7 @@ fn expected_json(value: &LiteralValue) -> serde_json::Value {
         LiteralValue::Date(_) | LiteralValue::DateTime(_) => {
             serde_json::json!(expected_text(value))
         }
+        other => panic!("no W1 json for {other:?}"),
     }
 }
 
@@ -406,7 +408,7 @@ fn all_five_formats_round_trip_all_13_types() {
     let block = &native[0];
     assert_eq!(block.rows, 3);
     assert_eq!(block.names.len(), DOMAINS.len());
-    for (ordinal, domain) in DOMAINS.iter().copied().enumerate() {
+    for (ordinal, domain) in DOMAINS.iter().cloned().enumerate() {
         assert_eq!(block.names[ordinal], format!("c{ordinal}"));
         assert_eq!(block.types[ordinal], expected_type(domain));
         assert_eq!(block.values[ordinal], expected[ordinal], "native column {ordinal}");
@@ -414,7 +416,7 @@ fn all_five_formats_round_trip_all_13_types() {
 
     let rowbinary = decode_rowbinary(&encode_format(&result, FormatKind::RowBinary), 3);
     for (row, values) in rowbinary.iter().enumerate() {
-        for (ordinal, domain) in DOMAINS.iter().copied().enumerate() {
+        for (ordinal, domain) in DOMAINS.iter().cloned().enumerate() {
             assert_eq!(
                 values[ordinal], expected[ordinal][row],
                 "rowbinary row {row} column {ordinal} ({})",
@@ -535,16 +537,16 @@ fn jsoneachrow_number_date_and_utf8_representation() {
     let names = ["n", "f", "d", "dt", "s"];
     let mut columns = Vec::new();
     let mut schema = Vec::new();
-    for (ordinal, domain) in domains.iter().copied().enumerate() {
+    for (ordinal, domain) in domains.iter().cloned().enumerate() {
         columns.push(EncodedColumn {
             ordinal: ordinal as u16,
-            domain,
-            plain: spacestorage_columnar::plain::encode_column(domain, &values[ordinal]).unwrap(),
+            domain: domain.clone(),
+            plain: spacestorage_columnar::plain::encode_column(domain.clone(), &values[ordinal]).unwrap(),
             nulls: None,
         });
         schema.push(ColumnMeta {
             name: names[ordinal].into(),
-            domain,
+            domain: domain.clone(),
             nullable: false,
         });
     }
@@ -582,18 +584,18 @@ fn empty_result_has_the_right_shape() {
     let mut schema = Vec::new();
     for (ordinal, domain) in [ValueDomain::Uint64, ValueDomain::Utf8]
         .iter()
-        .copied()
+        .cloned()
         .enumerate()
     {
         columns.push(EncodedColumn {
             ordinal: ordinal as u16,
-            domain,
-            plain: spacestorage_columnar::plain::encode_column(domain, &[]).unwrap(),
+            domain: domain.clone(),
+            plain: spacestorage_columnar::plain::encode_column(domain.clone(), &[]).unwrap(),
             nulls: None,
         });
         schema.push(ColumnMeta {
             name: format!("c{ordinal}"),
-            domain,
+            domain: domain.clone(),
             nullable: false,
         });
     }
@@ -702,15 +704,15 @@ fn one_column(domain: ValueDomain, values: Vec<LiteralValue>) -> ColumnarResult 
     ColumnarResult {
         schema: vec![ColumnMeta {
             name: "v".into(),
-            domain,
+            domain: domain.clone(),
             nullable: false,
         }],
         batches: vec![ColumnBatch {
             rows,
             columns: vec![EncodedColumn {
                 ordinal: 0,
-                domain,
-                plain: spacestorage_columnar::plain::encode_column(domain, &values).unwrap(),
+                domain: domain.clone(),
+                plain: spacestorage_columnar::plain::encode_column(domain.clone(), &values).unwrap(),
                 nulls: None,
             }],
         }],

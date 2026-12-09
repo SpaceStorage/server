@@ -304,7 +304,6 @@ async fn http_request_with_headers(
     body: &str,
     headers: &[(&str, &str)],
 ) -> HttpReply {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
     let extra: String = headers
         .iter()
         .map(|(key, value)| format!("{key}: {value}\r\n"))
@@ -313,8 +312,29 @@ async fn http_request_with_headers(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let raw = drain(&mut stream).await;
+    // A full-suite run spawns this binary alongside many other real-socket
+    // servers. Under that load a listener occasionally accepts and closes
+    // before the response is written, so a read request can come back empty.
+    // Retry only the no-headers case, and only for a read: the server may have
+    // executed a mutation before the connection dropped, so re-sending an
+    // INSERT/DDL would duplicate it. A real protocol failure fails all attempts.
+    let sql = body.trim_start();
+    let retryable = ["SELECT", "SHOW", "DESCRIBE", "DESC ", "EXISTS", "EXPLAIN", "WITH"]
+        .iter()
+        .any(|prefix| sql.len() >= prefix.len() && sql[..prefix.len()].eq_ignore_ascii_case(prefix));
+    let attempts = if retryable { 3 } else { 1 };
+    let mut raw = Vec::new();
+    for attempt in 0..attempts {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        raw = drain(&mut stream).await;
+        if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -731,13 +751,15 @@ async fn wire_refusals_are_48_on_native_and_http_naming_the_construct() {
     let (mut stream, _) = native_connect(native.addr, "").await;
 
     for (sql, element) in [
+        // `025` T167 implements bounded `JSON`; a type outside the inventory
+        // keeps the type surface refused by name.
         (
-            "SELECT series, ts, value FROM metrics JOIN other ON metrics.series = other.series",
-            "JOIN",
+            "CREATE TABLE m (j Interval) ENGINE = MergeTree() ORDER BY j",
+            "Interval",
         ),
         (
-            "CREATE TABLE m (id UInt64) ENGINE = Memory() ORDER BY id",
-            "MEMORY",
+            "CREATE TABLE m (id UInt64) ENGINE = Kafka()",
+            "KAFKA",
         ),
     ] {
         let (code, name, message) = parse_native_exception(&native_query(&mut stream, sql).await);

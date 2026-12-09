@@ -39,7 +39,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -142,11 +142,26 @@ pub const CASES: &[Case] = &[
 /// The deterministic fixture both sides index, so a comparison never depends on
 /// a pre-existing corpus.
 pub const FIXTURE_DOCS: &[(&str, &str)] = &[
-    ("1", r#"{"tag":"alpha","n":1,"title":"alpha beta","embedding":[1.0,0.0,0.0]}"#),
-    ("2", r#"{"tag":"alpha","n":2,"title":"beta gamma","embedding":[0.9,0.1,0.0]}"#),
-    ("3", r#"{"tag":"beta","n":3,"title":"alpha alpha","embedding":[0.0,1.0,0.0]}"#),
-    ("4", r#"{"tag":"beta","n":4,"title":"gamma delta","embedding":[0.0,0.0,1.0]}"#),
-    ("5", r#"{"tag":"gamma","n":5,"title":"alpha beta gamma","embedding":[0.7,0.0,0.7]}"#),
+    (
+        "1",
+        r#"{"tag":"alpha","n":1,"title":"alpha beta","embedding":[1.0,0.0,0.0]}"#,
+    ),
+    (
+        "2",
+        r#"{"tag":"alpha","n":2,"title":"beta gamma","embedding":[0.9,0.1,0.0]}"#,
+    ),
+    (
+        "3",
+        r#"{"tag":"beta","n":3,"title":"alpha alpha","embedding":[0.0,1.0,0.0]}"#,
+    ),
+    (
+        "4",
+        r#"{"tag":"beta","n":4,"title":"gamma delta","embedding":[0.0,0.0,1.0]}"#,
+    ),
+    (
+        "5",
+        r#"{"tag":"gamma","n":5,"title":"alpha beta gamma","embedding":[0.7,0.0,0.7]}"#,
+    ),
 ];
 
 /// The mapping both sides create.
@@ -301,9 +316,9 @@ impl Endpoint {
                  so it refuses rather than comparing insecurely"
             ));
         }
-        let rest = raw.strip_prefix("http://").ok_or_else(|| {
-            format!("{ENDPOINT_ENV} must be http://host:port, got [{raw}]")
-        })?;
+        let rest = raw
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("{ENDPOINT_ENV} must be http://host:port, got [{raw}]"))?;
         let (authority, prefix) = match rest.find('/') {
             Some(at) => (&rest[..at], rest[at..].to_string()),
             None => (rest, String::new()),
@@ -397,7 +412,10 @@ impl Endpoint {
             .contains("transfer-encoding: chunked")
         {
             body = decode_chunked(&body).ok_or_else(|| {
-                format!("{} answered chunked but the frame is truncated", self.label())
+                format!(
+                    "{} answered chunked but the frame is truncated",
+                    self.label()
+                )
             })?;
         }
         if body.is_empty() {
@@ -412,23 +430,43 @@ impl Endpoint {
 /// Load the fixture into one side and refresh it.
 async fn prepare_local(lab: &OsLab) -> Result<(), String> {
     let _ = lab.request("DELETE", &format!("/{FIXTURE_INDEX}")).await;
-    let created = lab.json("PUT", &format!("/{FIXTURE_INDEX}"), &json_str(FIXTURE_MAPPING)).await;
+    let created = lab
+        .json(
+            "PUT",
+            &format!("/{FIXTURE_INDEX}"),
+            &json_str(FIXTURE_MAPPING),
+        )
+        .await;
     if created.status != 200 {
-        return Err(format!("local create answered {}: {}", created.status, created.text()));
+        return Err(format!(
+            "local create answered {}: {}",
+            created.status,
+            created.text()
+        ));
     }
     for (id, doc) in FIXTURE_DOCS {
         let reply = lab
-            .json("PUT", &format!("/{FIXTURE_INDEX}/_doc/{id}?refresh=true"), &json_str(doc))
+            .json(
+                "PUT",
+                &format!("/{FIXTURE_INDEX}/_doc/{id}?refresh=true"),
+                &json_str(doc),
+            )
             .await;
         if reply.status != 201 {
-            return Err(format!("local index {id} answered {}: {}", reply.status, reply.text()));
+            return Err(format!(
+                "local index {id} answered {}: {}",
+                reply.status,
+                reply.text()
+            ));
         }
     }
     Ok(())
 }
 
 async fn prepare_remote(endpoint: &Endpoint) -> Result<(), String> {
-    let _ = endpoint.request("DELETE", &format!("/{FIXTURE_INDEX}"), None).await;
+    let _ = endpoint
+        .request("DELETE", &format!("/{FIXTURE_INDEX}"), None)
+        .await;
     let (status, body) = endpoint
         .request("PUT", &format!("/{FIXTURE_INDEX}"), Some(FIXTURE_MAPPING))
         .await?;
@@ -652,7 +690,8 @@ pub fn score_tolerance() -> f64 {
     let Some(root) = workspace_root() else {
         return DEFAULT_SCORE_TOLERANCE;
     };
-    let Ok(body) = std::fs::read_to_string(root.join("specs/023-opensearch/artifacts/perf-profile.json"))
+    let Ok(body) =
+        std::fs::read_to_string(root.join("specs/023-opensearch/artifacts/perf-profile.json"))
     else {
         return DEFAULT_SCORE_TOLERANCE;
     };
@@ -707,8 +746,7 @@ fn decode_chunked(input: &[u8]) -> Option<Vec<u8>> {
 
 /// Standard Base64 for the Basic credential (no external crate).
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let b = [

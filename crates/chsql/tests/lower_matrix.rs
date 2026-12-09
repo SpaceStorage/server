@@ -19,6 +19,7 @@ fn column(name: &str, ordinal: u16, domain: ValueDomain) -> ColumnDef {
         nullable: false,
         default: Some("0".into()),
         comment: None,
+        codec: None,
     }
 }
 
@@ -44,6 +45,7 @@ fn descriptor() -> ColumnarTableInfo {
         index_granularity: 8192,
         settings: Default::default(),
         create_query: String::new(),
+        sample_by: None,
         source: TableSource::User {
             database: "default".into(),
             table: "t".into(),
@@ -116,18 +118,35 @@ fn lower_matrix() {
         }
     ));
 
-    // ORDER BY a non-projected column: Limit → Sort → Project, key kept in both
-    // the Scan projection and the Project items.
+    // ORDER BY a non-projected column: Project → Sort → Project. The hidden sort
+    // key is projected below the Sort and dropped above it.
     let plan = lower_sql("SELECT a FROM t ORDER BY k");
-    let RelationalNode::Sort(sort) = &plan.root else {
-        panic!("expected Sort, got {:?}", plan.root);
+    let RelationalNode::Project(outer) = &plan.root else {
+        panic!("expected Project, got {:?}", plan.root);
     };
-    assert!(matches!(sort.keys[0].expr, Expr::Column(_)));
-    let RelationalNode::Project(project) = sort.input.as_ref() else {
+    assert_eq!(
+        outer
+            .items
+            .iter()
+            .filter_map(|item| match &item.expr {
+                Expr::Column(column) => Some(column.ordinal),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    let RelationalNode::Sort(sort) = outer.input.as_ref() else {
+        panic!("expected Sort under Project");
+    };
+    let Expr::Column(key) = &sort.keys[0].expr else {
+        panic!("expected column sort key, got {:?}", sort.keys[0].expr);
+    };
+    assert_eq!(key.ordinal, 1);
+    let RelationalNode::Project(inner) = sort.input.as_ref() else {
         panic!("expected Project under Sort");
     };
     assert_eq!(
-        project
+        inner
             .items
             .iter()
             .filter_map(|item| match &item.expr {
@@ -137,7 +156,7 @@ fn lower_matrix() {
             .collect::<Vec<_>>(),
         vec![0, 2]
     );
-    let RelationalNode::Scan(scan) = project.input.as_ref() else {
+    let RelationalNode::Scan(scan) = inner.input.as_ref() else {
         panic!("expected Scan under Project");
     };
     assert_eq!(

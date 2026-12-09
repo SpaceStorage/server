@@ -243,6 +243,8 @@ pub fn lex(sql: &str) -> Result<Vec<Token>, ClickHouseError> {
             }
             '(' => one(&mut tokens, TokenKind::LParen, start, end_at(i + 1), "("),
             ')' => one(&mut tokens, TokenKind::RParen, start, end_at(i + 1), ")"),
+            '[' => one(&mut tokens, TokenKind::LBracket, start, end_at(i + 1), "["),
+            ']' => one(&mut tokens, TokenKind::RBracket, start, end_at(i + 1), "]"),
             ',' => one(&mut tokens, TokenKind::Comma, start, end_at(i + 1), ","),
             '.' => one(&mut tokens, TokenKind::Dot, start, end_at(i + 1), "."),
             ';' => one(
@@ -252,6 +254,22 @@ pub fn lex(sql: &str) -> Result<Vec<Token>, ClickHouseError> {
                 end_at(i + 1),
                 ";",
             ),
+            '{' => one(&mut tokens, TokenKind::LBrace, start, end_at(i + 1), "{"),
+            '}' => one(&mut tokens, TokenKind::RBrace, start, end_at(i + 1), "}"),
+            ':' => {
+                if peek(i + 1) == Some(':') {
+                    one(
+                        &mut tokens,
+                        TokenKind::DoubleColon,
+                        start,
+                        end_at(i + 2),
+                        "::",
+                    );
+                    i += 1;
+                } else {
+                    one(&mut tokens, TokenKind::Colon, start, end_at(i + 1), ":");
+                }
+            }
             '*' => one(&mut tokens, TokenKind::Star, start, end_at(i + 1), "*"),
             '+' => one(&mut tokens, TokenKind::Plus, start, end_at(i + 1), "+"),
             '%' => one(&mut tokens, TokenKind::Percent, start, end_at(i + 1), "%"),

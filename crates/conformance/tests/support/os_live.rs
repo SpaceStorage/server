@@ -33,8 +33,7 @@ pub const AUTH: &str = "Basic ZGVtbzpkZW1v";
 
 /// Standard Base64, used by the security lab to build a real Basic credential.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let b = [
@@ -186,9 +185,13 @@ impl OsLab {
             .await
             .expect("open search engine"),
         );
-        let (port, cancel, accept) =
-            spawn_endpoint(Arc::clone(&catalog), Arc::clone(&engine), limits.clone(), security.clone())
-                .await;
+        let (port, cancel, accept) = spawn_endpoint(
+            Arc::clone(&catalog),
+            Arc::clone(&engine),
+            limits.clone(),
+            security.clone(),
+        )
+        .await;
         Self {
             root,
             data,
@@ -234,9 +237,13 @@ impl OsLab {
             .expect("reopen search engine"),
         );
         self.engine = Arc::clone(&engine);
-        let (port, cancel, accept) =
-            spawn_endpoint(Arc::clone(&self.catalog), engine, self.limits.clone(), self.security.clone())
-                .await;
+        let (port, cancel, accept) = spawn_endpoint(
+            Arc::clone(&self.catalog),
+            engine,
+            self.limits.clone(),
+            self.security.clone(),
+        )
+        .await;
         self.port = port;
         self.cancel = cancel;
         self.accept = accept;
@@ -255,12 +262,7 @@ impl OsLab {
 
     /// Rewrite one shard's manifest, leaving the other shards `Active`
     /// (multi-shard `red` with a single unavailable primary).
-    pub fn force_shard_state_on(
-        &self,
-        index: &str,
-        shard_id: u32,
-        state: ShardManifestState,
-    ) {
+    pub fn force_shard_state_on(&self, index: &str, shard_id: u32, state: ShardManifestState) {
         let handle = self.engine.index(index).expect("index exists");
         let entry = handle
             .shard_table()
@@ -270,7 +272,11 @@ impl OsLab {
         self.write_manifest_state(entry, state);
     }
 
-    fn write_manifest_state(&self, entry: &spacestorage_search::index::ShardEntry, state: ShardManifestState) {
+    fn write_manifest_state(
+        &self,
+        entry: &spacestorage_search::index::ShardEntry,
+        state: ShardManifestState,
+    ) {
         let dir = entry.store.paths().shard_dir.clone();
         let mut manifest = ShardManifest::read(&dir).expect("read shard manifest");
         manifest.state = state;
@@ -368,13 +374,8 @@ impl OsLab {
     ) -> Reply {
         let header = format!("{scheme} {credential}");
         let bytes = serde_json::to_vec(body).expect("serialize request body");
-        self.request_with(
-            method,
-            path,
-            &[("Authorization", header.as_str())],
-            &bytes,
-        )
-        .await
+        self.request_with(method, path, &[("Authorization", header.as_str())], &bytes)
+            .await
     }
 
     /// Write raw bytes and read exactly one framed response.
@@ -497,11 +498,11 @@ impl HarnessCatalog {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("read {}: {error}", self.path.display())),
         };
-        let mut rows: std::collections::HashMap<uuid::Uuid, std::collections::HashMap<String, Vec<u8>>> =
-            std::collections::HashMap::new();
-        let mut guard = catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut rows: std::collections::HashMap<
+            uuid::Uuid,
+            std::collections::HashMap<String, Vec<u8>>,
+        > = std::collections::HashMap::new();
+        let mut guard = catalog.write().unwrap_or_else(|poison| poison.into_inner());
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let value: Value = serde_json::from_str(line)
                 .map_err(|error| format!("catalog line is not JSON: {error}"))?;
@@ -529,10 +530,9 @@ impl HarnessCatalog {
                     }
                 }
                 Some("row") => {
-                    let id = uuid::Uuid::parse_str(
-                        value["id"].as_str().ok_or("row line has no id")?,
-                    )
-                    .map_err(|error| format!("row id: {error}"))?;
+                    let id =
+                        uuid::Uuid::parse_str(value["id"].as_str().ok_or("row line has no id")?)
+                            .map_err(|error| format!("row id: {error}"))?;
                     let key = String::from_utf8(
                         hex::decode(value["key"].as_str().unwrap_or_default())
                             .map_err(|error| format!("row key: {error}"))?,
@@ -578,9 +578,7 @@ impl HarnessCatalog {
             .to_string();
             append_line(&put_path, &line)
         });
-        let mut guard = catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut guard = catalog.write().unwrap_or_else(|poison| poison.into_inner());
         guard.set_durable_hooks(Some(put), Some(create));
     }
 }
@@ -616,9 +614,7 @@ fn handler(
     security: Option<Arc<SecurityModel>>,
 ) -> Arc<ElasticsearchHandler> {
     let limit_services = match limits {
-        Some(limits) => {
-            LimitServices::with_fixed(Arc::new(SessionCounters::new()), limits)
-        }
+        Some(limits) => LimitServices::with_fixed(Arc::new(SessionCounters::new()), limits),
         None => LimitServices::built_in(),
     };
     let mut handler = ElasticsearchHandler::with_limits(catalog, limit_services);
@@ -634,7 +630,9 @@ async fn spawn_endpoint(
     limits: Option<Limits>,
     security: Option<Arc<SecurityModel>>,
 ) -> (u16, CancellationToken, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind os endpoint");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind os endpoint");
     let port = listener.local_addr().expect("local addr").port();
     let cancel = CancellationToken::new();
     let handler = handler(catalog, engine, limits, security);
@@ -743,12 +741,7 @@ pub async fn spawn_peer_endpoint(
 
 /// Build one HTTP/1.1 request. `Connection: close` is the default; content type
 /// and length are added unless the caller supplied them.
-pub fn encode_request(
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-) -> Vec<u8> {
+pub fn encode_request(method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
     let has = |name: &str| {
         headers
             .iter()
@@ -904,7 +897,11 @@ impl OsClient {
             .unwrap_or(0);
         while self.buf.len() < length {
             let mut chunk = [0u8; 16 * 1024];
-            let read = self.stream.read(&mut chunk).await.expect("read response body");
+            let read = self
+                .stream
+                .read(&mut chunk)
+                .await
+                .expect("read response body");
             assert!(read > 0, "connection closed inside a response body");
             self.buf.extend_from_slice(&chunk[..read]);
         }
@@ -1047,14 +1044,62 @@ pub const TSDS_BASE_MS: i64 = 1_704_067_200_000;
 /// Eight documents across three series and four one-minute windows.
 pub fn tsds_samples() -> Vec<TsdsSample> {
     vec![
-        TsdsSample { host: "a", region: "eu", ts_ms: TSDS_BASE_MS, latency: 10.0, requests: 1.0 },
-        TsdsSample { host: "b", region: "eu", ts_ms: TSDS_BASE_MS + 500, latency: 40.0, requests: 2.0 },
-        TsdsSample { host: "a", region: "eu", ts_ms: TSDS_BASE_MS + 1_500, latency: 20.0, requests: 3.0 },
-        TsdsSample { host: "b", region: "eu", ts_ms: TSDS_BASE_MS + 61_000, latency: 50.0, requests: 4.0 },
-        TsdsSample { host: "a", region: "eu", ts_ms: TSDS_BASE_MS + 61_500, latency: 30.0, requests: 5.0 },
-        TsdsSample { host: "c", region: "us", ts_ms: TSDS_BASE_MS + 121_000, latency: 60.0, requests: 6.0 },
-        TsdsSample { host: "c", region: "us", ts_ms: TSDS_BASE_MS + 121_500, latency: 70.0, requests: 7.0 },
-        TsdsSample { host: "a", region: "eu", ts_ms: TSDS_BASE_MS + 181_000, latency: 80.0, requests: 8.0 },
+        TsdsSample {
+            host: "a",
+            region: "eu",
+            ts_ms: TSDS_BASE_MS,
+            latency: 10.0,
+            requests: 1.0,
+        },
+        TsdsSample {
+            host: "b",
+            region: "eu",
+            ts_ms: TSDS_BASE_MS + 500,
+            latency: 40.0,
+            requests: 2.0,
+        },
+        TsdsSample {
+            host: "a",
+            region: "eu",
+            ts_ms: TSDS_BASE_MS + 1_500,
+            latency: 20.0,
+            requests: 3.0,
+        },
+        TsdsSample {
+            host: "b",
+            region: "eu",
+            ts_ms: TSDS_BASE_MS + 61_000,
+            latency: 50.0,
+            requests: 4.0,
+        },
+        TsdsSample {
+            host: "a",
+            region: "eu",
+            ts_ms: TSDS_BASE_MS + 61_500,
+            latency: 30.0,
+            requests: 5.0,
+        },
+        TsdsSample {
+            host: "c",
+            region: "us",
+            ts_ms: TSDS_BASE_MS + 121_000,
+            latency: 60.0,
+            requests: 6.0,
+        },
+        TsdsSample {
+            host: "c",
+            region: "us",
+            ts_ms: TSDS_BASE_MS + 121_500,
+            latency: 70.0,
+            requests: 7.0,
+        },
+        TsdsSample {
+            host: "a",
+            region: "eu",
+            ts_ms: TSDS_BASE_MS + 181_000,
+            latency: 80.0,
+            requests: 8.0,
+        },
     ]
 }
 
@@ -1152,12 +1197,12 @@ pub async fn tsds_native_windows(
     interval_ms: i64,
     kind: spacestorage_query::AggFn,
 ) -> std::collections::BTreeMap<i64, f64> {
-    use std::sync::Arc;
     use spacestorage_timeseries::{
-        AggregateArgs, AppendArgs, AppendSeries, EngineConfig, FixedClock, Labels, Sample, Selector,
-        TimeSeriesEngine,
+        AggregateArgs, AppendArgs, AppendSeries, EngineConfig, FixedClock, Labels, Sample,
+        Selector, TimeSeriesEngine,
     };
     use spacestorage_types::{ContainerSchema, Field, ValueDomain};
+    use std::sync::Arc;
 
     let mut groups: std::collections::BTreeMap<(String, String), Vec<Sample>> =
         std::collections::BTreeMap::new();
@@ -1189,19 +1234,33 @@ pub async fn tsds_native_windows(
         .collect();
     let schema = ContainerSchema {
         fields: vec![
-            Field { name: "@timestamp".into(), domain: ValueDomain::Timestamp, nullable: false },
-            Field { name: "host".into(), domain: ValueDomain::Utf8, nullable: false },
-            Field { name: "region".into(), domain: ValueDomain::Utf8, nullable: false },
-            Field { name: metric.into(), domain: ValueDomain::Float64, nullable: false },
+            Field {
+                name: "@timestamp".into(),
+                domain: ValueDomain::Timestamp,
+                nullable: false,
+            },
+            Field {
+                name: "host".into(),
+                domain: ValueDomain::Utf8,
+                nullable: false,
+            },
+            Field {
+                name: "region".into(),
+                domain: ValueDomain::Utf8,
+                nullable: false,
+            },
+            Field {
+                name: metric.into(),
+                domain: ValueDomain::Float64,
+                nullable: false,
+            },
         ],
     };
     let config = EngineConfig::new("os-tsds", format!("native.{metric}"), schema);
-    let engine = TimeSeriesEngine::open_memory(
-        config,
-        Arc::new(FixedClock::new(TSDS_BASE_MS + 86_400_000)),
-    )
-    .await
-    .expect("open native fixture engine");
+    let engine =
+        TimeSeriesEngine::open_memory(config, Arc::new(FixedClock::new(TSDS_BASE_MS + 86_400_000)))
+            .await
+            .expect("open native fixture engine");
     engine
         .append(AppendArgs::new(series))
         .await
@@ -1218,7 +1277,10 @@ pub async fn tsds_native_windows(
     for series in result.series {
         for sample in series.samples {
             let value = sample.as_f64().expect("scalar native sample");
-            if matches!(fold_kind, spacestorage_query::AggFn::Count | spacestorage_query::AggFn::Sum) {
+            if matches!(
+                fold_kind,
+                spacestorage_query::AggFn::Count | spacestorage_query::AggFn::Sum
+            ) {
                 *out.entry(sample.ts).or_insert(0.0) += value;
             } else if matches!(fold_kind, spacestorage_query::AggFn::Min) {
                 out.entry(sample.ts)

@@ -13,6 +13,9 @@ path = "src/main.rs"
 [features]
 default = []
 clickhouse = ["spacestorage-node/clickhouse"]
+# `025` W6: serve the `/ui/ch` console. Separate from `clickhouse` so a build
+# can ship the analytics front end without the admin UI.
+ch-ui = ["clickhouse", "spacestorage-node/ch-ui"]
 ch-failpoints = ["spacestorage-node/ch-failpoints"]
 
 [dependencies]
@@ -23,3 +26,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+
+[dev-dependencies]
+# `T235`: the crash matrix spawns this package's own binary
+# (`CARGO_BIN_EXE_spacestoraged`) and names the seam registry it arms.
+tempfile = { workspace = true }
+spacestorage-columnar = { path = "../columnar" }

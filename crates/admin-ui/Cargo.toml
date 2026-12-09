@@ -11,6 +11,12 @@ publish = false
 default = []
 # Slice 11: serve /ui/* and /v1/cluster/map|/v1/console/*
 ui = []
+# `025` W6: the ClickHouse console's shell section (`/ui/ch`) and its assets.
+# The panels are engine code and live in the node, so this feature only gates
+# the section markup: `spacestorage-admin-ui` keeps no analytics dependency and a
+# build without `ch-ui` links no console code (`FR-CH-222`–`FR-CH-227`,
+# "absent, not fake").
+ch-ui = ["ui"]
 
 [dependencies]
 tokio = { workspace = true }

@@ -2405,6 +2405,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2575,6 +2581,7 @@ dependencies = [
 name = "spacestorage-chsql"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "serde_json",
  "spacestorage-query",
  "spacestorage-types",
@@ -2614,10 +2621,18 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "crc32fast",
+ "libc",
+ "md-5",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
+ "sha2",
+ "siphasher",
+ "spacestorage-authz",
  "spacestorage-codec",
+ "spacestorage-crypto",
+ "spacestorage-internode",
  "spacestorage-observability",
  "spacestorage-query",
  "spacestorage-storage",
@@ -2626,7 +2641,9 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "twox-hash",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2657,10 +2674,13 @@ name = "spacestorage-conformance"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
+ "crc32fast",
  "flate2",
  "futures",
  "hex",
+ "http-body-util",
  "md-5",
  "openraft",
  "parking_lot",
@@ -2708,6 +2728,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tower",
  "uuid",
 ]
 
@@ -2727,6 +2748,7 @@ dependencies = [
  "spacestorage-membership",
  "spacestorage-observability",
  "spacestorage-placement",
+ "spacestorage-query",
  "spacestorage-storage",
  "spacestorage-tenancy",
  "tempfile",
@@ -3339,8 +3361,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "spacestorage-columnar",
  "spacestorage-config",
  "spacestorage-node",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3668,6 +3692,9 @@ name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+dependencies = [
+ "rand 0.9.5",
+]
 
 [[package]]
 name = "typenum"
@@ -3763,6 +3790,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 
