@@ -34,7 +34,8 @@ pub use cassandra_inventory::{
     cassandra_keyspace_descriptor, cassandra_table_descriptor,
 };
 pub use catalog::{
-    Catalog, ContainerCatalog, DurableCreateHook, DurablePutHook, TypeCatalog, WriteInterceptorHook,
+    Catalog, ContainerCatalog, DurableCreateHook, DurableDeleteHook, DurablePutHook, TypeCatalog,
+    WriteInterceptorHook,
 };
 pub use cql::{
     BigInt, CqlDecimal, CqlDuration, CqlType, CqlTypeError, CqlValue, CqlValueError,

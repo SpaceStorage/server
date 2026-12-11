@@ -15,6 +15,8 @@ Little-endian:
 
 `messageLength` must be at least 16 and at most `limits.max_query_text`. A larger declared length is `limit_exceeded:query_text` and the socket closes. The bytes are not truncated into a shorter document.
 
+A single document inside a section is bounded by the advertised `maxBsonObjectSize` = `min(limits.max_value, limits.max_query_text)`. A document over that cap is `limit_exceeded:document` (code 10334) and the command writes nothing. The MongoDB constants (16 MiB object, 48 MiB message) are not advertised and do not raise either cap.
+
 ## Signature (`ProtocolFamily::MongoDb`)
 
 `peek_signature` deadline is 1 second (`DEFAULT_HANDSHAKE_TIMEOUT`).
@@ -86,14 +88,16 @@ Both succeed without authentication and without a user database. Body (fields th
   "isWritablePrimary": true,
   "minWireVersion": 6,
   "maxWireVersion": 17,
-  "maxBsonObjectSize": <limits.max_value>,
+  "maxBsonObjectSize": <min(limits.max_value, limits.max_query_text)>,
   "maxMessageSizeBytes": <limits.max_query_text>,
   "maxWriteBatchSize": 1000,
   "readOnly": false
 }
 ```
 
-The document must not contain `setName`, `hosts`, `msg`, `compression`, `$clusterTime`, or `logicalSessionTimeoutMinutes`. Omitting the session timeout is how a standalone tells the driver not to start sessions.
+These two caps are derived from the product limits, not from MongoDB's constants; `maxBsonObjectSize` is never larger than what a document write accepts.
+
+The document must not contain `setName`, `hosts`, `passives`, `arbiters`, `setVersion`, `msg`, `compression`, `$clusterTime`, `operationTime`, or `logicalSessionTimeoutMinutes`. Omitting the session timeout is how a standalone tells the driver not to start sessions.
 
 When the client sent `saslSupportedMechs: "<db>.<user>"`, the reply also contains `saslSupportedMechs: ["SCRAM-SHA-256"]`.
 
@@ -102,3 +106,7 @@ When the client sent `saslSupportedMechs: "<db>.<user>"`, the reply also contain
 ## Compression
 
 `hello` omits `compression`. A client that compresses anyway is the `OP_COMPRESSED` refusal above.
+
+## Request fields outside the refusal lists
+
+Decoding accepts any element name. The handler refuses only names on the closed lists in [`refusals.md`](refusals.md); every other field is accepted and ignored (FR-MDB-006). In particular `$readPreference`, `comment`, `client`, `helloOk`, `apiVersion`, `apiStrict`, and a bare `lsid` are ignored — `lsid` is **not** a refusal. `txnNumber`, `autocommit`, `startTransaction`, `commitTransaction`, `abortTransaction`, `$clusterTime`, and gossip fields are refused by name, and an ignored field in the same message never suppresses that refusal.

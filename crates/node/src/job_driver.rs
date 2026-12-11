@@ -143,6 +143,57 @@ pub fn spawn_timeseries_job_tick(node: Arc<Node>, engines: EngineRegistry) {
     });
 }
 
+/// How often the MongoDB TTL sweep runs (`026` T069).
+pub const MONGODB_TTL_TICK: Duration = Duration::from_secs(30);
+
+/// Start the background MongoDB TTL pass (`026` T069).
+///
+/// Every document whose TTL index instant has passed is deleted from the
+/// catalog together with its index entries. Visibility never waits for this
+/// tick: `find` and `aggregate` already hide expired rows, so the sweep only
+/// reclaims storage. It is cancelled with the node.
+pub fn spawn_mongodb_ttl_tick(node: Arc<Node>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::debug!("mongodb ttl tick deferred: no tokio runtime");
+        return;
+    };
+    let cancel = node.cancel.clone();
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(MONGODB_TTL_TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {}
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or(0);
+            let catalog = Arc::clone(&node.catalog);
+            let removed = match catalog.write() {
+                Ok(mut cat) => spacestorage_query::document_scan::sweep_expired_by_namespace(
+                    &mut cat, now,
+                ),
+                Err(poisoned) => {
+                    let mut cat = poisoned.into_inner();
+                    spacestorage_query::document_scan::sweep_expired_by_namespace(&mut cat, now)
+                }
+            };
+            let total: usize = removed.iter().map(|(_, count)| *count).sum();
+            for (namespace, count) in removed {
+                spacestorage_handler_mongodb::handler::record_ttl_deletes(
+                    &namespace,
+                    count as u64,
+                );
+            }
+            if total > 0 {
+                tracing::debug!(removed = total, "mongodb ttl sweep");
+            }
+        }
+    });
+}
+
 /// Start the node's single lifecycle executor (`023` T158).
 ///
 /// The tick resolves the cluster leader from the control plane and passes its

@@ -1,0 +1,36 @@
+# MongoDB driver interop (`026` FR-MDB-112). Clients only: no image here
+# builds or embeds the server binary. Point MONGO_URI at a running
+# complete-product `spacestoraged` entrypoint (`?authSource=demo`).
+#
+# `--apiVersion 1` / `serverApi: {version: "1"}` is required: without it stock
+# clients open with the legacy `OP_QUERY isMaster`, refused by name (FR-MDB-003).
+services:
+  mongosh:
+    image: mongo:7.0
+    entrypoint: ["mongosh", "${MONGO_URI:?set MONGO_URI to a running spacestoraged mongodb entrypoint}"]
+    volumes:
+      - ./harness:/harness:ro
+    command: ["--quiet", "--apiVersion", "1", "--file", "/harness/mongosh.js"]
+
+  driver:
+    image: node:22-alpine
+    # `/harness` stays read-only; the client is installed into the writable
+    # `/app` and found through NODE_PATH (T111).
+    working_dir: /app
+    environment:
+      MONGO_URI: "${MONGO_URI:?set MONGO_URI to a running spacestoraged mongodb entrypoint}"
+      NODE_PATH: /app/node_modules
+    volumes:
+      - ./harness:/harness:ro
+    command:
+      - sh
+      - -lc
+      - npm install --prefix /app --no-audit --no-fund mongodb@6 >/dev/null 2>&1 && node /harness/driver.js
+
+  # Named refusal probes (`026` T101): replSetInitiate and commitTransaction.
+  refusals:
+    image: mongo:7.0
+    entrypoint: ["mongosh", "${MONGO_URI:?set MONGO_URI to a running spacestoraged mongodb entrypoint}"]
+    volumes:
+      - ./harness:/harness:ro
+    command: ["--quiet", "--apiVersion", "1", "--file", "/harness/refusals.js"]

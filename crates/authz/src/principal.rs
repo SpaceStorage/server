@@ -39,6 +39,37 @@ pub struct ScramVerifier {
     pub server_key: Vec<u8>,
 }
 
+impl ScramVerifier {
+    /// Derive the RFC 5802 / RFC 7677 SCRAM-SHA-256 verifier from a plaintext
+    /// password (`026` T023). `stored_key = H(ClientKey)` and
+    /// `server_key = HMAC(SaltedPassword, "Server Key")`.
+    pub fn derive(password: &str, salt: Vec<u8>, iterations: u32) -> Self {
+        use hmac::{Hmac, Mac};
+        use sha2::{Digest, Sha256};
+
+        let mut salted = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut salted);
+
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&salted).expect("HMAC accepts any key length");
+        mac.update(b"Client Key");
+        let client_key = mac.finalize().into_bytes();
+        let stored_key = Sha256::digest(client_key).to_vec();
+
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&salted).expect("HMAC accepts any key length");
+        mac.update(b"Server Key");
+        let server_key = mac.finalize().into_bytes().to_vec();
+
+        Self {
+            salt,
+            iterations,
+            stored_key,
+            server_key,
+        }
+    }
+}
+
 /// Basic-auth password verifier (PBKDF2-HMAC-SHA256) on the shared `014`
 /// credential record (022 T014; contracts/auth.md — "Basic password verifier").
 /// The salted SCRAM verifier cannot yield a plaintext check, so Basic needs its
@@ -128,6 +159,11 @@ impl PrincipalRecord {
     /// 022 T014: attach a password to the record, deriving both the Basic
     /// verifier and the per-realm Digest HA1 for every realm the principal may
     /// authenticate against. Realm list is normally `[protocols.webdav.realm]`.
+    ///
+    /// `026` T023: the same salt and iteration count also fill the existing
+    /// [`ScramVerifier`] (`salt`, `iterations`, `stored_key`, `server_key`), so
+    /// `saslStart` / `saslContinue` on the MongoDB port has real keys and there
+    /// is still exactly one credential store (constitution XIII).
     pub fn set_password(
         &mut self,
         password: &str,
@@ -135,12 +171,13 @@ impl PrincipalRecord {
         salt: Vec<u8>,
         iterations: u32,
     ) {
-        self.basic = Some(BasicVerifier::derive(password, salt, iterations));
+        self.basic = Some(BasicVerifier::derive(password, salt.clone(), iterations));
         self.digest_ha1 = DigestHa1ByRealm::default();
         let login = self.login.as_str().to_string();
         for realm in realms {
             self.digest_ha1.insert(&login, realm, password);
         }
+        self.scram = ScramVerifier::derive(password, salt, iterations);
     }
 
     /// Verify a Basic password against the stored verifier (false when unset).
@@ -199,6 +236,23 @@ mod tests {
         );
         // A realm the principal was not provisioned for yields no HA1.
         assert_eq!(r.digest_ha1_for("SpaceStorage"), None);
+    }
+
+    /// `026` T023: `set_password` also fills the SCRAM-SHA-256 verifier.
+    #[test]
+    fn set_password_fills_the_scram_verifier() {
+        let mut r = record("alice");
+        r.set_password("pencil", &[], vec![9; 16], 4096);
+        assert_eq!(r.scram.salt, vec![9; 16]);
+        assert_eq!(r.scram.iterations, 4096);
+        assert_eq!(r.scram.stored_key.len(), 32);
+        assert_eq!(r.scram.server_key.len(), 32);
+        assert_ne!(r.scram.stored_key, r.scram.server_key);
+        // Deterministic for the same password/salt/iterations.
+        let mut again = record("alice");
+        again.set_password("pencil", &[], vec![9; 16], 4096);
+        assert_eq!(again.scram.stored_key, r.scram.stored_key);
+        assert_eq!(again.scram.server_key, r.scram.server_key);
     }
 }
 

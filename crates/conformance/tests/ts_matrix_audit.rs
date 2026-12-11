@@ -338,7 +338,21 @@ fn t212_the_release_profile_shape_is_unchanged() {
         DialectProfile::HandlersComplete.protocol_handlers().len(),
         8
     );
-    assert_eq!(DialectProfile::CompleteProduct.protocol_handlers().len(), 9);
+    assert_eq!(
+        DialectProfile::CompleteProduct.protocol_handlers().len(),
+        10,
+        "026 T016 appends mongodb after prometheus"
+    );
+    assert!(
+        DialectProfile::CompleteProduct
+            .protocol_handlers()
+            .contains(&"mongodb")
+    );
+    assert!(
+        !DialectProfile::HandlersComplete
+            .protocol_handlers()
+            .contains(&"mongodb")
+    );
     assert!(
         DialectProfile::CompleteProduct
             .protocol_handlers()
@@ -359,7 +373,7 @@ fn t212_the_release_profile_shape_is_unchanged() {
     );
 
     assert_eq!(HC_REQUIRED.len(), 12);
-    assert_eq!(CP_ONLY_REQUIRED, &["prometheus"]);
+    assert_eq!(CP_ONLY_REQUIRED, &["prometheus", "mongodb"]);
 
     let handlers_complete = HandlerBuildSet::for_profile(ReleaseProfile::HandlersComplete);
     assert_eq!(handlers_complete.required, HC_REQUIRED);
@@ -399,11 +413,19 @@ fn t212_the_release_profile_shape_is_unchanged() {
         "webdav",
         "syslog",
     ];
-    assert_eq!(spacestorage_node::HANDLER_NAMES.len(), baseline.len() + 1);
+    assert_eq!(spacestorage_node::HANDLER_NAMES.len(), baseline.len() + 2);
     assert_eq!(
         spacestorage_node::HANDLER_NAMES
             .iter()
             .filter(|name| **name == "prometheus")
+            .count(),
+        1,
+        "the name is added exactly once"
+    );
+    assert_eq!(
+        spacestorage_node::HANDLER_NAMES
+            .iter()
+            .filter(|name| **name == "mongodb")
             .count(),
         1,
         "the name is added exactly once"

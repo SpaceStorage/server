@@ -28,11 +28,12 @@ impl DialectProfile {
     /// Handlers present for this profile (protocol entrypoints only).
     ///
     /// `HandlersComplete` keeps exactly its eight vendored entrypoints;
-    /// `CompleteProduct` diverges by adding `prometheus` (`021` T109/FR-075).
+    /// `CompleteProduct` diverges by adding `prometheus` (`021` T109/FR-075)
+    /// and then `mongodb` (`026` T016).
     /// The two arms are intentionally separate lists, not one shared tuple, so
     /// the complete-product-only handler can never leak into
-    /// `handlers-complete`; `is_subset_of` still holds because the nine are the
-    /// eight plus one.
+    /// `handlers-complete`; `is_subset_of` still holds because the ten are the
+    /// eight plus `prometheus` plus `mongodb`.
     pub fn protocol_handlers(self) -> &'static [&'static str] {
         const HANDLERS_COMPLETE: &[&str] = &[
             "postgresql",
@@ -54,6 +55,7 @@ impl DialectProfile {
             "s3",
             "webdav",
             "prometheus",
+            "mongodb",
         ];
         match self {
             Self::FirstBinary => &["postgresql", "redis"],
@@ -124,21 +126,24 @@ mod tests {
         assert!(DialectProfile::HandlersComplete.allows_handler("elasticsearch"));
     }
 
-    /// T109: the two arms diverge — `HandlersComplete` keeps exactly eight,
-    /// `CompleteProduct` returns those same eight plus `prometheus`.
+    /// T109/T016: the two arms diverge — `HandlersComplete` keeps exactly
+    /// eight, `CompleteProduct` returns those same eight plus `prometheus` and
+    /// then `mongodb`.
     #[test]
-    fn complete_product_adds_prometheus_to_the_eight_protocol_handlers() {
+    fn complete_product_adds_prometheus_and_mongodb_to_the_eight_protocol_handlers() {
         let hc = DialectProfile::HandlersComplete.protocol_handlers();
         let cp = DialectProfile::CompleteProduct.protocol_handlers();
         assert_eq!(hc.len(), 8, "HandlersComplete keeps exactly its 8");
         assert_eq!(
             cp.len(),
-            9,
-            "CompleteProduct has the same 8 plus prometheus"
+            10,
+            "CompleteProduct has the same 8 plus prometheus and mongodb"
         );
         assert_eq!(&cp[..8], hc, "the first eight must not be reordered");
         assert_eq!(cp[8], "prometheus");
+        assert_eq!(cp[9], "mongodb");
         assert!(!hc.contains(&"prometheus"));
+        assert!(!hc.contains(&"mongodb"));
         assert!(hc.iter().all(|name| cp.contains(name)));
     }
 
@@ -147,6 +152,9 @@ mod tests {
         assert!(!DialectProfile::FirstBinary.allows_handler("prometheus"));
         assert!(!DialectProfile::HandlersComplete.allows_handler("prometheus"));
         assert!(DialectProfile::CompleteProduct.allows_handler("prometheus"));
+        assert!(!DialectProfile::FirstBinary.allows_handler("mongodb"));
+        assert!(!DialectProfile::HandlersComplete.allows_handler("mongodb"));
+        assert!(DialectProfile::CompleteProduct.allows_handler("mongodb"));
         // The subset relation survives the split.
         assert!(DialectProfile::HandlersComplete.is_subset_of(DialectProfile::CompleteProduct));
         assert!(!DialectProfile::CompleteProduct.is_subset_of(DialectProfile::HandlersComplete));

@@ -143,6 +143,9 @@ impl KeyVal {
             | LiteralValue::Json(_)
             | LiteralValue::Variant { .. }
             | LiteralValue::Dynamic { .. }
+            // `026`: a document literal is opaque; the canonical key is the
+            // only correct identity, so it shares the composite bucket.
+            | LiteralValue::Bson(_)
             | LiteralValue::AggregateState { .. } => {
                 Self::Composite(CompositeKey(value.clone()))
             }

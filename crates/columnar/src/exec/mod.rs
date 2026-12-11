@@ -123,6 +123,7 @@ pub fn literal_bytes(value: &spacestorage_query::relational::LiteralValue) -> u6
                 + 8
                 + values.iter().map(literal_bytes).sum::<u64>()
         }
+        LiteralValue::Bson(bytes) => bytes.len() as u64,
     };
     24 + payload
 }

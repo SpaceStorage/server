@@ -16,6 +16,7 @@ pub mod coerce;
 pub mod columnar_ir;
 pub mod dictionary;
 pub mod distributed;
+pub mod document_scan;
 pub mod engine;
 pub mod error;
 pub mod functions;

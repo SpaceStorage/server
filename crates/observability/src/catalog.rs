@@ -414,6 +414,31 @@ pub const COMPAT_FAMILIES: &[FamilyMeta] = &[fam!(
     "MUST NOT verb refused by the compatibility matrix."
 )];
 
+/// MongoDB entrypoint (`026` T098): additive series with `namespace` and `op`
+/// labels. Command text and document bodies are never labels.
+pub const MONGODB_FAMILIES: &[FamilyMeta] = &[
+    fam!(
+        "spacestorage_mongodb_commands_total",
+        Counter,
+        "MongoDB commands dispatched."
+    ),
+    fam!(
+        "spacestorage_mongodb_command_seconds",
+        Histogram,
+        "MongoDB command latency in seconds."
+    ),
+    fam!(
+        "spacestorage_mongodb_refusals_total",
+        Counter,
+        "MongoDB commands refused, by reason."
+    ),
+    fam!(
+        "spacestorage_mongodb_ttl_deletes_total",
+        Counter,
+        "Documents removed by a MongoDB TTL sweep."
+    ),
+];
+
 /// API (FR-010).
 pub const API_FAMILIES: &[FamilyMeta] = &[
     fam!(
@@ -702,6 +727,7 @@ pub fn all_families() -> Vec<&'static FamilyMeta> {
         .chain(COMM_FAMILIES.iter())
         .chain(REPLICATION_FAMILIES.iter())
         .chain(COMPAT_FAMILIES.iter())
+        .chain(MONGODB_FAMILIES.iter())
         .chain(API_FAMILIES.iter())
         .chain(JOB_FAMILIES.iter())
         .chain(DATATYPE_FAMILIES.iter())

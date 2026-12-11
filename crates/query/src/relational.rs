@@ -717,6 +717,12 @@ pub enum LiteralValue {
     /// `Array(T)` (`025` FR-CH-049). A null element is allowed only for
     /// `Array(Nullable(T))`; the storage codec enforces it.
     Array(Vec<LiteralValue>),
+    /// `026` additive document literal: one canonical BSON value, encoded as
+    /// the value's own BSON bytes (type byte + payload) with no element name.
+    /// Produced only by the MongoDB filter lowerer. Columnar execution refuses
+    /// it (`NotSupported`) rather than trying to coerce it to a column type;
+    /// the document executor defined by the same feature is its only consumer.
+    Bson(Vec<u8>),
     /// `Tuple(T1, …)` (`025` FR-CH-050): fields in declaration order.
     Tuple(Vec<LiteralValue>),
     /// `Map(K, V)` (`025` FR-CH-051): pairs in insertion order, unique keys.
@@ -969,6 +975,13 @@ impl LiteralValue {
                     out.extend_from_slice(&key);
                 }
             }
+            Self::Bson(bytes) => {
+                // Opaque canonical BSON value bytes. Only the document executor
+                // interprets them; a columnar consumer refuses the variant.
+                out.push(33);
+                out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
         }
         out
     }
@@ -1084,6 +1097,10 @@ impl LiteralValue {
                 function: function.clone(),
                 args: Vec::new(),
             },
+            // A document literal is opaque bytes to a columnar consumer; it is
+            // never a column type. Columnar execution refuses the variant before
+            // it ever reaches `domain()`.
+            Self::Bson(_) => ValueDomain::Bytes,
         }
     }
 }

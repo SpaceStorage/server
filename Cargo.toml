@@ -50,6 +50,10 @@ members = [
     # them only through the optional `clickhouse` feature.
     "crates/chsql",
     "crates/columnar",
+    # 026 MongoDB wire protocol. Complete-product only: `node` always links it
+    # and the first-binary profile forbids the name at validation time. No
+    # Cargo feature selects this protocol (research R7).
+    "crates/handler-mongodb",
 ]
 default-members = [
     "crates/release-profile",
@@ -134,6 +138,10 @@ regex = "1"
 # `miniz_oxide` — pure Rust, no `*-sys`, no C build step (constitution I; 023
 # AD-12). This is the only new runtime dependency the feature adds.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# MongoDB wire protocol (026) BSON codec. Pure Rust on server targets; the
+# optional `chrono`/`jiff` features stay off (research R1). Wired only through
+# `handler-mongodb`; the `mongodb` driver crate is not a dependency.
+bson = "3.1"
 
 [package]
 name = "spacestorage-workspace"

@@ -45,8 +45,9 @@ pub const HC_REQUIRED: &[&str] = &[
     "webdav",
 ];
 
-/// Handlers that only the complete product requires (`021` T108/T109).
-pub const CP_ONLY_REQUIRED: &[&str] = &["prometheus"];
+/// Handlers that only the complete product requires (`021` T108/T109; `026`
+/// T015 appends the MongoDB entrypoint after `prometheus`).
+pub const CP_ONLY_REQUIRED: &[&str] = &["prometheus", "mongodb"];
 
 /// The non-complete protocol handlers `FirstBinary` forbids. `prometheus` is
 /// appended because the complete-product-only entrypoint must never leak into
@@ -59,6 +60,7 @@ const FIRST_BINARY_FORBIDDEN: &[&str] = &[
     "s3",
     "webdav",
     "prometheus",
+    "mongodb",
 ];
 
 impl HandlerBuildSet {
@@ -143,6 +145,7 @@ mod tests {
         assert_eq!(set.required, HC_REQUIRED);
         assert!(set.cp_only_required.is_empty());
         assert!(!set.is_required("prometheus"));
+        assert!(!set.is_required("mongodb"));
     }
 
     /// T108: only `CompleteProduct` adds `prometheus`, and it does so through
@@ -152,7 +155,7 @@ mod tests {
         let set = HandlerBuildSet::for_profile(ReleaseProfile::CompleteProduct);
         assert_eq!(set.required, HC_REQUIRED);
         assert_eq!(set.required.len(), 12);
-        assert_eq!(set.cp_only_required, ["prometheus"]);
+        assert_eq!(set.cp_only_required, ["prometheus", "mongodb"]);
         assert!(set.is_complete_product_only("prometheus"));
         assert!(set.is_required("prometheus"));
         assert!(!set.is_shared_required("prometheus"));
@@ -173,6 +176,7 @@ mod tests {
             assert_eq!(set.required, HC_REQUIRED, "{profile:?}");
             assert!(set.cp_only_required.is_empty(), "{profile:?}");
             assert!(!set.is_required("prometheus"), "{profile:?}");
+            assert!(!set.is_required("mongodb"), "{profile:?}");
         }
     }
 
@@ -183,6 +187,9 @@ mod tests {
         assert!(set.is_forbidden("prometheus"));
         assert!(!set.is_required("prometheus"));
         assert!(set.cp_only_required.is_empty());
+        // `026` T015: the MongoDB entrypoint is forbidden in the first binary.
+        assert!(set.is_forbidden("mongodb"));
+        assert!(!set.is_required("mongodb"));
         // The six pre-existing non-complete protocol names stay forbidden.
         for name in [
             "cassandra",

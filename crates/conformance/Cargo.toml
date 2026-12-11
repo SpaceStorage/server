@@ -122,6 +122,11 @@ spacestorage-columnar = { path = "../columnar" }
 spacestorage-handler-s3 = { path = "../handler-s3", features = ["suite-a-demo-auth"] }
 spacestorage-handler-webdav = { path = "../handler-webdav", features = ["suite-a-demo-auth"] }
 spacestorage-protocol-core = { path = "../protocol-core" }
+# `026` T005: the live MongoDB harness drives the real handler crate, which
+# re-exports the `bson` codec so the suite needs no own dependency on it.
+spacestorage-handler-mongodb = { path = "../handler-mongodb" }
+hmac = { workspace = true }
+pbkdf2 = { workspace = true }
 spacestorage-observability = { path = "../observability" }
 spacestorage-conformance = { path = "." }
 spacestorage-node = { path = "../node" }

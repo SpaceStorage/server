@@ -988,11 +988,59 @@ fn search_ui_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
         .collect()
 }
 
+/// MongoDB entrypoint series (`026` T098): process-local counters and the
+/// command-duration histogram, added to the scrape without renaming anything.
+fn mongodb_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
+    use spacestorage_observability::{LabelSet, SampleKind, SeriesSnapshot};
+    let (counters, histograms) = spacestorage_handler_mongodb::handler::metrics_snapshot();
+    let mut series: Vec<SeriesSnapshot> = counters
+        .into_iter()
+        .map(|counter| {
+            let mut labels = LabelSet::new();
+            for (name, value) in &counter.labels {
+                let _ = labels.insert(*name, value.as_str());
+            }
+            SeriesSnapshot {
+                name: counter.name.to_string(),
+                labels,
+                kind: SampleKind::Counter,
+                help: spacestorage_observability::help_for(counter.name),
+                counter: Some(counter.value),
+                gauge: None,
+                hist_bounds: None,
+                hist_counts: None,
+                hist_sum: None,
+                hist_count: None,
+            }
+        })
+        .collect();
+    series.extend(histograms.into_iter().map(|histogram| {
+        let mut labels = LabelSet::new();
+        for (name, value) in &histogram.labels {
+            let _ = labels.insert(*name, value.as_str());
+        }
+        SeriesSnapshot {
+            name: histogram.name.to_string(),
+            labels,
+            kind: SampleKind::Histogram,
+            help: spacestorage_observability::help_for(histogram.name),
+            counter: None,
+            gauge: None,
+            hist_bounds: Some(spacestorage_handler_mongodb::handler::COMMAND_SECONDS_BUCKETS),
+            hist_counts: Some(histogram.buckets),
+            hist_sum: Some(histogram.sum),
+            hist_count: Some(histogram.count),
+        }
+    }));
+    series
+}
+
 async fn metrics(State(node): State<Arc<Node>>) -> impl IntoResponse {
     // 008 scrape plus 015 process-local MUST NOT counters (absolute; not re-incremented).
     let mut extra = compat_must_not_series();
     extra.extend(tenancy_usage_series(&node));
     extra.extend(search_ui_series());
+    extra.extend(mongodb_series());
     let body = node
         .metrics
         .render_with_system_extra(&system_snapshot(&node), &extra);

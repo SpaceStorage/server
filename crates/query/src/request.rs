@@ -65,6 +65,12 @@ pub enum AggFn {
     Sum2,
     Geomean,
     ZScore,
+    // 026 document-store accumulators (`plan.md` Query, research R5). Additive:
+    // they appear only in a MongoDB aggregation pipeline lowered to `AggFn`.
+    First,
+    Last,
+    Push,
+    AddToSet,
 }
 
 impl AggFn {
@@ -89,6 +95,10 @@ impl AggFn {
             Self::Sum2 => "sum2",
             Self::Geomean => "geomean",
             Self::ZScore => "zscore",
+            Self::First => "first",
+            Self::Last => "last",
+            Self::Push => "push",
+            Self::AddToSet => "add_to_set",
         }
     }
 

@@ -143,6 +143,12 @@ where
         LiteralValue::Variant { value, .. } | LiteralValue::Dynamic { value, .. } => {
             write_value(&value.domain(), value, out)
         }
+        LiteralValue::Bson(_) => {
+            return Err(ColumnarError::Format {
+                what: "document_literal".into(),
+                detail: "a BSON document literal has no columnar JSON form".into(),
+            });
+        }
         LiteralValue::AggregateState { .. } => {
             let text = super::value_text(domain.clone(), value)?;
             let json = serde_json::to_string(&text).map_err(|error| ColumnarError::Format {

@@ -124,6 +124,7 @@ impl KeyVal {
             | LiteralValue::Json(_)
             | LiteralValue::Variant { .. }
             | LiteralValue::Dynamic { .. }
+            | LiteralValue::Bson(_)
             | LiteralValue::AggregateState { .. } => Self::Composite(value.canonical_key()),
             LiteralValue::Null => Self::Null,
         }

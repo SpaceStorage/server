@@ -1,0 +1,33 @@
+[package]
+name = "spacestorage-handler-mongodb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "MongoDB wire protocol (OP_MSG) handler — complete product only (026)"
+publish = false
+
+[dependencies]
+spacestorage-types = { path = "../types" }
+spacestorage-authz = { path = "../authz" }
+spacestorage-compat = { path = "../compat" }
+spacestorage-protocol-core = { path = "../protocol-core" }
+spacestorage-query = { path = "../query" }
+spacestorage-tenancy = { path = "../tenancy" }
+# The one new direct dependency of `026` (research R1). Pure Rust on server
+# targets; the optional `chrono`/`jiff` features stay off. This is the BSON
+# codec, never the `mongodb` driver crate (constitution I / III / IV).
+bson = { workspace = true }
+regex = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+pbkdf2 = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net"] }

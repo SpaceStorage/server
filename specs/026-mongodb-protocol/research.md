@@ -31,8 +31,8 @@ Legacy opcodes are this protocol at the signature layer and a protocol error at 
 - `isWritablePrimary: true`, `ismaster: true`, `ok: 1`
 - no `setName`, `hosts`, `passives`, `arbiters`, `setVersion`, `msg`
 - `minWireVersion: 6`, `maxWireVersion: 17` (OP_MSG required; no transaction or retryable-write claim beyond refusing those commands)
-- `maxBsonObjectSize` = live `limits.max_value` (default 16 MiB, which matches the product cap)
-- `maxMessageSizeBytes` = live `limits.max_query_text` (default 1 MiB)
+- `maxBsonObjectSize` = `min(limits.max_value, limits.max_query_text)` — the effective per-document cap, **not** the MongoDB 16 MiB constant
+- `maxMessageSizeBytes` = live `limits.max_query_text` (default 1 MiB) — **not** the MongoDB 48 MiB constant
 - `saslSupportedMechs: ["SCRAM-SHA-256"]` when the client asked
 - no `compression` field
 - no `$clusterTime` and no `operationTime` (the product clock stays the WAL stamp; this process is not a replica set)
@@ -88,7 +88,9 @@ What the code does today:
 - ClickHouse gets there from `handler-clickhouse`: `chsql` lowers SQL to `RelationalPlan`, and `dispatch.rs` calls the planner. The handler does not walk the tree. PostgreSQL's simple blob path does not use this IR; `catalog_exec.rs` `select_rows` only filters `WHERE id =` / `WHERE key =` on document and kv containers.
 - `CursorPortal` (`crates/query/src/txn.rs`) is `{name, columns, rows, pos}` on a transaction. MongoDB cursors copy that shape onto the connection. They are not transaction portals. Transactions stay refused.
 
-**Decision for the gap**: Add `crates/query/src/document_scan.rs`. `execute_relational` checks the catalog model of every `Scan`. If every scan is `document_store` in the plan's namespace, it runs `document_scan` and does not call `ColumnarOps`. The scan reads `keys` + `get`, or an index prefix via the sidecar, decodes BSON, and evaluates the same node enum. Comparison uses R8, not the columnar comparator.
+**Decision for the gap**: Add `crates/query/src/document_scan.rs`. `execute_relational` checks the catalog model of every `Scan`. If every scan is `document_store` in the plan's namespace, it runs `document_scan` and does not call `ColumnarOps`. The scan reads `keys` + `get`, or an index prefix via the sidecar, decodes BSON, and evaluates the node tree: `Filter` (with the `mdb_*` calls), `Project`, `Sort`, `Limit`, `Aggregate`, `Join`, `ArrayJoin`. Comparison uses R8, not the columnar comparator.
+
+The handler **only lowers**: it produces the plan and calls `PlannerEngine::execute_relational`. It contains no predicate evaluation, sort comparator, or aggregation loop. Executing the tree is `document_scan`'s job and is recorded here as a decision so `/speckit-tasks` owns it as a deliverable in `crates/query`, not as an implicit property of `PlannerEngine`.
 
 `operations_for_type("document_store")` gains `scan`. That is the additive catalog operation. No new `L3Model`.
 
@@ -177,7 +179,9 @@ The MongoDB conversation is `saslStart` / `saslContinue` with mechanism `SCRAM-S
 
 After the proof checks, `admit_tenant_login` runs. Failure is an authentication error and the connection stays unauthorized. The binding source is the same login→namespace map the node already passes into other protocol handlers, not a MongoDB user collection.
 
-**Rationale**: A second credential file would violate constitution XIII. The PostgreSQL conversation cannot be reused as-is because it needs the plaintext password, which the product store does not keep.
+**Important correction**: `admit_tenant_login` (`crates/tenancy/src/roles.rs`) returns `Ok` for login `admin` with `bound = None`, by design for the product admin tenant. This protocol's spec does **not** inherit that exemption (FR-MDB-023: "including the product admin principal"). The handler therefore adds its own post-admission check: after `Ok`, the session must hold a resolvable namespace for the command about to run; `admin` resolves like any other login, and every non-exempt command without one is refused. The check lives in the handler's auth/command path (plan, Auth), not in a change to the tenancy helper shared with other protocols.
+
+**Rationale**: A second credential file would violate constitution XIII. The PostgreSQL conversation cannot be reused as-is because it needs the plaintext password, which the product store does not keep. Trusting `admit_tenant_login` alone would authenticate an unbound `admin`, which the amended spec forbids.
 
 **Alternatives considered**: Verify SCRAM by asking `authenticate` for the plaintext. Rejected: the store does not have the plaintext, and Basic's PBKDF2 output is not a SCRAM `stored_key`.
 
@@ -203,6 +207,68 @@ The MongoDB handler peeks with `ProtocolFamily::MongoDb`, then classifies the co
 
 ## R12 — Limits
 
-**Decision**: Call the existing `Limits` checks. Defaults (`crates/compat/src/limits.rs`): key 1 KiB, value 16 MiB, query text 1 MiB, result 64 MiB, 10_000 connections per entrypoint, 1_000 per principal. The error string carries `limit_exceeded:<LimitKind>` (`key`, `value`, `query_text`, `result`, `connections_entrypoint`, `connections_principal`). The handler does not clip the document, the batch, or the cursor page.
+**Decision**: Two caps, both from the live `Limits`, plus the existing per-key, per-result, and connection caps.
 
-**Rationale**: FR-MDB-100 says named limit errors and no silent truncation. The kinds already exist. `hello` advertises the live value and query-text caps so a driver can see them (R2).
+| Bound | Value | Kind reported |
+| --- | --- | --- |
+| OP_MSG `messageLength` | `limits.max_query_text` (default 1 MiB) | `limit_exceeded:query_text` |
+| Advertised `maxMessageSizeBytes` | `limits.max_query_text` | — |
+| Advertised `maxBsonObjectSize` | `min(limits.max_value, limits.max_query_text)` (default 1 MiB, because query text is 1 MiB) | — |
+| One document on a write | `min(limits.max_value, limits.max_query_text)` | `limit_exceeded:document` |
+| Catalog key | `check_key`, 1 KiB | `limit_exceeded:key` |
+| Materialized result | `check_result`, 64 MiB | `limit_exceeded:result` |
+| Connections | 10_000 per entrypoint, 1_000 per principal | `limit_exceeded:connections_*` |
+
+`limit_exceeded:document` is the protocol-level kind `FR-MDB-100` names; it is mapped to code 10334 in [`contracts/refusals.md`](contracts/refusals.md). The handler does not clip a document, a batch, or a cursor page. `Limits::check_value` stays as the storage backstop and cannot fire for a document that already passed the effective document cap.
+
+**Rationale**: FR-MDB-100 / FR-MDB-104 define one message cap and an advertised document cap derived from the product limits. Advertising the MongoDB 16 MiB / 48 MiB constants would promise a message size the entrypoint refuses. A driver that reads `maxBsonObjectSize` must get a value that actually stores.
+
+**Alternatives considered**: Advertise `max_value` (16 MiB) and accept messages up to it. Rejected: the message cap is `max_query_text`, so the promise would be false. Advertise the constants and truncate. Rejected by the no-silent-truncation rule.
+
+## R13 — Request-field tolerance and the named refusals
+
+**Decision**: Reject only names, never unrecognized keys (FR-MDB-006). Decoding accepts every element. After decoding, the handler evaluates the closed **named** lists and refuses entries from them; every other field is ignored.
+
+| Field / class | Behaviour |
+| --- | --- |
+| `$readPreference`, `comment`, `client`, `helloOk`, `apiVersion`, `apiStrict` | accepted; driver metadata ignored |
+| `$db`, `maxTimeMS`, `writeConcern`, `readConcern` | honored by the command that defines them |
+| bare `lsid` | **accepted and ignored** — a no-op, not a refusal |
+| `txnNumber`, `autocommit`, `startTransaction`, `commitTransaction`, `abortTransaction` | refused by name (`not_supported:<field>`) |
+| `$clusterTime` and cluster gossip fields (metadata that exists only for replica-set cluster time) | refused by name |
+| MongoDB-native create option keys (`timeseries` object, `capped`, `viewOn`, `clusteredIndex`, `validator`, `validationLevel`, `validationAction`) | refused by name before create |
+| commands, operators, stages, index options, mechanisms outside the closed lists | refused by name |
+
+**Rationale**: Unmodified drivers attach metadata the product does not model. Rejecting unknown keys would make the compatibility promise untestable and would refuse `lsid`, which every modern driver sends. Closure is provable because the refusal lists are finite and every entry is enumerated in [`contracts/refusals.md`](contracts/refusals.md).
+
+**Alternatives considered**: Strict whitelist parsing. Rejected: it refuses the very clients the spec requires. Treat `lsid` as a transaction. Rejected by the spec clarification: only `txnNumber` and the transaction fields refuse.
+
+## R14 — Implicit `_id_` uniqueness and the duplicate-key guard
+
+**Decision**: Every `document_store` collection has an implicit unique index named `_id_`. It has **no** `__def/` row and no index entries: the catalog row key *is* the `_id`, so uniqueness is row-key uniqueness. The guard is a read-before-put.
+
+What the code does today: `ContainerCatalog::put` (`crates/types/src/catalog.rs`) hooks the WAL, then `map.insert(key, value)` — an existing row is silently replaced. `exists(id, key)` is available and cheap.
+
+Therefore the write path is:
+
+1. Compute the canonical key (section 3 of [`data-model.md`](data-model.md)).
+2. `exists(id, key)` → on a hit, `DuplicateKey` 11000 naming the conflicting `_id`; **no** `put`, no index rows.
+3. Otherwise the unique secondary precheck (section 5), then `put`, then index rows.
+
+Steps 1–3 run in the same coordinating-node catalog critical section that already serializes the unique precheck and the durable put, so the check cannot race. A replacement or operator update addresses an existing row and does not take this path. `listIndexes` synthesizes `_id_` so `mongosh` sees it.
+
+**Rationale**: FR-MDB-055 and FR-MDB-101 make `_id` a unique index and make a collision an error rather than an overwrite. A read-before-put keeps `put`'s signature, the WAL hook, and the L3 model unchanged.
+
+**Alternatives considered**: Change `put` to `put_if_absent` and teach every caller. Rejected: a cross-cutting signature change for one protocol, and it would still need the secondary-index precheck. An `_id_` entry in the sidecar. Rejected: duplicate storage of a fact the row key already encodes.
+
+## R15 — Error-code vocabulary, catalog existence, and GridFS
+
+**Decision**: Use MongoDB's documented codes in [`contracts/refusals.md`](contracts/refusals.md): 43 `CursorNotFound`, 26 `NamespaceNotFound`, 48 `NamespaceExists`, 73 `InvalidNamespace`, 11000 `DuplicateKey`, alongside the existing 13/17/18/50/59/71/100/115/229/334/10334/10335/40324.
+
+Catalog existence is closed, not incidental: `create` on an existing collection → 48; `createIndexes` on a missing collection → 26; `update` / `delete` on a missing collection → success, zero affected; `drop` of a missing collection → no-op success; `getMore` on an unknown or killed cursor → 43 naming the id. `fs.files` and `fs.chunks` are **ordinary user collections**: there is no GridFS command set, and CRUD on those names succeeds.
+
+Mechanism refusal echoes the string the client sent. LDAP clients send `PLAIN`, so the error names `PLAIN`; X.509 clients send `MONGODB-X509`. The name `LDAP` is never synthesized from the product's intent.
+
+**Rationale**: FR-MDB-034, FR-MDB-035, FR-MDB-058, and the GridFS clarification are all about honest, checkable failure modes. A driver branches on `code`, and mongosh prints `codeName`; approximating both with 115 or with a generic error would hide the real condition.
+
+**Alternatives considered**: Return 115 for every negative case. Rejected: the spec distinguishes duplicate key, namespace, and cursor conditions. Special-case GridFS. Rejected explicitly by FR-MDB-095.

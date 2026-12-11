@@ -1327,6 +1327,12 @@ pub fn value_text(domain: ValueDomain, value: &LiteralValue) -> Result<String, C
         (_, LiteralValue::Variant { value, .. } | LiteralValue::Dynamic { value, .. }) => {
             value_text(value.domain(), value)?
         }
+        (_, LiteralValue::Bson(_)) => {
+            return Err(ColumnarError::Format {
+                what: "document_literal".into(),
+                detail: "a BSON document literal has no columnar text form".into(),
+            });
+        }
         (
             _,
             LiteralValue::AggregateState {

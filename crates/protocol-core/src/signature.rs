@@ -20,6 +20,9 @@ pub enum ProtocolFamily {
     ClickHouseHttp,
     /// The Prometheus entrypoint: HTTP/1.1 remote write/read + query API.
     Prometheus,
+    /// The MongoDB entrypoint: OP_MSG (`2013`), with legacy opcodes recognized
+    /// so the command layer can refuse them by name (`026` research R2).
+    MongoDb,
 }
 
 impl ProtocolFamily {
@@ -34,6 +37,7 @@ impl ProtocolFamily {
             Self::ClickHouseNative => "clickhouse",
             Self::ClickHouseHttp => "clickhouse-http",
             Self::Prometheus => "prometheus",
+            Self::MongoDb => "mongodb",
         }
     }
 
@@ -82,6 +86,7 @@ pub fn detect_signature(expected: ProtocolFamily, buf: &[u8]) -> SignatureMatch 
         | ProtocolFamily::WebDav
         | ProtocolFamily::ClickHouseHttp
         | ProtocolFamily::Prometheus => detect_http(buf),
+        ProtocolFamily::MongoDb => detect_mongodb(buf),
     }
 }
 
@@ -196,8 +201,34 @@ fn detect_clickhouse_native(buf: &[u8]) -> SignatureMatch {
     }
 }
 
-fn detect_http(buf: &[u8]) -> SignatureMatch {
-    // HTTP/2 connection preface
+/// MongoDB header: little-endian `messageLength`, `requestID`, `responseTo`,
+/// `opCode` (`contracts/wire.md`). OP_MSG (`2013`), `OP_COMPRESSED` (`2012`) and
+/// the legacy opcodes are this protocol — the command layer refuses the legacy
+/// ones by name. Anything else is a mismatch.
+fn detect_mongodb(buf: &[u8]) -> SignatureMatch {
+    if buf.len() < 16 {
+        return SignatureMatch::NeedMore;
+    }
+    let len = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let op = i32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    // A MongoDB message length includes the 16-byte header and is bounded by
+    // the product message cap in the handler; here only sanity matters.
+    if !(16..=64 * 1024 * 1024).contains(&len) {
+        return SignatureMatch::Mismatch {
+            reason: "bad_mongo_length",
+        };
+    }
+    match op {
+        2013 | 2012 | 1 | 2001 | 2002 | 2004 | 2005 | 2006 | 2007 => {
+            SignatureMatch::Ok { peek_len: 16 }
+        }
+        _ => SignatureMatch::Mismatch {
+            reason: "not_op_msg",
+        },
+    }
+}
+
+fn detect_http(buf: &[u8]) -> SignatureMatch {    // HTTP/2 connection preface
     const H2: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     if buf.len() >= 3 && &buf[..3] == b"PRI" {
         if buf.len() < H2.len() {
@@ -360,13 +391,46 @@ mod tests {
     }
 
     #[test]
-    fn clickhouse_hello() {
-        // Hello=0, name_len=5, "click"
+    fn clickhouse_hello() {        // Hello=0, name_len=5, "click"
         let mut buf = vec![0u8, 5];
         buf.extend_from_slice(b"click");
         assert!(matches!(
             detect_signature(ProtocolFamily::ClickHouseNative, &buf),
             SignatureMatch::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn mongodb_signature_accepts_op_msg_and_legacy_opcodes() {
+        let msg = |op: i32| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&20i32.to_le_bytes());
+            buf.extend_from_slice(&1i32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 4]);
+            buf
+        };
+        for op in [2013, 2012, 2001, 2004, 2006, 1] {
+            assert!(
+                matches!(
+                    detect_signature(ProtocolFamily::MongoDb, &msg(op)),
+                    SignatureMatch::Ok { .. }
+                ),
+                "opcode {op}"
+            );
+        }
+        assert!(matches!(
+            detect_signature(ProtocolFamily::MongoDb, &msg(0)),
+            SignatureMatch::Mismatch { .. }
+        ));
+        assert!(matches!(
+            detect_signature(ProtocolFamily::MongoDb, b"GET / HTTP/1.1\r\n\r\n"),
+            SignatureMatch::Mismatch { .. }
+        ));
+        assert!(matches!(
+            detect_signature(ProtocolFamily::MongoDb, &msg(2013)[..8]),
+            SignatureMatch::NeedMore
         ));
     }
 

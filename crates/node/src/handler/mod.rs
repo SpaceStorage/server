@@ -106,6 +106,7 @@ pub mod clickhouse;
 #[cfg(feature = "ch-ui")]
 pub mod clickhouse_ui;
 pub mod elasticsearch;
+pub mod mongodb;
 pub mod prometheus;
 pub mod s3;
 pub mod syslog;

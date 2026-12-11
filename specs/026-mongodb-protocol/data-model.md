@@ -17,15 +17,17 @@ One connection. Not a catalog row. Not a transaction.
 | `cursors` | Map from cursor id (`i64`, nonzero) to a cursor (section 6). |
 | `request_ids` | Last seen OP_MSG `requestID`, echoed as `responseTo`. |
 
+**Concerns are per command, not per session.** The session stores no write-concern or read-concern defaults. Each `insert` / `update` / `delete` / `find` / `aggregate` / `getMore` carries its own `writeConcern` / `readConcern` (or none), and the mapping in [`contracts/concerns.md`](contracts/concerns.md) is applied to that operation only. A concern on one command never leaks into the next. There is no `logicalSessionTimeoutMinutes` in `hello`, so drivers do not expect session-level defaults.
+
 **Transitions**:
 
 1. `peek_signature` accepts the header → `connected`.
 2. `saslStart` → `authenticating`. A second `saslStart` replaces the conversation.
-3. Successful final `saslContinue` and `admit_tenant_login` → `authenticated`.
-4. Failed proof, unknown user, disabled principal, or no namespace binding → stay unauthenticated. No catalog call has been made.
+3. Successful final `saslContinue` and `admit_tenant_login`, **plus the handler's own namespace resolution check** → `authenticated`. `admit_tenant_login` returns `Ok` for `admin` with no binding; the handler's check closes that case, so an unbound `admin` never becomes `authenticated`.
+4. Failed proof, unknown user, disabled principal, or no resolvable namespace binding (including unbound `admin`) → stay unauthenticated. No catalog call has been made.
 5. Disconnect or `killCursors` of all ids → cursors dropped. Durable data is unchanged.
 
-`hello`, `isMaster`, `buildInfo`, and `ping` are legal in `connected` and `authenticated`. Every other command requires `authenticated`.
+`hello`, `isMaster`, `buildInfo`, `ping`, `saslStart`, and `saslContinue` are legal in `connected` and `authenticated`. Every other command requires `authenticated` **and** an authorized namespace for that command.
 
 ## 2. Collection container
 
@@ -35,10 +37,15 @@ One `Container` in the command's namespace (`crates/types` `Container`: `id`, `n
 | --- | --- |
 | Default `create` | `L3Model::DocumentStore`, `StorageModeChoice::Persistent`, no schema |
 | `type` option | Documented create field `type`: a `L3Model` machine name (`kv_store`, `relational_table`, `document_store`, `object_collection`, `vector_collection`, `timeseries`, `search_index`, `cassandra_table`, `columnar_table`), including the strings `timeseries` and `search_index` as product models. This is not the MongoDB native option keys `timeseries` (object), `capped`, `viewOn`, `clusteredIndex`, `validator`, `validationLevel`, or `validationAction` — those keys are refused by name before create. If the chosen model requires a schema and the command supplies none, create fails with `schema_required` and creates nothing. Otherwise the create goes through `ContainerCatalog::create`. |
-| Name | The MongoDB collection name. Names starting with `__mdb.` are reserved and `create` fails naming the prefix. `.` and `$` are otherwise accepted because `ContainerName` stores the string as given. |
+| Name | The MongoDB collection name. Names starting with `__mdb.` are reserved: a user `create` under that prefix fails with `InvalidNamespace` (code 73). `fs.files` and `fs.chunks` are ordinary names. `.` and `$` are otherwise accepted because `ContainerName` stores the string as given. |
 | Sibling | For a `document_store` collection `C`, the index container is `__mdb.idx.C`, model `kv_store`, same namespace, same storage mode. Created on the first `createIndexes`, dropped and renamed with `C`. |
+| Implicit index | Every `document_store` collection has a unique `_id_` index. It has no `__def/` row and no `k/` entries: the row key is the `_id` (section 3), so uniqueness is key uniqueness. `listIndexes` synthesizes the `_id_` row. |
 
-`listCollections` lists containers in the namespace except names starting with `__mdb.`. `renameCollection` uses `ContainerCatalog::rename_container` and renames the sibling when it exists. Cross-namespace rename is refused. `drop` / `dropDatabase` use `drop_container` and drop the sibling. `dropDatabase` drops every container in that namespace the principal may use, including sidecars.
+`listCollections` lists containers in the namespace except names starting with `__mdb.`. `renameCollection` uses `ContainerCatalog::rename_container` and renames the sibling when it exists. Cross-namespace rename is refused.
+
+**One `dropDatabase` rule (data model and [`contracts/commands.md`](contracts/commands.md) state the same rule):** `dropDatabase` drops only the containers in that namespace **that the principal is authorized for**, and their `__mdb.idx.*` sidecars. Containers the principal may not use are left in place, and the reply's `dropped` lists only what was dropped. `drop` of one collection follows the same authorization rule and is a no-op success when the name does not exist.
+
+Existence semantics are closed (FR-MDB-035): `create` on an existing collection → `NamespaceExists` (48); `update` / `delete` on a missing collection → success with zero affected documents; `drop` on a missing collection → no-op success; `createIndexes` on a missing collection → `NamespaceNotFound` (26).
 
 Non-document models created with `type` have no sidecar. Their read/write shape is [`contracts/canonical-fallback.md`](contracts/canonical-fallback.md).
 
@@ -63,9 +70,19 @@ Encoding and decoding are the same function, so `get` by `_id` does not scan. A 
 
 An insert with no `_id` sets `_id` to a new `ObjectId` (12 bytes: timestamp, random, counter) and then applies the rule. The acknowledgement returns that `_id` as `insertedId`.
 
+### Implicit `_id_` uniqueness (FR-MDB-055, FR-MDB-101)
+
+`_id` is unique in a document collection without any `createIndexes` call. `ContainerCatalog::put` overwrites an existing row, so the write path guards the key itself:
+
+1. Compute the key above.
+2. `ContainerCatalog::exists(id, key)`. A hit → `DuplicateKey` (11000) naming the conflicting `_id`; nothing is written: no `put`, no index rows, and the existing document is untouched.
+3. Otherwise the unique secondary-index precheck (section 5), then the durable `put`, then the index entries.
+
+Step 2 is a read-before-put, not a new catalog API. It runs inside the same coordinating-node catalog critical section that already serializes the secondary precheck and the durable `put`, so no insert can slip between the check and the write for the same key. Replacement and operator updates address an existing row and are not subject to this guard.
+
 ### Size
 
-Before `put`: `Limits::check_key` on the catalog key, `Limits::check_value` on the BSON bytes. Failure writes nothing.
+Before `put`: `Limits::check_key` on the catalog key, and the effective document cap `min(limits.max_value, limits.max_query_text)` on the BSON bytes → `limit_exceeded:document`. Failure writes nothing.
 
 ## 4. Index definition
 
@@ -81,7 +98,7 @@ A row in the sibling `kv_store`. Not a new catalog type.
 
 Refused at `createIndexes`, before any `__def/` row is written: `2dsphere`, `2d`, `geoHaystack`, `text`, `hashed`, `wildcard`, partial filter expressions, `collation`, `expireAfterSeconds` combined with a compound key, and any key direction other than `1` or `-1`. TTL is a single-field index on a date. The refusal names the option.
 
-`listIndexes` reads `__def/*`. `dropIndexes` deletes the definition and every `k/<index id>/` entry.
+`listIndexes` reads `__def/*` and adds the synthesized `_id_` row. `dropIndexes` deletes the definition and every `k/<index id>/` entry; `_id_` is not droppable.
 
 ## 5. Index entry
 
@@ -93,15 +110,17 @@ A row in the same sibling.
 | Value | Empty blob. The key is the record. |
 | Order key | Lowercase hex of the comparison encoding in section 8, one segment per indexed field, in index order. A descending field (`-1`) inverts its segment's bytes (`0xff - b`) so `keys()` sort matches the direction. |
 
+The implicit `_id_` index is **not** an entry here: the document row key already gives it uniqueness and order, and `listIndexes` synthesizes its definition.
+
 Multikey: one entry per array element. The document's catalog key is the last segment, so two elements of one document are two rows, and two documents are never one row.
 
-Unique: before the document `put`, `scan` the prefix `k/<index id>/<order key>/*`. If a row exists whose last segment is a different document key, the command fails `DuplicateKey` (code 11000) and neither the document nor any of its index rows for this operation are written. `1` and `1.0` share an order key, so they conflict.
+Unique: before the document `put`, `scan` the prefix `k/<index id>/<order key>/*`. If a row exists whose last segment is a different document key, the command fails `DuplicateKey` (code 11000) and neither the document nor any of its index rows for this operation are written. `1` and `1.0` share an order key, so they conflict. The implicit `_id_` check (section 3) runs before this one for inserts.
 
 Compound prefix: a filter that equality-constrains a leading run of the index fields (`a`, or `a` then `b`, for an index on `a, b, c`) may `scan` that prefix and then `get` those documents. A predicate that skips a leading field, or that is only an inequality on a non-last constrained field in a way that is not a prefix, is a `COLLSCAN`. `explain` says which.
 
 Maintenance is part of the logical write (insert, replacement, update operators, delete). The unique pre-check and the durable document `put` (or `delete`) run under the **coordinating node's catalog lock**; this feature does not add Raft leadership or a cluster-wide conditional quorum.
 
-1. Unique check, if the index is unique.
+1. Implicit `_id` check on inserts (section 3), then the unique check, if the index is unique.
 2. Document `put` or durable `delete`.
 3. `del` of the document's previous index rows and `set` of the new ones.
 4. If step 3 fails, durable-delete the document (and any index rows already written) and return the error. The document is absent. This is compensation inside one command, not a transaction, and not a rollback of an earlier `bulkWrite` operation.
@@ -118,7 +137,7 @@ Connection-local. Same idea as `CursorPortal` (`name` / `columns` / `rows` / `po
 | `pos` | Next row. |
 | `batch_size` | From `batchSize` / `getMore`. The bytes of a batch still have to pass `check_result`. |
 
-`killCursors` drops the ids it names. Unknown ids are ignored, matching driver practice, and reported in `cursorsKilled` only when they existed. `getMore` on a killed or unknown id is an error that names the id. Disconnect drops the map. Cursors are not written to the catalog and do not survive restart.
+`killCursors` drops the ids it names. Unknown ids are ignored, matching driver practice, and reported in `cursorsKilled` only when they existed. `getMore` on a killed or unknown id fails with `CursorNotFound` (code 43) naming the cursor id. Disconnect drops the map. Cursors are not written to the catalog and do not survive restart.
 
 A result that would exceed `max_result` fails the original `find` or `aggregate` with `limit_exceeded:result`. The handler does not return a partial page and a cursor as a way to dodge the cap.
 
@@ -148,7 +167,7 @@ Used only inside index keys. Query comparison uses the same precedence on decode
 | `0x08` ObjectId | 12 raw bytes |
 | `0x09` Boolean | `0x00` or `0x01` |
 | `0x0a` Date | int64 milliseconds, big-endian, sign-biased so order matches numeric order |
-| `0x0b` Timestamp | `i` then `t`, each as a sign-biased int32 (MongoDB timestamp compares `i` first only when `t` ties; the segment orders by `t` then `i`, matching the server comparison) |
+| `0x0b` Timestamp | `t` then `i`, each as a sign-biased int32 — MongoDB compares the timestamp's ordinal (`t`) first and the increment (`i`) on a tie, so the segment is `t` first, then `i` |
 | `0x0c` Regex | pattern string segment, then options string segment |
 | `0x0d` MaxKey | empty |
 
@@ -166,3 +185,6 @@ The document scan, before `Filter`, drops a document whose expiry instant is `< 
 - `bulkWrite` ordered: operations before the first error stay. The failing operation and those after it do not run.
 - `bulkWrite` unordered: each operation commits or reports its own error. No operation is rolled back because a later one failed.
 - Unique failure: the failing operation's document is absent.
+- Duplicate `_id` on `insert`, `bulkWrite`, or an inserting `upsert`: `DuplicateKey` (11000), the existing row and its index entries unchanged.
+- `dropDatabase`: only authorized containers (and their sidecars) disappear; unauthorized ones stay.
+- `update` / `delete` on a missing collection: no container is created, the reply reports zero affected documents.

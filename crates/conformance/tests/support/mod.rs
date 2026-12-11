@@ -1,5 +1,9 @@
 pub mod s3_live;
 
+/// `026` T005: live loopback MongoDB entrypoint over a shared catalog, SCRAM
+/// principal with namespace binding, and OP_MSG request helpers.
+pub mod mongodb_live;
+
 /// `025` W4 T176–T178: real control plane + real columnar engines + real
 /// internode framing for the `Distributed` gates.
 #[cfg(feature = "ch-cluster")]

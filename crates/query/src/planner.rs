@@ -122,7 +122,7 @@ pub fn operations_for_type(ty: &str) -> &'static [&'static str] {
             "insert", "select", "update", "delete", "create", "drop", "scan", "copy",
         ],
         "KvStore" | "kv_store" | "K/V Store" => &["get", "set", "del", "exists", "scan"],
-        "DocumentStore" | "document_store" => &["put", "get", "delete", "search"],
+        "DocumentStore" | "document_store" => &["put", "get", "delete", "search", "scan"],
         "ObjectCollection" | "object_collection" | "Object Collection" => &[
             "put",
             "get",

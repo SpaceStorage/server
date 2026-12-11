@@ -475,6 +475,13 @@ impl Node {
             // containers the Prometheus surface serves.
             crate::job_driver::spawn_timeseries_job_tick(Arc::clone(&node), prometheus.registry());
             reg.register(Arc::new(prometheus)).unwrap();
+            // `026` T024: dedicated MongoDB OP_MSG port on its own entrypoint.
+            reg.register(Arc::new(crate::handler::mongodb::MongoDbPortHandler::with_limits(
+                Arc::clone(&node.catalog),
+                crate::handler::mongodb::bootstrap_mongodb_auth(),
+                limit_services.clone(),
+            )))
+            .unwrap();
             let _ = limit_services;
         }
         let backend = Arc::new(crate::handler::console_backend::CatalogConsoleBackend::new(
@@ -519,6 +526,9 @@ impl Node {
 
         // 023 T158: exactly one elected lifecycle executor per cluster.
         crate::job_driver::spawn_lifecycle_tick(Arc::clone(&self));
+
+        // `026` T069: background TTL pass for MongoDB document collections.
+        crate::job_driver::spawn_mongodb_ttl_tick(Arc::clone(&self));
 
         // 013 US2: open per-drive WAL and restore content after Raft definitions (T070).
         if let Err(e) = lifecycle::restore_storage(&self).await {
@@ -698,6 +708,7 @@ pub const HANDLER_NAMES: &[&str] = &[
     "webdav",
     "syslog",
     "prometheus",
+    "mongodb",
 ];
 
 pub fn built_handler_names() -> Vec<&'static str> {

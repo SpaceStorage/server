@@ -172,7 +172,12 @@ pub fn scalar_aggregate(function: &AggFn, values: &[f64]) -> Option<f64> {
         | AggFn::BottomK { .. }
         | AggFn::LimitK { .. }
         | AggFn::CountValues { .. }
-        | AggFn::ZScore => return None,
+        | AggFn::ZScore
+        // `026` document-store accumulators are not timeseries kernels either.
+        | AggFn::First
+        | AggFn::Last
+        | AggFn::Push
+        | AggFn::AddToSet => return None,
     })
 }
 

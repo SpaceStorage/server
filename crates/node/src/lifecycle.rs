@@ -224,6 +224,7 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
         {
             let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
             cat.set_durable_hooks(Some(put_hook), Some(create_hook));
+            cat.set_durable_delete_hook(Some(engine.durable_delete_hook()));
         }
     }
 

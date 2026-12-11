@@ -23,6 +23,11 @@ uuid = { workspace = true }
 bytes = { workspace = true }
 parking_lot = { workspace = true }
 async-trait = { workspace = true }
+# `026` document executor (research R1/R8): BSON values and ordering. The BSON
+# codec, never the `mongodb` driver crate. The handler crate is the only wire
+# producer; this crate evaluates the lowered document plan.
+bson = { workspace = true }
+regex = { workspace = true }
 spacestorage-types = { path = "../types" }
 spacestorage-compat = { path = "../compat" }
 spacestorage-placement = { path = "../placement" }

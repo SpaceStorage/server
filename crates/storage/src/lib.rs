@@ -10,6 +10,7 @@ pub mod content;
 pub mod definitions;
 pub mod disk;
 pub mod error;
+pub mod kv_delete;
 pub mod kv_put;
 pub mod legal_hold;
 pub mod metrics;
@@ -259,6 +260,55 @@ impl StorageEngine {
             run_blocking(move || {
                 engine
                     .put_kv_durable_blocking(id, key, val)
+                    .map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    /// Synchronous durable delete for the catalog durable-delete hook (`026`).
+    ///
+    /// Same contract as [`Self::put_kv_durable_blocking`]: append a
+    /// `WalRecordType::Delete` record and fsync every open drive on the calling
+    /// (blocking) thread before the catalog removes the in-memory row.
+    pub fn delete_kv_durable_blocking(
+        &self,
+        container_id: uuid::Uuid,
+        key: &str,
+    ) -> Result<(), StorageError> {
+        let drives: Vec<Arc<DriveWal>> = {
+            let guard = self.drives.blocking_read();
+            guard.values().cloned().collect()
+        };
+        if drives.is_empty() {
+            return Err(StorageError::WalCorrupt("no drive open".into()));
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        for wal in &drives {
+            crate::kv_delete::delete_durable_blocking(
+                wal,
+                container_id,
+                stamp,
+                key.as_bytes(),
+                spacestorage_types::StorageModeChoice::Persistent,
+            )?;
+        }
+        let mut content = self.content.blocking_write();
+        content.delete(container_id, key.as_bytes());
+        Ok(())
+    }
+
+    /// Sync durable-delete hook installed on the catalog (`026` T018).
+    pub fn durable_delete_hook(self: &Arc<Self>) -> spacestorage_types::DurableDeleteHook {
+        let engine = Arc::clone(self);
+        Arc::new(move |id, key| {
+            let engine = Arc::clone(&engine);
+            let key = key.to_string();
+            run_blocking(move || {
+                engine
+                    .delete_kv_durable_blocking(id, &key)
                     .map_err(|e| e.to_string())
             })
         })

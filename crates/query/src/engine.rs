@@ -532,6 +532,37 @@ impl PlannerEngine {
         })
     }
 
+    /// Execute a lowered `document_store` plan and return BSON documents
+    /// (`026` T048a). Same `prepare`/`finish` sequence as every other request,
+    /// so admission, quota, deadline, and the execution record are shared; the
+    /// node tree is evaluated by `document_scan`, never by `ColumnarOps`.
+    pub fn execute_document_plan(
+        &self,
+        namespace: &str,
+        _session: &str,
+        _protocol: &str,
+        plan: crate::relational::RelationalPlan,
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> Result<Vec<bson::Document>, ExecError> {
+        let start = Instant::now();
+        let deadline = *options.timeout.value();
+        let request = LogicalRequest::Relational(Box::new(plan.clone()));
+        let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
+        let result = crate::document_scan::execute_document_rows(&plan, &self.catalog).and_then(
+            |rows| {
+                // The node-tree executor does not stop mid-node; the command
+                // deadline is enforced once the plan has run, so an expired
+                // deadline is a named timeout rather than a partial result
+                // (FR-MDB-045).
+                check_deadline(start, deadline, &cancel)?;
+                Ok(rows)
+            },
+        );
+        self.finish(prepared, result.as_ref().err());
+        result
+    }
+
     /// Plan once, then hand the plan and its prune to the columnar engine. The
     /// same `prepare`/`finish` sequence serves the sync path, so quota, authz,
     /// scheduling and the deadline run exactly once.
@@ -557,6 +588,22 @@ impl PlannerEngine {
         let deadline = *options.timeout.value();
         let request = LogicalRequest::Relational(Box::new(plan.clone()));
         let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
+
+        // `026`: a plan whose every source is a `document_store` container is
+        // executed by the document executor, never by `ColumnarOps`
+        // (plan.md Query, research R5).
+        if crate::document_scan::plan_is_document_store(&plan, &self.catalog) {
+            let result = crate::document_scan::execute_document_scan(
+                namespace,
+                session,
+                protocol,
+                &plan,
+                &options,
+                &cancel,
+            );
+            self.finish(prepared, result.as_ref().err());
+            return result;
+        }
 
         let Some(capability) = self.columnar.as_ref() else {
             let error = ExecError::NotSupportedByType {

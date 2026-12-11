@@ -200,6 +200,8 @@ pub struct ContainerCatalog {
     rows: HashMap<ContainerId, HashMap<String, Vec<u8>>>,
     /// Optional durable put (WAL) after memory insert — Persistent/Hybrid only.
     durable_put: Option<DurablePutHook>,
+    /// Optional durable delete (WAL) before the in-memory row is removed.
+    durable_delete: Option<DurableDeleteHook>,
     /// Optional durable create (catalog definitions.jsonl).
     durable_create: Option<DurableCreateHook>,
     /// Optional 010 dual-write interceptor on the coordinating write path.
@@ -209,6 +211,10 @@ pub struct ContainerCatalog {
 /// Sync hook invoked after an in-memory put for durable modes (013 residual).
 pub type DurablePutHook =
     Arc<dyn Fn(ContainerId, StorageModeChoice, &str, &[u8]) -> Result<(), String> + Send + Sync>;
+
+/// Sync hook invoked before an in-memory delete for durable modes (`026`).
+pub type DurableDeleteHook =
+    Arc<dyn Fn(ContainerId, &str) -> Result<(), String> + Send + Sync>;
 
 /// Sync hook invoked after container create for Persistent/Hybrid (definitions persist).
 pub type DurableCreateHook = Arc<
@@ -236,6 +242,7 @@ impl ContainerCatalog {
             containers: HashMap::new(),
             rows: HashMap::new(),
             durable_put: None,
+            durable_delete: None,
             durable_create: None,
             write_interceptor: None,
         }
@@ -271,6 +278,12 @@ impl ContainerCatalog {
     ) {
         self.durable_put = put;
         self.durable_create = create;
+    }
+
+    /// Install the durable-delete hook (`026` T018). Kept separate from
+    /// [`Self::set_durable_hooks`] so existing callers keep their signature.
+    pub fn set_durable_delete_hook(&mut self, hook: Option<DurableDeleteHook>) {
+        self.durable_delete = hook;
     }
 
     pub fn set_write_interceptor(&mut self, hook: Option<WriteInterceptorHook>) {
@@ -561,7 +574,26 @@ impl ContainerCatalog {
         Ok(map.get(key).map(|v| v.as_slice()))
     }
 
+    /// Delete a row. For Persistent/Hybrid containers the durable delete hook
+    /// (WAL append + fsync) runs **before** the in-memory map removal, so a
+    /// failed fsync leaves the row visible and the client is not acked
+    /// (data-model §3 Durability). Memory mode is a plain map remove.
     pub fn delete_row(&mut self, id: ContainerId, key: &str) -> Result<bool, TypeError> {
+        let mode = self
+            .containers
+            .values()
+            .find(|c| c.id == id)
+            .map(|c| c.mode)
+            .ok_or(TypeError::NotFound)?;
+        let map = self.rows.get(&id).ok_or(TypeError::NotFound)?;
+        if !map.contains_key(key) {
+            return Ok(false);
+        }
+        if !matches!(mode, StorageModeChoice::Memory) {
+            if let Some(hook) = &self.durable_delete {
+                hook(id, key).map_err(TypeError::Msg)?;
+            }
+        }
         let map = self.rows.get_mut(&id).ok_or(TypeError::NotFound)?;
         Ok(map.remove(key).is_some())
     }
@@ -776,6 +808,7 @@ mod tests {
             containers: HashMap::new(),
             rows: HashMap::new(),
             durable_put: None,
+            durable_delete: None,
             durable_create: None,
             write_interceptor: None,
         };
@@ -991,6 +1024,7 @@ mod tests {
             containers: HashMap::new(),
             rows: HashMap::new(),
             durable_put: None,
+            durable_delete: None,
             durable_create: None,
             write_interceptor: None,
         };
@@ -1007,5 +1041,66 @@ mod tests {
         let d = c.describe("ns", "embeddings").unwrap();
         assert_eq!(d.id, id);
         assert_eq!(d.model, L3Model::VectorCollection);
+    }
+
+    /// `026` T012: a persistent container's delete runs the durable hook before
+    /// the in-memory row is removed; a hook error leaves the row and reports.
+    #[test]
+    fn durable_delete_waits_before_map_remove() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut c = ContainerCatalog::new();
+        let id = c
+            .create(
+                "ns",
+                "rows",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        c.put(id, "k", b"v".to_vec()).unwrap();
+
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let fail: DurableDeleteHook = Arc::new(move |cid, key| {
+            assert_eq!(cid, id);
+            assert_eq!(key, "k");
+            flag.store(true, Ordering::SeqCst);
+            Err("wal down".into())
+        });
+        c.set_durable_delete_hook(Some(fail));
+        assert!(c.delete_row(id, "k").is_err());
+        assert!(called.load(Ordering::SeqCst), "hook ran before map remove");
+        assert_eq!(c.get(id, "k").unwrap(), Some(&b"v"[..]));
+
+        let ok: DurableDeleteHook = Arc::new(|_, _| Ok(()));
+        c.set_durable_delete_hook(Some(ok));
+        assert!(c.delete_row(id, "k").unwrap());
+        assert_eq!(c.get(id, "k").unwrap(), None);
+
+        // Memory mode never calls the hook.
+        let mem = c
+            .create(
+                "ns",
+                "cache",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Memory,
+            )
+            .unwrap();
+        c.put(mem, "k", b"v".to_vec()).unwrap();
+        let seen = Arc::new(Mutex::new(false));
+        let seen_hook = Arc::clone(&seen);
+        let hook: DurableDeleteHook = Arc::new(move |_, _| {
+            *seen_hook.lock().unwrap() = true;
+            Ok(())
+        });
+        c.set_durable_delete_hook(Some(hook));
+        assert!(c.delete_row(mem, "k").unwrap());
+        assert!(!*seen.lock().unwrap());
     }
 }
