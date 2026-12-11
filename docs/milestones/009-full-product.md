@@ -292,6 +292,14 @@ five consulted data-skipping index types (`T199`), view/dictionary `ALTER`/`DROP
 dependency refusal (`T201`), and the refusal hygiene that keeps every unbacked `system.*` name a
 `48` (`T202`). The wave-close set advanced 16 rows to `INTEGRATION TESTED` and left the three
 projection rows at `INVESTIGATED` with the refusal they actually prove.
+*(Corrected 2026-12-11: the views/dictionary rows `CH-VIEWS-001/002/003/004/005/007/009`,
+`CH-DICTS-001/002/004/010/011/012`, `CH-SQL-028/029/030`, `CH-ENGINES-016/017/025` and
+`CH-SYSTEM-019` were left at `INVESTIGATED` at that close even though `T192`–`T197` were green;
+the matrix bookkeeping pass advanced them to `INTEGRATION TESTED` against the same
+`ch_surface_view`/`ch_surface_mv_*`/`ch_surface_dictionary_ddl`/`ch_surface_dictget`/
+`ch_surface_dict_refresh` gates. `CH-VIEWS-010` stays `INVESTIGATED` as a design constraint, and
+the `HASHED`/`CACHE`/`DIRECT`/`RANGE_HASHED`/complex-key layouts stay below `INTEGRATION TESTED`
+because only the non-`FLAT` refusal is proven.)*
 
 | Surface | Mount |
 |---|---|
@@ -414,8 +422,10 @@ cargo run -q -p spacestorage-conformance --bin ch-matrix -- --check   # 386 rows
 
 The W7 close advanced ten rows to `INTEGRATION TESTED` (encryption, audit, backup/restore,
 degraded modes, operational controls, error taxonomy, performance method, and the three
-non-regression rows); the compatibility report is now **277 implemented / 90
-partial-with-deviation / 12 unsupported / 7 not-applicable** over 386 rows.
+non-regression rows); the compatibility report is now **297 implemented / 70
+partial-with-deviation / 12 unsupported / 7 not-applicable** over 386 rows. *(The 277/90 split
+recorded before the 2026-12-11 matrix bookkeeping pass under-claimed the views/dictionaries
+surface; no row moved above `INTEGRATION TESTED`.)*
 
 W7 deviations and residuals:
 
@@ -486,4 +496,4 @@ cargo run -p spacestorage-search --bin os-capability-matrix -- --check
 - **2026-12-05 `specs/025-clickhouse-analytics` (W2)**: Track 5 — SQL breadth, aggregation (deterministic parallel partitions + two-stage partial-state merge), joins, windows, subqueries, CTE/UNION, PREWHERE, optimizer/EXPLAIN, TTL, mutations, extra engines, system logs, DDL/partition atomicity, settings/params/batches, result cap. Gate: `cargo test -p spacestorage-conformance --features ch-analytics` run on and off + `ch-matrix --check`; 71 of 108 W2 rows advanced to `INTEGRATION TESTED`. `T143`/`T151` and the `AggregateFunction`/cross-node leg of `T144` deferred to W3/W4; no row above `INTEGRATION TESTED`.
 - **2026-12-06 `specs/025-clickhouse-analytics` (W3)**: Track 5 — full type inventory (`Decimal*`, `Date32`/`DateTime64`, `Enum`, wide ints, `Float32`, `Bool`, `UUID`, IP, geo, `Nullable`, `LowCardinality`, `Array`/`Tuple`/`Map`/`Nested`, bounded `JSON`/`Variant`/`Dynamic`, aggregate states), one function registry, `XML`/`MsgPack` formats with named `48` refusal for the binary formats, per-column codecs, durable `ALTER … MODIFY COLUMN`. Gate: `cargo test -p spacestorage-conformance --features ch-types` twice (583 passed / 0 failed each), default (497 passed / 0 failed), `check-w1-gate.sh` OK, `ch-matrix --check` clean; 73 of 99 W3 rows advanced to `INTEGRATION TESTED`. `T143`/`T151` closed; `T144` cross-node leg stays W4; `T235` and `CH-STORAGE-028` stay deferred/`INVESTIGATED`; no row above `INTEGRATION TESTED`.
 - **2026-12-07 `specs/025-clickhouse-analytics` (W4)**: Track 5 — live distributed planning and execution (`Distributed` from control-plane topology, one versioned IR expanded per shard, remote read/write with grant propagation, aggregate-state merge, partial failure, cancel/retry), product-native replication (`Replicated*` identity, checksummed resumable part transfer, durable queue with lag/catch-up, read consistency levels, health/failover with named split-brain refusals), `ON CLUSTER` DDL through the control plane, four live cluster `system.*` tables filtered per namespace, and once-per-node accounting with per-shard backpressure. Gate: `cargo test -p spacestorage-conformance --features ch-cluster` twice (678 passed / 0 failed each), default (497 passed / 0 failed), `check-w1-gate.sh` OK (w1, 496 passed / 0 failed), `ch-matrix --check` clean; 40 of 47 W4 rows advanced to `INTEGRATION TESTED`, 7 held at `INVESTIGATED` with the reason recorded. `T144` cross-node leg closed; in-process `ClusterLab` and tick-driven replication remain stated limitations; no row above `INTEGRATION TESTED`.
-- **2026-12-08 `specs/025-clickhouse-analytics` (W5)**: Track 5 — views and dictionaries (`T192`–`T197`), remaining `system.*` tables with live per-tenant rows (`T198`), five consulted data-skipping index types in per-part sidecars with equality-probe pruning (`T199`), view/dictionary `ALTER`/`DROP`/`RENAME` with dependency refusal and durable catalog writes (`T201`), and unbacked `system.*` refusal hygiene (`T202`). Projections (`T200`) are refusal-only: no part format or optimizer selection exists, so creation and every `ALTER … PROJECTION` are `48` by name and `system.projections` refuses. Gate: `cargo test -p spacestorage-conformance --features ch-surface` twice (740 passed / 0 failed each), `check-w1-gate.sh` OK (w1), `ch-matrix --check` clean; 16 rows advanced to `INTEGRATION TESTED`, the three projection rows held at `INVESTIGATED`; no row above `INTEGRATION TESTED`.
+- **2026-12-08 `specs/025-clickhouse-analytics` (W5)**: Track 5 — views and dictionaries (`T192`–`T197`), remaining `system.*` tables with live per-tenant rows (`T198`), five consulted data-skipping index types in per-part sidecars with equality-probe pruning (`T199`), view/dictionary `ALTER`/`DROP`/`RENAME` with dependency refusal and durable catalog writes (`T201`), and unbacked `system.*` refusal hygiene (`T202`). Projections (`T200`) are refusal-only: no part format or optimizer selection exists, so creation and every `ALTER … PROJECTION` are `48` by name and `system.projections` refuses. Gate: `cargo test -p spacestorage-conformance --features ch-surface` twice (740 passed / 0 failed each), `check-w1-gate.sh` OK (w1), `ch-matrix --check` clean; 16 rows advanced to `INTEGRATION TESTED`, the three projection rows held at `INVESTIGATED`; no row above `INTEGRATION TESTED`. *(Corrected 2026-12-11: the views/dictionary rows were also held at `INVESTIGATED` at this close and were advanced later — see the W5 section.)*

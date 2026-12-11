@@ -5,7 +5,7 @@
 **Generated**: `spacestorage_conformance::ch_matrix::render`; checked byte-for-byte by `crates/conformance/tests/ch_complete_matrix.rs`, so this file cannot drift from the matrix  
 **Ceiling**: `.specify/intent/15-compatibility-and-limits.md`, ClickHouse row
 
-Every row is one of four classes: **277 implemented**, **90 partial-with-deviation**, **12 unsupported**, **7 not-applicable**. 1/6 ceiling MUST areas have no implemented row (recorded as debt in §8, not hidden).
+Every row is one of four classes: **297 implemented**, **70 partial-with-deviation**, **12 unsupported**, **7 not-applicable**. 0/6 ceiling MUST areas have no implemented row (recorded as debt in §8, not hidden).
 
 ## 1. Classification rule
 
@@ -38,18 +38,18 @@ Exclusion markers (documented, not inferred per row):
 | W2 | 84 | 19 | 3 | 1 | 107 |
 | W3 | 73 | 19 | 6 | 0 | 98 |
 | W4 | 40 | 7 | 0 | 0 | 47 |
-| W5 | 10 | 30 | 2 | 0 | 42 |
+| W5 | 30 | 10 | 2 | 0 | 42 |
 | W6 | 20 | 0 | 0 | 0 | 20 |
 | W7 | 8 | 3 | 1 | 0 | 12 |
-| **All** | 277 | 90 | 12 | 7 | **386** |
+| **All** | 297 | 70 | 12 | 7 | **386** |
 
 ### 2.2 By family
 
 | Family | implemented | partial-with-deviation | unsupported | not-applicable | rows |
 | --- | --- | --- | --- | --- | --- |
-| DICTS | 0 | 10 | 2 | 0 | 12 |
+| DICTS | 6 | 4 | 2 | 0 | 12 |
 | DIST | 16 | 2 | 0 | 0 | 18 |
-| ENGINES | 17 | 5 | 0 | 6 | 28 |
+| ENGINES | 20 | 2 | 0 | 6 | 28 |
 | EXEC | 22 | 3 | 0 | 0 | 25 |
 | FORMATS | 10 | 10 | 0 | 0 | 20 |
 | FUNCS | 31 | 8 | 6 | 0 | 45 |
@@ -57,17 +57,23 @@ Exclusion markers (documented, not inferred per row):
 | PROTO | 7 | 7 | 1 | 0 | 15 |
 | REPL | 14 | 3 | 0 | 1 | 18 |
 | SEC | 6 | 10 | 2 | 0 | 18 |
-| SQL | 35 | 11 | 0 | 0 | 46 |
+| SQL | 38 | 8 | 0 | 0 | 46 |
 | STORAGE | 31 | 3 | 0 | 0 | 34 |
-| SYSTEM | 21 | 3 | 0 | 0 | 24 |
+| SYSTEM | 22 | 2 | 0 | 0 | 24 |
 | TYPES | 31 | 1 | 0 | 0 | 32 |
 | UI | 20 | 0 | 0 | 0 | 20 |
-| VIEWS | 2 | 8 | 0 | 0 | 10 |
+| VIEWS | 9 | 1 | 0 | 0 | 10 |
 
-## 3. Implemented (277)
+## 3. Implemented (297)
 
 | ID | Family | Wave | Surface | Evidence |
 | --- | --- | --- | --- | --- |
+| CH-DICTS-001 | DICTS | W5 | Dictionary catalog object | DICTIONARY is a real catalog object with an engine, a stored definition and canonical CREATE text; key/attributes/layout/lifetime are validated and the first load makes it visible \| test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source |
+| CH-DICTS-002 | DICTS | W5 | Dictionary internal table/query source | SOURCE(CLICKHOUSE(TABLE 'db.t')) is the only representable source: the descriptor records the product table, a load reads it, and a missing table is `60` \| test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; unsupported_sources_and_layouts_are_refused_by_name; ch_surface_dictget::dict_get_family_reads_real_data_defaults_and_hierarchy |
+| CH-DICTS-004 | DICTS | W5 | flat layout | LAYOUT(FLAT()) is the one implemented layout: the definition stores `Flat`, the hash table loads the source and serves real keys, and a key type FLAT cannot index is refused `48` \| test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; unsupported_flat_key_type_is_refused_by_name |
+| CH-DICTS-010 | DICTS | W5 | dictGet / dictHas | dictGet/dictGetOrDefault/dictHas/dictGetRoot/dictGetHierarchy/dictIsIn read real loaded data, honour the declared DEFAULT and walk the declared hierarchy; a non-dictionary, an unknown attribute and a wrong key type are refused by name \| test: ch_surface_dictget::dict_get_family_reads_real_data_defaults_and_hierarchy; dict_get_refuses_a_non_dictionary_and_an_unknown_attribute |
+| CH-DICTS-011 | DICTS | W5 | Dictionary refresh/status | SYSTEM RELOAD DICTIONARY and the bounded scheduler run the same durable refresh: contents are replaced (never appended), last success/attempt/exception are live in system.dictionaries, a failed load keeps the last success and never reports `loaded`, and a restart rebuilds from durable parts \| test: ch_surface_dict_refresh::system_reload_refreshes_data_and_status; engine_refresh_replaces_dictionary_contents; failed_refresh_keeps_last_success_and_never_reports_fresh; dictionary_survives_restart_from_durable_parts; bounded_scheduler_refreshes_a_due_dictionary |
+| CH-DICTS-012 | DICTS | W5 | Dictionary authorization | A dictionary read is authorized on the dictionary and on its declared source, a dictionary from another namespace is `497` naming it, and reload/refresh of a non-dictionary is `48` \| test: ch_surface_dictget::dictionary_reads_are_authorized_per_dictionary_and_tenant; ch_surface_dict_refresh::reload_refuses_objects_that_are_not_dictionaries |
 | CH-DIST-001 | DIST | W4 | Shard-aware planning | The coordinator plan expands to one RelationalNode::Distributed fragment per shard, all at one IR_VERSION \| test: ch_cluster_fragments (6/6) |
 | CH-DIST-002 | DIST | W4 | Cluster topology from control plane | Topology is the live control plane; a topology change is visible without a restart \| test: ch_cluster_distributed::topology_changes_are_visible_without_a_restart |
 | CH-DIST-003 | DIST | W4 | Remote read | Remote read over real internode frames unions every shard; filter and projection are applied per shard \| test: ch_cluster_remote_read (8/8) |
@@ -99,8 +105,11 @@ Exclusion markers (documented, not inferred per row):
 | CH-ENGINES-013 | ENGINES | W2 | Set | Set dedupes the whole row \| test: ch_analytics_engines::set_engine_deduplicates_identical_rows |
 | CH-ENGINES-014 | ENGINES | W2 | Join | Join engine keys unless ALL \| test: ch_analytics_engines::join_engine_deduplicates_by_key_unless_all |
 | CH-ENGINES-015 | ENGINES | W4 | Distributed | Distributed is declared from the live control-plane topology, never a hardcoded shard list; an unknown cluster is 36 before the table is durable \| test: ch_cluster_distributed (5/5) |
+| CH-ENGINES-016 | ENGINES | W5 | View | `View` is a catalog engine: the descriptor carries the output columns and stored query, and system.tables reports engine `View` with the create query \| test: ch_surface_view::view_expands_through_the_planner_and_nests; describe_show_create_and_system_tables_report_the_view |
+| CH-ENGINES-017 | ENGINES | W5 | MaterializedView | `MaterializedView` is a catalog engine kept distinct from `View`: the descriptor carries source/target/canonical query/lowered plan, and SELECT/writes against it are `48` by name \| test: ch_surface_mv_trigger::catalog_metadata_and_refusals_name_the_materialized_view; ch_surface_view::view_and_materialized_view_engines_are_distinct |
 | CH-ENGINES-018 | ENGINES | W2 | Buffer | Buffer forwards to its target at the declared threshold \| test: ch_analytics_engines::buffer_engine_forwards_to_target_at_threshold |
 | CH-ENGINES-019 | ENGINES | W4 | ReplicatedMergeTree family | Replicated* variants parse and spell back exactly, macros expand from live topology, conflicts are 36 at DDL time, and a path is never a Keeper/filesystem path \| test: ch_cluster_replicated_ddl (9/9) |
+| CH-ENGINES-025 | ENGINES | W5 | Dictionary engine | `Dictionary` is a catalog engine: the descriptor carries the stored definition, serves dictGet reads, and system.tables reports engine `Dictionary` \| test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; ch_surface_dictget::dict_get_family_reads_real_data_defaults_and_hierarchy |
 | CH-EXEC-001 | EXEC | W2 | Hash aggregation | Hash aggregation over high-cardinality/composite keys \| test: ch_analytics_aggregate::aggregate_functions_produce_real_group_values |
 | CH-EXEC-002 | EXEC | W2 | Parallel aggregation | Contiguous input partitions on scoped worker threads; deterministic partition order \| test: ch_analytics_aggregate::parallel_partitions_merge_exact_states |
 | CH-EXEC-003 | EXEC | W2 | Two-stage aggregation | Partial states for avg/uniq/quantile/min/max/any/arg merge exactly \| test: ch_analytics_aggregate::two_stage_partial_states_merge_exactly |
@@ -229,6 +238,9 @@ Exclusion markers (documented, not inferred per row):
 | CH-SQL-023 | SQL | W1 | INSERT ... VALUES | Per-block atomicity \| test: ch_core_insert |
 | CH-SQL-025 | SQL | W3 | INSERT ... FORMAT | Only XML and MsgPack payloads are decoded; CSV/TSV/RowBinary/Native/JSONEachRow input is refused 48 before the payload, and the native protocol refuses an out-of-band INSERT payload. A bad row in a later block is 27 naming block/row/column while earlier blocks stay durable \| test: ch_types_formats::bad_row_in_second_block_keeps_the_durable_prefix |
 | CH-SQL-027 | SQL | W1 | CREATE TABLE | catalog_exec create_table is legacy-only \| test: ch_core_ddl |
+| CH-SQL-028 | SQL | W5 | CREATE VIEW | CREATE VIEW / CREATE OR REPLACE VIEW store and swap the definition durably on one identity; a plain re-CREATE is `57`, a write to a view is `48` by name \| test: ch_surface_view::view_expands_through_the_planner_and_nests; create_or_replace_view_reuses_identity_and_swaps_the_definition; writes_to_a_view_are_refused_by_name; ch_surface_lifecycle::a_view_drops_and_renames_durably |
+| CH-SQL-029 | SQL | W5 | CREATE MATERIALIZED VIEW | CREATE MATERIALIZED VIEW ... TO target AS SELECT is DDL on the common catalog path; ENGINE, a missing TO, OR REPLACE and source=target are `48` by name, and REFRESH EVERY is the refreshable form \| test: ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target; unsupported_materialized_view_forms_are_refused_by_name; ch_surface_mv_refresh::refresh_replaces_the_target_and_records_durable_status |
+| CH-SQL-030 | SQL | W5 | CREATE DICTIONARY | CREATE DICTIONARY validates source/layout/key/attributes/lifetime against the live catalog, refuses an unsupported source, layout or key type by name, and a duplicate CREATE is `57` (IF NOT EXISTS is idempotent) \| test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; unsupported_sources_and_layouts_are_refused_by_name; key_and_attributes_are_validated_against_the_source; duplicate_create_is_57_and_if_not_exists_is_idempotent |
 | CH-SQL-031 | SQL | W5 | CREATE INDEX (data skipping) | `CREATE INDEX` stores a per-part skip sidecar for the five consulted types and refuses an unconsulted type by name \| test: ch_surface_skipping::an_unconsulted_type_is_refused_by_name_and_nothing_is_declared; a_duplicate_index_name_is_refused_and_if_not_exists_is_idempotent |
 | CH-SQL-033 | SQL | W2 | ALTER TABLE columns | ALTER ... MODIFY [COLUMN] rewrites non-empty data durably (orphan parts, AlterSchema WAL record, atomic manifest swap); an out-of-range value is 69, an unconvertible pair 53 at bind; DEFAULT/AFTER/FIRST and multi-command ALTER stay 48 \| test: ch_types_alter (8/8 under ch-types,ch-failpoints) |
 | CH-SQL-035 | SQL | W2 | ALTER partition operations | DETACH/ATTACH/DROP/MOVE/REPLACE/FETCH partition over real manifests \| test: ch_analytics_partitions::detach_then_attach_round_trips_a_partition_across_a_restart; drop_partition_removes_only_the_named_partition; drop_partition_survives_restart; drop_partition_under_a_live_reader_is_consistent; drop_partition_of_a_missing_partition_refuses_36; move_partition_between_tables_survives_restart; replace_partition_copies_source_and_keeps_the_source; fetch_partition_copies_into_an_empty_destination |
@@ -289,6 +301,7 @@ Exclusion markers (documented, not inferred per row):
 | CH-SYSTEM-016 | SYSTEM | W2 | system.asynchronous_metrics | Live per-tenant async metrics (NumberOfTables/NumberOfParts/TotalBytes/TotalRows) \| test: ch_surface_system::metrics_events_and_asynchronous_metrics_are_live_counters |
 | CH-SYSTEM-017 | SYSTEM | W2 | system.settings | system.settings exposes the documented and effective value \| test: ch_analytics_settings::system_settings_show_the_session_value |
 | CH-SYSTEM-018 | SYSTEM | W4 | system.clusters | system.clusters is live cluster-scoped metadata (hosts/shards), identical for two tenants and naming no tenant object \| test: ch_cluster_system::cluster_system_tables_report_live_state; ch_cluster_system::rows_are_filtered_per_session_namespace_for_two_tenants |
+| CH-SYSTEM-019 | SYSTEM | W5 | system.dictionaries | system.dictionaries reports one live row per dictionary in the tenant with name/status/key_names/attribute_names/source/layout/lifetime_min/lifetime_max/element_count; last_success_time, last_attempt_time and last_exception follow a reload or a failure \| test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; ch_surface_dict_refresh::system_reload_refreshes_data_and_status; failed_refresh_keeps_last_success_and_never_reports_fresh |
 | CH-SYSTEM-020 | SYSTEM | W3 | system.functions | system.functions is rendered from the one registry: one row per function/alias with alias_to, so an absent function cannot appear \| test: ch_types_functions::system_functions_lists_exactly_the_registry |
 | CH-SYSTEM-021 | SYSTEM | W5 | system.data_skipping_indices | Only a declared index has a row, with real part/byte metadata \| test: ch_surface_system::data_skipping_indices_lists_only_declared_indexes; ch_surface_skipping::a_declared_index_is_listed_with_real_part_metadata |
 | CH-SYSTEM-024 | SYSTEM | W0 | Unbacked table omission | A dropped table omits its `system.tables`/`system.parts_columns`/`system.databases` rows \| test: ch_surface_refusals::a_table_with_no_backing_state_has_no_row |
@@ -343,28 +356,26 @@ Exclusion markers (documented, not inferred per row):
 | CH-UI-018 | UI | W6 | Merges/mutations/resources | gate ch_ui_operations.rs: real merges/mutations/processes/metrics, authorized cancel |
 | CH-UI-019 | UI | W6 | Settings/permissions | gate ch_ui_operations.rs + ch_ui_authz.rs: real system.settings and caller 014/tenancy rights |
 | CH-UI-020 | UI | W6 | No placeholder panels | gate ch_ui_authz.rs: probe table equals CH_UI_PATHS, every route reaches the SQL gate, absent backend has no route |
+| CH-VIEWS-001 | VIEWS | W5 | Normal VIEW | CREATE VIEW stores the query; every read re-parses and re-binds it against live descriptors through the one planner, and a view over a view nests \| test: ch_surface_view::view_expands_through_the_planner_and_nests |
+| CH-VIEWS-002 | VIEWS | W5 | Materialized view insert trigger | INSERT into the single source executes the stored trigger over the source block and writes only the projected/filtered rows to the TO target, through the shared planner rather than a second engine \| test: ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target |
+| CH-VIEWS-003 | VIEWS | W5 | Refreshable materialized view | REFRESH EVERY n SECOND is durable on the descriptor and driven by the one bounded scheduler; a refresh replaces the whole target, publishes durable status, and two concurrent refreshes never overlap (the loser is `48 refresh_in_flight`) \| test: ch_surface_mv_refresh::refresh_replaces_the_target_and_records_durable_status; bounded_scheduler_refreshes_a_due_view; concurrent_refresh_is_refused_by_name |
+| CH-VIEWS-004 | VIEWS | W5 | MV refresh idempotency | A second and third refresh replace the target set instead of appending, and a concurrent attempt is refused by name rather than duplicating rows \| test: ch_surface_mv_refresh::refresh_replaces_the_target_and_records_durable_status; concurrent_refresh_is_refused_by_name |
+| CH-VIEWS-005 | VIEWS | W5 | MV target write path | The derived block is written on the same insert transaction as the source block: a failed trigger leaves the source insert with nothing durable, and replaying the same block_seq after restarts never duplicates the target \| test: ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target; a_failed_trigger_leaves_the_source_insert_undurable; replaying_the_same_source_block_does_not_duplicate_target_rows |
 | CH-VIEWS-006 | VIEWS | W5 | View dependency handling | A live MV/dictionary source refuses DROP/RENAME by name; a normal view re-resolves at read time and reports `60` \| test: ch_surface_lifecycle::a_dependent_object_refuses_drop_and_rename_of_its_source; a_view_over_a_dropped_table_is_refused_at_read_time |
+| CH-VIEWS-007 | VIEWS | W5 | View security context | An invoker view reads under the caller's grants (no grant on the base table is `497` naming it); a definer view reads under the definer's grants, and an absent or revoked definer is `497`, never trusted \| test: ch_surface_view::invoker_view_uses_the_callers_grants; definer_view_uses_the_definer_grants_and_refuses_a_revoked_definer |
 | CH-VIEWS-008 | VIEWS | W5 | View DDL lifecycle | CREATE/ALTER MODIFY QUERY/DROP/RENAME on the common catalog+durability path, security preserved, wrong kind refused `48`, every step survives restart \| test: ch_surface_lifecycle::a_view_drops_and_renames_durably; alter_view_modify_query_replaces_and_keeps_security; wrong_kind_statements_are_refused_by_name |
+| CH-VIEWS-009 | VIEWS | W5 | View status/introspection | DESCRIBE, SHOW CREATE and system.tables report the view's real columns, engine `View` and the canonical `AS SELECT` text \| test: ch_surface_view::describe_show_create_and_system_tables_report_the_view |
 
-## 4. Partial with deviation (90)
+## 4. Partial with deviation (70)
 
 | ID | Family | Wave | Status | Surface | Named deviation |
 | --- | --- | --- | --- | --- | --- |
-| CH-DICTS-001 | DICTS | W5 | INVESTIGATED | Dictionary catalog object | the row names no remaining gap beyond its status rung |
-| CH-DICTS-002 | DICTS | W5 | INVESTIGATED | Dictionary internal table/query source | Only product-native sources |
-| CH-DICTS-003 | DICTS | W5 | INVESTIGATED | Dictionary external source refusal | File/URL/JDBC etc. |
-| CH-DICTS-004 | DICTS | W5 | INVESTIGATED | flat layout | the row names no remaining gap beyond its status rung |
-| CH-DICTS-005 | DICTS | W5 | INVESTIGATED | hashed layout | the row names no remaining gap beyond its status rung |
-| CH-DICTS-006 | DICTS | W5 | INVESTIGATED | cache layout | the row names no remaining gap beyond its status rung |
-| CH-DICTS-007 | DICTS | W5 | INVESTIGATED | direct layout | the row names no remaining gap beyond its status rung |
-| CH-DICTS-010 | DICTS | W5 | INVESTIGATED | dictGet / dictHas | Default/hierarchy semantics |
-| CH-DICTS-011 | DICTS | W5 | INVESTIGATED | Dictionary refresh/status | Last success/error |
-| CH-DICTS-012 | DICTS | W5 | INVESTIGATED | Dictionary authorization | 497 on denial |
+| CH-DICTS-003 | DICTS | W5 | INVESTIGATED | Dictionary external source refusal | Implemented as a named refusal, not a reader: every non-product source (MYSQL(...), CLICKHOUSE(HOST ...)) is `48` naming the source before any connection, and `015` lists this surface under MUST NOT \| test: ch_surface_dictionary_ddl::unsupported_sources_and_layouts_are_refused_by_name |
+| CH-DICTS-005 | DICTS | W5 | INVESTIGATED | hashed layout | HASHED() is not implemented: the binder refuses it `48` naming HASHED and never substitutes FLAT, so only the refusal is proven \| test: ch_surface_dictionary_ddl::unsupported_sources_and_layouts_are_refused_by_name |
+| CH-DICTS-006 | DICTS | W5 | INVESTIGATED | cache layout | LAYOUT(CACHE()) is not implemented and no gate names it: DictionaryLayout::parse admits only `flat`, so CACHE takes the non-FLAT `48` refusal path proven for HASHED, but no test asserts CACHE or a bounded cache |
+| CH-DICTS-007 | DICTS | W5 | INVESTIGATED | direct layout | LAYOUT(DIRECT()) is not implemented and no gate names it: it takes the same non-FLAT `48` refusal path proven for HASHED, with no dedicated test |
 | CH-DIST-007 | DIST | W4 | INVESTIGATED | GLOBAL JOIN across shards | No distributed JOIN shape: Join is outside the union/aggregate split and refuses 48 distributed_merge, so there is no right-side broadcast; held at INVESTIGATED |
 | CH-DIST-017 | DIST | W4 | INVESTIGATED | Distributed query cancellation cleanup | Cancel reaches and stops each shard, but no gate asserts remote resource release; kept INVESTIGATED |
-| CH-ENGINES-016 | ENGINES | W5 | INVESTIGATED | View | the row names no remaining gap beyond its status rung |
-| CH-ENGINES-017 | ENGINES | W5 | INVESTIGATED | MaterializedView | No second engine |
-| CH-ENGINES-025 | ENGINES | W5 | INVESTIGATED | Dictionary engine | the row names no remaining gap beyond its status rung |
 | CH-ENGINES-027 | ENGINES | W2 | INVESTIGATED | Engine settings validation | Unknown setting refused by name |
 | CH-ENGINES-028 | ENGINES | W0 | INVESTIGATED | Unsupported engine refusal | No silent fallback |
 | CH-EXEC-011 | EXEC | W2 | INVESTIGATED | Primary-key/granule pruning | the row names no remaining gap beyond its status rung |
@@ -417,9 +428,6 @@ Exclusion markers (documented, not inferred per row):
 | CH-SQL-016 | SQL | W4 | INVESTIGATED | GLOBAL JOIN | GLOBAL parses, binds and lowers to JoinNode{global} and a single-node GLOBAL join matches the plain join (ch_analytics_join::global_join_matches_the_local_join), but no shard-aware right-side broadcast exists; held at INVESTIGATED |
 | CH-SQL-024 | SQL | W2 | INVESTIGATED | INSERT ... SELECT | Snapshot/cancel semantics |
 | CH-SQL-026 | SQL | W2 | INVESTIGATED | CREATE DATABASE | Re-waved W1→W2 (plan Risk #5): `CREATE DATABASE` is the controlplane catalog, not the W1 columnar path |
-| CH-SQL-028 | SQL | W5 | INVESTIGATED | CREATE VIEW | Definer/invoker security |
-| CH-SQL-029 | SQL | W5 | INVESTIGATED | CREATE MATERIALIZED VIEW | No second engine |
-| CH-SQL-030 | SQL | W5 | INVESTIGATED | CREATE DICTIONARY | Sources/layouts/refresh |
 | CH-SQL-032 | SQL | W5 | INVESTIGATED | CREATE PROJECTION | Creation refused `48 PROJECTION` by name and nothing is declared; no projection part format or optimizer selection yet (T200 remainder) \| test: ch_surface_projection::an_inline_projection_is_refused_and_creates_nothing |
 | CH-SQL-034 | SQL | W5 | INVESTIGATED | ALTER INDEX/PROJECTION | ADD/DROP/MATERIALIZE/CLEAR PROJECTION refused `48` by name before any catalog write \| test: ch_surface_projection::every_alter_projection_command_is_refused_by_name |
 | CH-SQL-036 | SQL | W2 | INVESTIGATED | DROP / TRUNCATE | Re-waved W1→W2 (plan Risk #5): `DROP TABLE` stays W1; `TRUNCATE` is split out as CH-SQL-046 |
@@ -428,25 +436,17 @@ Exclusion markers (documented, not inferred per row):
 | CH-STORAGE-009 | STORAGE | W2 | INVESTIGATED | Flush by size and age | Re-waved W1→W2 (plan Risk #5): W1 keeps the bounded size/age triggers; the full policy surface is W2 |
 | CH-STORAGE-020 | STORAGE | W5 | INVESTIGATED | Projections | No projection storage/read path; `system.projections` refuses `48` and every ALTER PROJECTION command is refused by name \| test: ch_surface_projection::every_alter_projection_command_is_refused_by_name; system_projections_refuses_instead_of_an_empty_success |
 | CH-STORAGE-032 | STORAGE | W4 | INVESTIGATED | FETCH partition | Parser and sema accept ALTER ... FETCH PARTITION and the columnar path executes it same-store only; no cross-node fetch/attach was built in W4; held at INVESTIGATED |
-| CH-SYSTEM-019 | SYSTEM | W5 | INVESTIGATED | system.dictionaries | the row names no remaining gap beyond its status rung |
 | CH-SYSTEM-022 | SYSTEM | W0 | INVESTIGATED | system.zookeeper refusal | `system.zookeeper` has no backing state and refuses `48` by name, never an empty success \| test: ch_surface_refusals::every_table_with_no_backing_state_refuses_by_name; a_refused_system_table_fails_the_real_statement_path |
 | CH-SYSTEM-023 | SYSTEM | W0 | INVESTIGATED | Live truth rule | Fabricated row is a defect |
 | CH-TYPES-031 | TYPES | W3 | INVESTIGATED | Default values per type | Nullable columns default to NULL and an omitted value stays NULL; per-type defaults are not separately gated |
-| CH-VIEWS-001 | VIEWS | W5 | INVESTIGATED | Normal VIEW | Definer/invoker declared |
-| CH-VIEWS-002 | VIEWS | W5 | INVESTIGATED | Materialized view insert trigger | Atomic with source insert |
-| CH-VIEWS-003 | VIEWS | W5 | INVESTIGATED | Refreshable materialized view | No overlapping refresh |
-| CH-VIEWS-004 | VIEWS | W5 | INVESTIGATED | MV refresh idempotency | No duplicate rows on retry |
-| CH-VIEWS-005 | VIEWS | W5 | INVESTIGATED | MV target write path | Same durability/accounting |
-| CH-VIEWS-007 | VIEWS | W5 | INVESTIGATED | View security context | No privilege escalation |
-| CH-VIEWS-009 | VIEWS | W5 | INVESTIGATED | View status/introspection | the row names no remaining gap beyond its status rung |
-| CH-VIEWS-010 | VIEWS | W5 | INVESTIGATED | No second engine for views | Trigger runs through shared planner |
+| CH-VIEWS-010 | VIEWS | W5 | INVESTIGATED | No second engine for views | Design constraint, not a surface: the trigger runs through the shared planner (ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target) and the two virtual engines stay distinct (ch_surface_view::view_and_materialized_view_engines_are_distinct); no gate asserts a separate `no second engine` surface |
 
 ## 5. Unsupported (12)
 
 | ID | Family | Wave | Surface | Reason |
 | --- | --- | --- | --- | --- |
-| CH-DICTS-008 | DICTS | W5 | range_hashed layout | Range semantics pending |
-| CH-DICTS-009 | DICTS | W5 | complex_key_* layouts | Composite key layouts pending |
+| CH-DICTS-008 | DICTS | W5 | range_hashed layout | RANGE_HASHED() is absent (DictionaryLayout::parse admits only `flat`) and no gate exercises it; range key semantics are not delivered |
+| CH-DICTS-009 | DICTS | W5 | complex_key_* layouts | Complex key layouts are absent (one declared PRIMARY KEY only) and no gate exercises them |
 | CH-FUNCS-013 | FUNCS | W3 | topK / topKWeighted | topK/topKWeighted are absent from the registry and therefore 46; no bounded-heap state ships |
 | CH-FUNCS-014 | FUNCS | W3 | sumMap / minMap / maxMap | sumMap/minMap/maxMap are absent from the registry and therefore 46 |
 | CH-FUNCS-036 | FUNCS | W3 | Geo functions | pointInPolygon/pointInEllipses/greatCircleDistance are registry rows; no wave gate executes them |
@@ -480,16 +480,14 @@ No differential run against a ClickHouse server exists in CI: this gate starts n
 
 | `015` MUST statement | Rows | implemented | partial-with-deviation | unsupported | not-applicable | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |
-| Full documented ClickHouse SQL surface (DDL, INSERT, SELECT with WHERE/GROUP BY/HAVING/ORDER BY/LIMIT/DISTINCT, joins, windows) | 46 | 35 | 11 | 0 | 0 | covered with named deviations |
+| Full documented ClickHouse SQL surface (DDL, INSERT, SELECT with WHERE/GROUP BY/HAVING/ORDER BY/LIMIT/DISTINCT, joins, windows) | 46 | 38 | 8 | 0 | 0 | covered with named deviations |
 | The documented type/function/format set | 97 | 72 | 19 | 6 | 0 | covered with named deviations |
-| Product-native dictionaries | 12 | 0 | 10 | 2 | 0 | ceiling debt — no implemented row |
-| Product-native materialized views | 10 | 2 | 8 | 0 | 0 | covered with named deviations |
+| Product-native dictionaries | 12 | 6 | 4 | 2 | 0 | covered with named deviations |
+| Product-native materialized views | 10 | 9 | 1 | 0 | 0 | covered with named deviations |
 | ClickHouse native Hello/query/data and the HTTP interface | 15 | 7 | 7 | 1 | 0 | covered with named deviations |
 | One execution IR behind every ClickHouse surface | 25 | 22 | 3 | 0 | 0 | covered with named deviations |
 
-Ceiling debt (`015` MUST, no implemented matrix row):
-
-- **Product-native dictionaries** — rows CH-DICTS-001, CH-DICTS-002, CH-DICTS-003, CH-DICTS-004, CH-DICTS-005, CH-DICTS-006, CH-DICTS-007, CH-DICTS-008, CH-DICTS-009, CH-DICTS-010, CH-DICTS-011, CH-DICTS-012
+No `015` MUST area is debt.
 
 ### 8.2 MUST NOT areas
 

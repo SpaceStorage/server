@@ -310,8 +310,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "catalog + crates/query planner",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Definer/invoker security",
+      "status": "INTEGRATION TESTED",
+      "notes": "CREATE VIEW / CREATE OR REPLACE VIEW store and swap the definition durably on one identity; a plain re-CREATE is `57`, a write to a view is `48` by name | test: ch_surface_view::view_expands_through_the_planner_and_nests; create_or_replace_view_reuses_identity_and_swaps_the_definition; writes_to_a_view_are_refused_by_name; ch_surface_lifecycle::a_view_drops_and_renames_durably",
       "id": "CH-SQL-028"
     },
     {
@@ -320,8 +320,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "catalog + planner trigger",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "No second engine",
+      "status": "INTEGRATION TESTED",
+      "notes": "CREATE MATERIALIZED VIEW ... TO target AS SELECT is DDL on the common catalog path; ENGINE, a missing TO, OR REPLACE and source=target are `48` by name, and REFRESH EVERY is the refreshable form | test: ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target; unsupported_materialized_view_forms_are_refused_by_name; ch_surface_mv_refresh::refresh_replaces_the_target_and_records_durable_status",
       "id": "CH-SQL-029"
     },
     {
@@ -330,8 +330,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/dictionary",
       "product_mapping": "new: dictionary catalog object",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Sources/layouts/refresh",
+      "status": "INTEGRATION TESTED",
+      "notes": "CREATE DICTIONARY validates source/layout/key/attributes/lifetime against the live catalog, refuses an unsupported source, layout or key type by name, and a duplicate CREATE is `57` (IF NOT EXISTS is idempotent) | test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; unsupported_sources_and_layouts_are_refused_by_name; key_and_attributes_are_validated_against_the_source; duplicate_create_is_57_and_if_not_exists_is_idempotent",
       "id": "CH-SQL-030"
     },
     {
@@ -970,8 +970,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/view",
       "product_mapping": "catalog + planner expansion",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "`View` is a catalog engine: the descriptor carries the output columns and stored query, and system.tables reports engine `View` with the create query | test: ch_surface_view::view_expands_through_the_planner_and_nests; describe_show_create_and_system_tables_report_the_view",
       "id": "CH-ENGINES-016"
     },
     {
@@ -980,8 +980,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/materializedview",
       "product_mapping": "catalog + planner trigger",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "No second engine",
+      "status": "INTEGRATION TESTED",
+      "notes": "`MaterializedView` is a catalog engine kept distinct from `View`: the descriptor carries source/target/canonical query/lowered plan, and SELECT/writes against it are `48` by name | test: ch_surface_mv_trigger::catalog_metadata_and_refusals_name_the_materialized_view; ch_surface_view::view_and_materialized_view_engines_are_distinct",
       "id": "CH-ENGINES-017"
     },
     {
@@ -1060,8 +1060,8 @@
       "reference": "https://clickhouse.com/docs/engines/table-engines/special/dictionary",
       "product_mapping": "catalog dictionary object",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "`Dictionary` is a catalog engine: the descriptor carries the stored definition, serves dictGet reads, and system.tables reports engine `Dictionary` | test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; ch_surface_dictget::dict_get_family_reads_real_data_defaults_and_hierarchy",
       "id": "CH-ENGINES-025"
     },
     {
@@ -2050,8 +2050,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "catalog + planner expansion",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Definer/invoker declared",
+      "status": "INTEGRATION TESTED",
+      "notes": "CREATE VIEW stores the query; every read re-parses and re-binds it against live descriptors through the one planner, and a view over a view nests | test: ch_surface_view::view_expands_through_the_planner_and_nests",
       "id": "CH-VIEWS-001"
     },
     {
@@ -2060,8 +2060,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "planner trigger + durability",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Atomic with source insert",
+      "status": "INTEGRATION TESTED",
+      "notes": "INSERT into the single source executes the stored trigger over the source block and writes only the projected/filtered rows to the TO target, through the shared planner rather than a second engine | test: ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target",
       "id": "CH-VIEWS-002"
     },
     {
@@ -2070,8 +2070,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "durable schedule + admission",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "No overlapping refresh",
+      "status": "INTEGRATION TESTED",
+      "notes": "REFRESH EVERY n SECOND is durable on the descriptor and driven by the one bounded scheduler; a refresh replaces the whole target, publishes durable status, and two concurrent refreshes never overlap (the loser is `48 refresh_in_flight`) | test: ch_surface_mv_refresh::refresh_replaces_the_target_and_records_durable_status; bounded_scheduler_refreshes_a_due_view; concurrent_refresh_is_refused_by_name",
       "id": "CH-VIEWS-003"
     },
     {
@@ -2080,8 +2080,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "new: source-block identity",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "No duplicate rows on retry",
+      "status": "INTEGRATION TESTED",
+      "notes": "A second and third refresh replace the target set instead of appending, and a concurrent attempt is refused by name rather than duplicating rows | test: ch_surface_mv_refresh::refresh_replaces_the_target_and_records_durable_status; concurrent_refresh_is_refused_by_name",
       "id": "CH-VIEWS-004"
     },
     {
@@ -2090,8 +2090,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "columnar insert + planner",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Same durability/accounting",
+      "status": "INTEGRATION TESTED",
+      "notes": "The derived block is written on the same insert transaction as the source block: a failed trigger leaves the source insert with nothing durable, and replaying the same block_seq after restarts never duplicates the target | test: ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target; a_failed_trigger_leaves_the_source_insert_undurable; replaying_the_same_source_block_does_not_duplicate_target_rows",
       "id": "CH-VIEWS-005"
     },
     {
@@ -2110,8 +2110,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/view",
       "product_mapping": "crates/authz",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "No privilege escalation",
+      "status": "INTEGRATION TESTED",
+      "notes": "An invoker view reads under the caller's grants (no grant on the base table is `497` naming it); a definer view reads under the definer's grants, and an absent or revoked definer is `497`, never trusted | test: ch_surface_view::invoker_view_uses_the_callers_grants; definer_view_uses_the_definer_grants_and_refuses_a_revoked_definer",
       "id": "CH-VIEWS-007"
     },
     {
@@ -2130,8 +2130,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/tables",
       "product_mapping": "system.tables/columns",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "DESCRIBE, SHOW CREATE and system.tables report the view's real columns, engine `View` and the canonical `AS SELECT` text | test: ch_surface_view::describe_show_create_and_system_tables_report_the_view",
       "id": "CH-VIEWS-009"
     },
     {
@@ -2141,7 +2141,7 @@
       "product_mapping": "design constraint",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "Trigger runs through shared planner",
+      "notes": "Design constraint, not a surface: the trigger runs through the shared planner (ch_surface_mv_trigger::insert_triggers_the_shared_planner_and_writes_the_target) and the two virtual engines stay distinct (ch_surface_view::view_and_materialized_view_engines_are_distinct); no gate asserts a separate `no second engine` surface",
       "id": "CH-VIEWS-010"
     },
     {
@@ -2150,8 +2150,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/statements/create/dictionary",
       "product_mapping": "new: dictionary descriptor",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "DICTIONARY is a real catalog object with an engine, a stored definition and canonical CREATE text; key/attributes/layout/lifetime are validated and the first load makes it visible | test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source",
       "id": "CH-DICTS-001"
     },
     {
@@ -2160,8 +2160,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/dictionaries",
       "product_mapping": "query planner read",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Only product-native sources",
+      "status": "INTEGRATION TESTED",
+      "notes": "SOURCE(CLICKHOUSE(TABLE 'db.t')) is the only representable source: the descriptor records the product table, a load reads it, and a missing table is `60` | test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; unsupported_sources_and_layouts_are_refused_by_name; ch_surface_dictget::dict_get_family_reads_real_data_defaults_and_hierarchy",
       "id": "CH-DICTS-002"
     },
     {
@@ -2171,7 +2171,7 @@
       "product_mapping": "refused by name (48)",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "File/URL/JDBC etc.",
+      "notes": "Implemented as a named refusal, not a reader: every non-product source (MYSQL(...), CLICKHOUSE(HOST ...)) is `48` naming the source before any connection, and `015` lists this surface under MUST NOT | test: ch_surface_dictionary_ddl::unsupported_sources_and_layouts_are_refused_by_name",
       "id": "CH-DICTS-003"
     },
     {
@@ -2180,8 +2180,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/dictionaries",
       "product_mapping": "new: dictionary layout",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "LAYOUT(FLAT()) is the one implemented layout: the definition stores `Flat`, the hash table loads the source and serves real keys, and a key type FLAT cannot index is refused `48` | test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; unsupported_flat_key_type_is_refused_by_name",
       "id": "CH-DICTS-004"
     },
     {
@@ -2191,7 +2191,7 @@
       "product_mapping": "new: dictionary layout",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "HASHED() is not implemented: the binder refuses it `48` naming HASHED and never substitutes FLAT, so only the refusal is proven | test: ch_surface_dictionary_ddl::unsupported_sources_and_layouts_are_refused_by_name",
       "id": "CH-DICTS-005"
     },
     {
@@ -2201,7 +2201,7 @@
       "product_mapping": "new: dictionary layout + bounded cache",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "LAYOUT(CACHE()) is not implemented and no gate names it: DictionaryLayout::parse admits only `flat`, so CACHE takes the non-FLAT `48` refusal path proven for HASHED, but no test asserts CACHE or a bounded cache",
       "id": "CH-DICTS-006"
     },
     {
@@ -2211,7 +2211,7 @@
       "product_mapping": "new: dictionary layout",
       "wave": "W5",
       "status": "INVESTIGATED",
-      "notes": "",
+      "notes": "LAYOUT(DIRECT()) is not implemented and no gate names it: it takes the same non-FLAT `48` refusal path proven for HASHED, with no dedicated test",
       "id": "CH-DICTS-007"
     },
     {
@@ -2221,7 +2221,7 @@
       "product_mapping": "new: dictionary layout",
       "wave": "W5",
       "status": "NOT INVESTIGATED",
-      "notes": "Range semantics pending",
+      "notes": "RANGE_HASHED() is absent (DictionaryLayout::parse admits only `flat`) and no gate exercises it; range key semantics are not delivered",
       "id": "CH-DICTS-008"
     },
     {
@@ -2231,7 +2231,7 @@
       "product_mapping": "new: dictionary layout",
       "wave": "W5",
       "status": "NOT INVESTIGATED",
-      "notes": "Composite key layouts pending",
+      "notes": "Complex key layouts are absent (one declared PRIMARY KEY only) and no gate exercises them",
       "id": "CH-DICTS-009"
     },
     {
@@ -2240,8 +2240,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/functions/ext-dict-functions",
       "product_mapping": "new: dictionary functions",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Default/hierarchy semantics",
+      "status": "INTEGRATION TESTED",
+      "notes": "dictGet/dictGetOrDefault/dictHas/dictGetRoot/dictGetHierarchy/dictIsIn read real loaded data, honour the declared DEFAULT and walk the declared hierarchy; a non-dictionary, an unknown attribute and a wrong key type are refused by name | test: ch_surface_dictget::dict_get_family_reads_real_data_defaults_and_hierarchy; dict_get_refuses_a_non_dictionary_and_an_unknown_attribute",
       "id": "CH-DICTS-010"
     },
     {
@@ -2250,8 +2250,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/dictionaries",
       "product_mapping": "durable refresh + system.dictionaries",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "Last success/error",
+      "status": "INTEGRATION TESTED",
+      "notes": "SYSTEM RELOAD DICTIONARY and the bounded scheduler run the same durable refresh: contents are replaced (never appended), last success/attempt/exception are live in system.dictionaries, a failed load keeps the last success and never reports `loaded`, and a restart rebuilds from durable parts | test: ch_surface_dict_refresh::system_reload_refreshes_data_and_status; engine_refresh_replaces_dictionary_contents; failed_refresh_keeps_last_success_and_never_reports_fresh; dictionary_survives_restart_from_durable_parts; bounded_scheduler_refreshes_a_due_dictionary",
       "id": "CH-DICTS-011"
     },
     {
@@ -2260,8 +2260,8 @@
       "reference": "https://clickhouse.com/docs/sql-reference/dictionaries",
       "product_mapping": "crates/authz",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "497 on denial",
+      "status": "INTEGRATION TESTED",
+      "notes": "A dictionary read is authorized on the dictionary and on its declared source, a dictionary from another namespace is `497` naming it, and reload/refresh of a non-dictionary is `48` | test: ch_surface_dictget::dictionary_reads_are_authorized_per_dictionary_and_tenant; ch_surface_dict_refresh::reload_refuses_objects_that_are_not_dictionaries",
       "id": "CH-DICTS-012"
     },
     {
@@ -3250,8 +3250,8 @@
       "reference": "https://clickhouse.com/docs/operations/system-tables/dictionaries",
       "product_mapping": "dictionary state",
       "wave": "W5",
-      "status": "INVESTIGATED",
-      "notes": "",
+      "status": "INTEGRATION TESTED",
+      "notes": "system.dictionaries reports one live row per dictionary in the tenant with name/status/key_names/attribute_names/source/layout/lifetime_min/lifetime_max/element_count; last_success_time, last_attempt_time and last_exception follow a reload or a failure | test: ch_surface_dictionary_ddl::dictionary_ddl_stores_the_definition_and_loads_the_source; ch_surface_dict_refresh::system_reload_refreshes_data_and_status; failed_refresh_keeps_last_success_and_never_reports_fresh",
       "id": "CH-SYSTEM-019"
     },
     {
