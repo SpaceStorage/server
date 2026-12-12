@@ -1,11 +1,11 @@
 //! Browser session cookie + CSRF for admin-http (018 session-cookie.md).
 
+use axum::Json;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use axum::Json;
 use spacestorage_admin_proto::ErrorBody;
 use spacestorage_authz::{
-    affordances_for_grant, csrf_tokens_equal, EffectiveGrant, SessionToken, SessionTokenStore,
+    EffectiveGrant, SessionToken, SessionTokenStore, affordances_for_grant, csrf_tokens_equal,
 };
 use std::sync::{Arc, RwLock};
 
@@ -32,10 +32,7 @@ pub fn parse_ss_session_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub fn resolve_session(
-    store: &SessionTokenStore,
-    headers: &HeaderMap,
-) -> Option<SessionToken> {
+pub fn resolve_session(store: &SessionTokenStore, headers: &HeaderMap) -> Option<SessionToken> {
     let cookie = parse_ss_session_cookie(headers)?;
     store.resolve_cookie(&cookie)
 }
@@ -59,17 +56,10 @@ pub async fn auth_read(
         if crate::admin::auth::check_bearer(token, admin_token) {
             return Ok(AuthCaller::AdminToken);
         }
-        if sessions
-            .read()
-            .ok()
-            .and_then(|s| s.resolve(token))
-            .is_some()
-        {
-            return Err(ErrorBody {
-                code: "session_invalid".into(),
-                message: "session expired or unknown".into(),
-                details: serde_json::json!({}),
-            });
+        // HMAC `ss1.` bearers validate from the master key alone, so a survivor
+        // accepts a session minted on a killed leader without a shared store.
+        if let Some(rec) = sessions.read().ok().and_then(|s| s.resolve(token)) {
+            return Ok(AuthCaller::Session(rec));
         }
         return Err(ErrorBody {
             code: "unauthorized".into(),
@@ -90,7 +80,10 @@ pub async fn auth_read(
 }
 
 pub fn origin_ok(headers: &HeaderMap) -> bool {
-    let origin = match headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    let origin = match headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
         Some(o) => o,
         None => return false,
     };
@@ -140,17 +133,9 @@ pub async fn auth_mutate(
         if crate::admin::auth::check_bearer(token, admin_token) {
             return Ok(AuthCaller::AdminToken);
         }
-        if sessions
-            .read()
-            .ok()
-            .and_then(|s| s.resolve(token))
-            .is_some()
-        {
-            return Err(ErrorBody {
-                code: "session_invalid".into(),
-                message: "session expired or unknown".into(),
-                details: serde_json::json!({}),
-            });
+        // Bearer HMAC sessions are non-browser clients; CSRF applies to cookies.
+        if let Some(rec) = sessions.read().ok().and_then(|s| s.resolve(token)) {
+            return Ok(AuthCaller::Session(rec));
         }
         return Err(ErrorBody {
             code: "unauthorized".into(),
@@ -189,7 +174,11 @@ fn csrf_err() -> Result<AuthCaller, ErrorBody> {
     })
 }
 
-pub fn session_view_json(rec: &SessionToken, grant: &EffectiveGrant, ttl_secs: u64) -> serde_json::Value {
+pub fn session_view_json(
+    rec: &SessionToken,
+    grant: &EffectiveGrant,
+    ttl_secs: u64,
+) -> serde_json::Value {
     let aff = affordances_for_grant(grant);
     let scope = if grant.cluster_admin {
         "cluster"
@@ -201,11 +190,7 @@ pub fn session_view_json(rec: &SessionToken, grant: &EffectiveGrant, ttl_secs: u
     let namespaces = if grant.cluster_admin {
         Vec::<String>::new()
     } else {
-        grant
-            .namespace_name
-            .clone()
-            .into_iter()
-            .collect::<Vec<_>>()
+        grant.namespace_name.clone().into_iter().collect::<Vec<_>>()
     };
     serde_json::json!({
         "expires_in": ttl_secs,

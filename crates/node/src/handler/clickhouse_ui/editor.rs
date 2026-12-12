@@ -106,7 +106,9 @@ fn to_editor_reply(
     elapsed: u64,
 ) -> Result<EditorReply, ChUiError> {
     match reply {
-        ClickHouseReply::Ok => Ok(EditorReply::Ok { elapsed_ms: elapsed }),
+        ClickHouseReply::Ok => Ok(EditorReply::Ok {
+            elapsed_ms: elapsed,
+        }),
         // `FR-CH-023`: a script keeps its per-statement framing. The engine
         // stops at the first failure and its reply is the last element, so a
         // failing element is returned as the panel error with its own code.
@@ -167,7 +169,10 @@ pub(crate) async fn complete(
     }
 
     let databases = service
-        .rows(&mut session, "SELECT name FROM system.databases ORDER BY name")
+        .rows(
+            &mut session,
+            "SELECT name FROM system.databases ORDER BY name",
+        )
         .await?;
     for row in &databases.rows {
         if let Some(name) = row.get("name").and_then(Value::as_str) {
@@ -226,8 +231,7 @@ pub(crate) async fn complete(
         .map(str::trim)
         .filter(|name| !name.is_empty());
     if let Some(table) = table {
-        let mut sql =
-            String::from("SELECT name, type FROM system.columns WHERE table = ");
+        let mut sql = String::from("SELECT name, type FROM system.columns WHERE table = ");
         sql.push_str(&quote_string(table));
         if let Some(database) = request
             .database

@@ -1,0 +1,7 @@
+//! Shared helpers for `spacestoraged` process tests.
+//!
+//! Integration tests pull this in with `#[path = "support/mod.rs"]`. Cargo does
+//! not build this directory as its own test binary.
+
+pub mod cluster;
+pub mod redis;

@@ -2,9 +2,9 @@
 
 use crate::descriptor::{Kind, Level, TypeDescriptor};
 use crate::error::TypeError;
-use crate::ident::{new_container_id, ContainerId, ContainerName, NamespaceName};
+use crate::ident::{ContainerId, ContainerName, NamespaceName, new_container_id};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const L4_COMPOSITIONS: &[&str] = &[
     "union",
@@ -142,8 +142,10 @@ impl Composition {
         if members.is_empty() {
             return Err(TypeError::Msg("composition requires members".into()));
         }
-        if matches!(kind, CompositionKind::Union | CompositionKind::Federated | CompositionKind::Sharded)
-            && members.len() < 2
+        if matches!(
+            kind,
+            CompositionKind::Union | CompositionKind::Federated | CompositionKind::Sharded
+        ) && members.len() < 2
         {
             return Err(TypeError::Msg(format!(
                 "{} requires ≥ 2 members",
@@ -155,8 +157,7 @@ impl Composition {
             let ns0 = &members[0].namespace;
             if members.iter().any(|m| m.namespace != *ns0) {
                 return Err(TypeError::Msg(
-                    "union members must share namespace; use federated for cross-namespace"
-                        .into(),
+                    "union members must share namespace; use federated for cross-namespace".into(),
                 ));
             }
         }
@@ -255,6 +256,45 @@ impl CompositionCatalog {
         Ok(id)
     }
 
+    pub fn insert(&mut self, composition: Composition) -> Result<ContainerId, TypeError> {
+        let key = (
+            composition.namespace.as_str().to_string(),
+            composition.name.as_str().to_string(),
+        );
+        if self.items.contains_key(&key) {
+            return Err(TypeError::AlreadyExists);
+        }
+        let id = composition.id;
+        self.items.insert(key, composition);
+        Ok(id)
+    }
+
+    /// Snapshot membership. An existing composition keeps its materialized rows.
+    pub fn sync_rows(&mut self, rows: Vec<CompositionSyncRow>) {
+        let live: HashSet<(String, String)> = rows
+            .iter()
+            .map(|row| (row.namespace.clone(), row.name.clone()))
+            .collect();
+        self.items.retain(|key, _| live.contains(key));
+        for row in rows {
+            let key = (row.namespace.clone(), row.name.clone());
+            if self.items.contains_key(&key) {
+                continue;
+            }
+            let Ok(mut composition) = Composition::create(
+                row.namespace,
+                row.name,
+                row.kind,
+                row.members,
+                row.placement,
+            ) else {
+                continue;
+            };
+            composition.id = row.id;
+            self.items.insert(key, composition);
+        }
+    }
+
     pub fn get(&self, namespace: &str, name: &str) -> Result<&Composition, TypeError> {
         self.items
             .get(&(namespace.into(), name.into()))
@@ -266,6 +306,17 @@ impl CompositionCatalog {
             .get_mut(&(namespace.into(), name.into()))
             .ok_or(TypeError::NotFound)
     }
+}
+
+/// Composition catalog row replicated on the cluster log.
+#[derive(Debug, Clone)]
+pub struct CompositionSyncRow {
+    pub id: ContainerId,
+    pub namespace: String,
+    pub name: String,
+    pub kind: CompositionKind,
+    pub members: Vec<CompositionMember>,
+    pub placement: PlanetaryPlacement,
 }
 
 #[cfg(test)]
@@ -351,11 +402,8 @@ mod tests {
         )
         .unwrap();
         let mv = cat.get_mut("acme", "mv").unwrap();
-        mv.refresh_materialized(
-            [("k".into(), b"v".to_vec())].into(),
-            1_000,
-        )
-        .unwrap();
+        mv.refresh_materialized([("k".into(), b"v".to_vec())].into(), 1_000)
+            .unwrap();
         assert_eq!(mv.read_materialized("k").unwrap(), Some(b"v".as_slice()));
     }
 }

@@ -20,13 +20,7 @@ pub const CASSANDRA_KEYSPACE_TYPE: &str = "cassandra_keyspace";
 
 /// Operation set declared for a CQL table.
 pub const CASSANDRA_TABLE_OPERATIONS: &[&str] = &[
-    "select",
-    "insert",
-    "update",
-    "delete",
-    "truncate",
-    "alter",
-    "index",
+    "select", "insert", "update", "delete", "truncate", "alter", "index",
 ];
 
 /// Operation set declared for a CQL keyspace.
@@ -68,7 +62,10 @@ pub fn cassandra_keyspace_descriptor() -> TypeDescriptor {
 
 /// Every descriptor the Cassandra extension registers, in a stable order.
 pub fn cassandra_descriptors() -> Vec<TypeDescriptor> {
-    vec![cassandra_keyspace_descriptor(), cassandra_table_descriptor()]
+    vec![
+        cassandra_keyspace_descriptor(),
+        cassandra_table_descriptor(),
+    ]
 }
 
 #[cfg(test)]

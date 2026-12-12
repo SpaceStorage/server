@@ -47,9 +47,6 @@ mod tests {
     fn disk_ids() {
         assert_eq!(GroupId::Cluster.disk_id(), "cluster");
         let id = Uuid::nil();
-        assert_eq!(
-            GroupId::Namespace(id).disk_id(),
-            format!("ns/{id}")
-        );
+        assert_eq!(GroupId::Namespace(id).disk_id(), format!("ns/{id}"));
     }
 }

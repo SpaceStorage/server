@@ -16,14 +16,14 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use spacestorage_handler_elasticsearch::http::response::Body;
-use spacestorage_handler_elasticsearch::http::ParsedRequest;
-use spacestorage_handler_elasticsearch::router::route_http;
 use spacestorage_handler_elasticsearch::SessionState;
+use spacestorage_handler_elasticsearch::http::ParsedRequest;
+use spacestorage_handler_elasticsearch::http::response::Body;
+use spacestorage_handler_elasticsearch::router::route_http;
 
 use crate::Node;
 
@@ -65,7 +65,10 @@ pub fn bridge_allowed(method: &str, path: &str) -> bool {
         ("DELETE", [index]) if named(index) => true,
         (
             "POST",
-            [index, "_close" | "_open" | "_refresh" | "_flush" | "_forcemerge"],
+            [
+                index,
+                "_close" | "_open" | "_refresh" | "_flush" | "_forcemerge",
+            ],
         ) if named(index) => true,
         // Search, field capabilities and the document API (`T215`–`T218`).
         ("POST" | "GET", ["_search"]) => true,
@@ -96,9 +99,7 @@ pub fn bridge_allowed(method: &str, path: &str) -> bool {
         ("POST", [index, "_rollover", new_index]) if named(index) && named(new_index) => true,
         // ISM and ILM (`T214`).
         ("GET", ["_plugins", "_ism", "policies"]) => true,
-        ("GET" | "PUT" | "POST" | "DELETE", ["_plugins", "_ism", "policies", id])
-            if named(id) =>
-        {
+        ("GET" | "PUT" | "POST" | "DELETE", ["_plugins", "_ism", "policies", id]) if named(id) => {
             true
         }
         ("POST", ["_plugins", "_ism", "add" | "remove", index]) if named(index) => true,
@@ -109,9 +110,7 @@ pub fn bridge_allowed(method: &str, path: &str) -> bool {
         // Ingest pipelines (`T214`).
         ("GET", ["_ingest", "pipeline"]) => true,
         ("POST", ["_ingest", "pipeline", "_simulate"]) => true,
-        ("GET" | "HEAD" | "PUT" | "POST" | "DELETE", ["_ingest", "pipeline", id])
-            if named(id) =>
-        {
+        ("GET" | "HEAD" | "PUT" | "POST" | "DELETE", ["_ingest", "pipeline", id]) if named(id) => {
             true
         }
         ("POST", ["_ingest", "pipeline", id, "_simulate"]) if named(id) => true,
@@ -131,7 +130,12 @@ pub fn bridge_allowed(method: &str, path: &str) -> bool {
         // Security: the read-only pages only (`T219`).
         (
             "GET",
-            ["_plugins", "_security", "api", "roles" | "rolesmapping" | "internalusers" | "account" | "audit"],
+            [
+                "_plugins",
+                "_security",
+                "api",
+                "roles" | "rolesmapping" | "internalusers" | "account" | "audit",
+            ],
         ) => true,
         ("GET", ["_plugins", "_security", "authinfo"]) => true,
         ("GET", ["_security", "_authenticate"]) => true,
@@ -234,15 +238,17 @@ pub async fn bridge(
 
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = (status, bytes).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
     if let Ok(value) = tag.parse() {
         response.headers_mut().insert(header::ETAG, value);
     }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
     response
 }
 
@@ -347,7 +353,10 @@ mod tests {
             ("GET", "/v1/ui/os/_plugins/_ism/explain/logs"),
             ("POST", "/v1/ui/os/_index_template/_simulate"),
             ("PUT", "/v1/ui/os/_plugins/_security/api/roles/hot"),
-            ("DELETE", "/v1/ui/os/_plugins/_security/api/internalusers/bob"),
+            (
+                "DELETE",
+                "/v1/ui/os/_plugins/_security/api/internalusers/bob",
+            ),
             ("GET", "/v1/ui/os/_slm/policy"),
             ("PUT", "/v1/ui/os/_slm/policy/nightly"),
             ("GET", "/v1/ui/os/_snapshot"),

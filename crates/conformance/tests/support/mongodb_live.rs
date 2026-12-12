@@ -11,8 +11,8 @@ use std::sync::{Arc, RwLock};
 
 use sha2::{Digest, Sha256};
 use spacestorage_handler_mongodb::auth::{base64_decode, base64_encode};
-use spacestorage_handler_mongodb::bson::{Bson, Document, doc};
-use spacestorage_handler_mongodb::{HEADER_LEN, MongoDbAuth, MongoDbHandler, OP_MSG};
+use spacestorage_handler_mongodb::bson::{doc, Bson, Document};
+use spacestorage_handler_mongodb::{MongoDbAuth, MongoDbHandler, HEADER_LEN, OP_MSG};
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -42,10 +42,7 @@ impl MongoLab {
 
     /// Boot with explicit limits so `hello` can be asserted against live values
     /// (`max_value` ≠ `max_query_text`).
-    pub async fn start_with(
-        auth: MongoDbAuth,
-        limits: spacestorage_compat::LimitServices,
-    ) -> Self {
+    pub async fn start_with(auth: MongoDbAuth, limits: spacestorage_compat::LimitServices) -> Self {
         Self::start_with_timeout(auth, limits, std::time::Duration::from_secs(30)).await
     }
 
@@ -76,7 +73,9 @@ impl MongoLab {
             MongoDbHandler::with_limits(Arc::clone(&catalog), Arc::new(auth), limits)
                 .with_default_timeout(default_timeout),
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("mongodb lab bind");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mongodb lab bind");
         let port = listener.local_addr().expect("lab addr").port();
         let cancel = CancellationToken::new();
         let h = Arc::clone(&handler);
@@ -178,10 +177,7 @@ impl MongoConn {
     ) -> Document {
         self.request_id += 1;
         let frame = encode_op_msg(self.request_id, &body, &sequences);
-        self.stream
-            .write_all(&frame)
-            .await
-            .expect("mongodb write");
+        self.stream.write_all(&frame).await.expect("mongodb write");
         read_reply(&mut self.stream).await
     }
 
@@ -210,9 +206,7 @@ impl MongoConn {
         let stored_key = Sha256::digest(client_key);
         let server_key = hmac_sha256(&salted, b"Server Key");
         let final_without_proof = format!("c=biws,r={server_nonce}");
-        let auth_message = format!(
-            "{client_first_bare},{server_first},{final_without_proof}"
-        );
+        let auth_message = format!("{client_first_bare},{server_first},{final_without_proof}");
         let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
         let mut proof = [0u8; 32];
         for i in 0..32 {

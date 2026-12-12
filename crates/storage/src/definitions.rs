@@ -115,7 +115,11 @@ pub async fn load_definitions(data_dir: &Path) -> Result<Vec<PersistedDefinition
             .ok_or_else(|| StorageError::WalCorrupt("catalog missing id".into()))?;
         let container_id = Uuid::parse_str(id)
             .map_err(|e| StorageError::WalCorrupt(format!("catalog uuid: {e}")))?;
-        let mode = match v.get("mode").and_then(|x| x.as_str()).unwrap_or("persistent") {
+        let mode = match v
+            .get("mode")
+            .and_then(|x| x.as_str())
+            .unwrap_or("persistent")
+        {
             "memory" => StorageMode::Memory,
             "hybrid" => StorageMode::Hybrid,
             _ => StorageMode::Persistent,

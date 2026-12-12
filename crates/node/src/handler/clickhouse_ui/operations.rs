@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{
     CH_UI_DEFAULT_ACTIVITY_ROWS, CH_UI_DEFAULT_SYSTEM_ROWS, CH_UI_MAX_ACTIVITY_ROWS,
-    CH_UI_MAX_SYSTEM_ROWS, ChUiError, ChUiScope, ChUiService, CancelQueryRequest, quote_string,
+    CH_UI_MAX_SYSTEM_ROWS, CancelQueryRequest, ChUiError, ChUiScope, ChUiService, quote_string,
 };
 use spacestorage_admin_ui::UiPrincipal;
 
@@ -189,17 +189,13 @@ pub(crate) async fn activity(
     let merges = service
         .rows(
             &mut session,
-            &format!(
-                "SELECT * FROM system.merges ORDER BY elapsed DESC LIMIT {limit}"
-            ),
+            &format!("SELECT * FROM system.merges ORDER BY elapsed DESC LIMIT {limit}"),
         )
         .await?;
     let mutations = service
         .rows(
             &mut session,
-            &format!(
-                "SELECT * FROM system.mutations ORDER BY create_time DESC LIMIT {limit}"
-            ),
+            &format!("SELECT * FROM system.mutations ORDER BY create_time DESC LIMIT {limit}"),
         )
         .await?;
     // A tenant principal sees only its own running statements, exactly like the

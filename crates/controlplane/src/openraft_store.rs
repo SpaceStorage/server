@@ -2,20 +2,25 @@
 //!
 //! Application payloads are dual-written to [`crate::RaftStore`] for the SpaceStorage
 //! on-disk Raft format / restore path; openraft owns elections, commit, and replication.
+//! Committed `Normal` entries are folded into the shared [`ApplyEngine`] on every
+//! voter and learner so followers serve the same namespace catalog as the leader.
 //!
 //! Constitution II: `IOFlushed` is signaled only after log/snapshot bytes are fsynced on
 //! the dedicated blocking pool — never from an in-memory map alone.
 
+use crate::apply::ApplyEngine;
 use crate::openraft_adapter::{RaftAppRequest, RaftAppResponse, TypeConfig};
+use crate::raft_store::RaftLogRecord;
 use futures::Stream;
 use futures::TryStreamExt;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::entry::RaftEntry;
 use openraft::storage::{
-    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
-    Snapshot,
+    EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder,
+    RaftStateMachine, Snapshot,
 };
 use openraft::{EntryPayload, LogState, OptionalSend, RaftTypeConfig};
+use parking_lot::Mutex as SyncMutex;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io;
@@ -24,6 +29,9 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+/// Shared control-plane apply state updated from the openraft state machine.
+pub type SharedApplyEngine = Arc<SyncMutex<ApplyEngine>>;
 
 /// Openraft Raft log storage with optional durable directory.
 ///
@@ -45,10 +53,14 @@ struct MemLogInner {
 }
 
 impl MemLogStore {
+    /// Open a store and, when `openraft_log.json` / `openraft_meta.json` already
+    /// exist, load them into the in-memory map before returning.
     pub fn with_persist_dir(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let inner = load_mem_log(&dir);
         Self {
-            inner: Arc::new(Mutex::new(MemLogInner::default())),
-            persist_dir: Some(dir.into()),
+            inner: Arc::new(Mutex::new(inner)),
+            persist_dir: Some(dir),
         }
     }
 
@@ -105,6 +117,47 @@ fn flush_log_blocking(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct PersistedRaftMeta {
+    vote: Option<VoteOf<TypeConfig>>,
+    committed: Option<LogIdOf<TypeConfig>>,
+    last_purged: Option<LogIdOf<TypeConfig>>,
+}
+
+fn read_persisted_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => Some(value),
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "openraft persist reload failed");
+                None
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "openraft persist reload failed");
+            None
+        }
+    }
+}
+
+fn load_mem_log(dir: &Path) -> MemLogInner {
+    let mut inner = MemLogInner::default();
+    if let Some(entries) = read_persisted_json::<Vec<<TypeConfig as RaftTypeConfig>::Entry>>(
+        &dir.join("openraft_log.json"),
+    ) {
+        for entry in entries {
+            inner.log.insert(entry.index(), entry);
+        }
+    }
+    if let Some(meta) = read_persisted_json::<PersistedRaftMeta>(&dir.join("openraft_meta.json")) {
+        inner.vote = meta.vote;
+        inner.committed = meta.committed;
+        inner.last_purged_log_id = meta.last_purged;
+    }
+    inner
+}
+
 fn flush_snapshot_blocking(dir: Option<PathBuf>, data: &[u8]) -> io::Result<()> {
     let Some(dir) = dir else {
         return Ok(());
@@ -119,11 +172,7 @@ impl RaftLogReader<TypeConfig> for MemLogStore {
         range: RB,
     ) -> Result<Vec<<TypeConfig as RaftTypeConfig>::Entry>, io::Error> {
         let inner = self.inner.lock().await;
-        Ok(inner
-            .log
-            .range(range)
-            .map(|(_, e)| e.clone())
-            .collect())
+        Ok(inner.log.range(range).map(|(_, e)| e.clone()).collect())
     }
 
     async fn read_vote(&mut self) -> Result<Option<VoteOf<TypeConfig>>, io::Error> {
@@ -199,7 +248,11 @@ impl RaftLogStorage<TypeConfig> for MemLogStore {
         Ok(self.inner.lock().await.committed.clone())
     }
 
-    async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> Result<(), io::Error>
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: IOFlushed<TypeConfig>,
+    ) -> Result<(), io::Error>
     where
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
@@ -312,18 +365,59 @@ impl Default for StateMachineInner {
     }
 }
 
-/// Control-plane state machine: records last applied app request; ControlPlane apply stays external.
-#[derive(Debug, Clone, Default)]
+/// Control-plane state machine: folds committed app requests into [`SharedApplyEngine`].
+#[derive(Clone, Default)]
 pub struct StateMachineStore {
     inner: Arc<Mutex<StateMachineInner>>,
     persist_dir: Option<PathBuf>,
+    apply: Option<SharedApplyEngine>,
+}
+
+impl std::fmt::Debug for StateMachineStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateMachineStore")
+            .field("persist_dir", &self.persist_dir)
+            .field("has_apply", &self.apply.is_some())
+            .finish()
+    }
 }
 
 impl StateMachineStore {
     pub fn with_persist_dir(dir: impl Into<PathBuf>) -> Self {
+        Self::with_persist_dir_and_apply(dir, None)
+    }
+
+    pub fn with_persist_dir_and_apply(
+        dir: impl Into<PathBuf>,
+        apply: Option<SharedApplyEngine>,
+    ) -> Self {
+        let dir = dir.into();
+        let mut inner = StateMachineInner::default();
+        let snap_path = dir.join("openraft_snapshot.bin");
+        if let Ok(data) = std::fs::read(&snap_path) {
+            if let Ok(last_request) = serde_json::from_slice::<Option<RaftAppRequest>>(&data) {
+                inner.last_request = last_request;
+            }
+            inner.current_snapshot = Some(StoredSnapshot {
+                meta: SnapshotMetaOf::<TypeConfig> {
+                    last_log_id: inner.last_applied_log.clone(),
+                    last_membership: inner.last_membership.clone(),
+                },
+                data,
+            });
+        }
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+            persist_dir: Some(dir),
+            apply,
+        }
+    }
+
+    pub fn with_apply(apply: SharedApplyEngine) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StateMachineInner::default())),
-            persist_dir: Some(dir.into()),
+            persist_dir: None,
+            apply: Some(apply),
         }
     }
 
@@ -335,6 +429,27 @@ impl StateMachineStore {
             .as_ref()
             .map(|id| id.index())
             .unwrap_or(0)
+    }
+
+    fn fold_request(&self, req: &RaftAppRequest, index: u64, term: u64) {
+        let Some(apply) = &self.apply else {
+            return;
+        };
+        let rec = RaftLogRecord {
+            group: req.group,
+            term,
+            index,
+            hlc: req.hlc.clone(),
+            body: req.body.clone(),
+        };
+        let mut eng = apply.lock();
+        if let Err(err) = eng.apply_record(&rec) {
+            tracing::warn!(
+                index,
+                error = %err,
+                "openraft state machine: apply_record failed"
+            );
+        }
     }
 }
 
@@ -378,29 +493,38 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         &mut self,
     ) -> Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>), io::Error> {
         let inner = self.inner.lock().await;
-        Ok((inner.last_applied_log.clone(), inner.last_membership.clone()))
+        Ok((
+            inner.last_applied_log.clone(),
+            inner.last_membership.clone(),
+        ))
     }
 
     async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
     where
-        Strm: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>>
-            + Unpin
-            + OptionalSend,
+        Strm: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend,
     {
-        let mut inner = self.inner.lock().await;
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id();
-            inner.last_applied_log = Some(log_id.clone());
-            let response = match &entry.payload {
-                EntryPayload::Blank => RaftAppResponse { ok: true },
-                EntryPayload::Normal(req) => {
-                    inner.last_request = Some(req.clone());
-                    RaftAppResponse { ok: true }
-                }
-                EntryPayload::Membership(mem) => {
-                    inner.last_membership =
-                        StoredMembershipOf::<TypeConfig>::new(Some(log_id.clone()), mem.clone());
-                    RaftAppResponse { ok: true }
+            let response = {
+                let mut inner = self.inner.lock().await;
+                inner.last_applied_log = Some(log_id.clone());
+                match &entry.payload {
+                    EntryPayload::Blank => RaftAppResponse { ok: true },
+                    EntryPayload::Normal(req) => {
+                        inner.last_request = Some(req.clone());
+                        let index = log_id.index();
+                        drop(inner);
+                        // Term is advisory for the side log; apply folds on body + HLC.
+                        self.fold_request(req, index, 0);
+                        RaftAppResponse { ok: true }
+                    }
+                    EntryPayload::Membership(mem) => {
+                        inner.last_membership = StoredMembershipOf::<TypeConfig>::new(
+                            Some(log_id.clone()),
+                            mem.clone(),
+                        );
+                        RaftAppResponse { ok: true }
+                    }
                 }
             };
             if let Some(responder) = responder {
@@ -468,5 +592,33 @@ mod tests {
             .await
             .unwrap();
         assert!(dir.path().join("openraft/openraft_meta.json").exists());
+    }
+
+    #[tokio::test]
+    async fn persist_dir_reloads_vote_and_log() {
+        use openraft::entry::RaftEntry;
+        use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
+        use openraft::vote::RaftLeaderIdExt;
+        use openraft::{LogId, RaftTypeConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("openraft");
+        let node = Uuid::from_u128(7);
+        let mut store = MemLogStore::with_persist_dir(&path);
+        let vote = openraft::Vote::new(3, node);
+        store.save_vote(&vote).await.unwrap();
+
+        let log_id = LogId::new(
+            <TypeConfig as RaftTypeConfig>::LeaderId::new_committed(3, node),
+            1,
+        );
+        let entry = <TypeConfig as RaftTypeConfig>::Entry::new_blank(log_id);
+        store.append(vec![entry], IOFlushed::noop()).await.unwrap();
+
+        let mut reloaded = MemLogStore::with_persist_dir(&path);
+        assert_eq!(reloaded.read_vote().await.unwrap(), Some(vote));
+        let entries = reloaded.try_get_log_entries(1..=1).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].index(), 1);
     }
 }

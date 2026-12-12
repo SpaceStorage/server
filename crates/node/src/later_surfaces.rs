@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use spacestorage_observability::{BillingRates, ChargeEstimate, UsageSnapshot, estimate_charge};
 use spacestorage_storage::{EraseRecord, EraseRequest, LegalHold, LegalHoldStore};
 use spacestorage_types::{
-    CdcCatalog, CdcEvent, CompositionCatalog, CompositionKind, CompositionMember, L0Catalog,
-    PlanetaryPlacement, StorageModeChoice,
+    CdcCatalog, CdcEvent, CdcStream, CdcSyncRow, Composition, CompositionCatalog, CompositionKind,
+    CompositionMember, CompositionSyncRow, L0Catalog, L0Container, L0SyncRow, PlanetaryPlacement,
+    StorageModeChoice,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +106,140 @@ impl LaterSurfaces {
         let rates = self.billing_rates.lock().clone();
         estimate_charge(&rates, usage)
     }
+
+    pub fn insert_l0(&self, container: L0Container) -> Result<Uuid, String> {
+        self.l0.lock().insert(container).map_err(|e| e.to_string())
+    }
+
+    pub fn insert_cdc(&self, stream: CdcStream) -> Result<Uuid, String> {
+        self.cdc.lock().insert(stream).map_err(|e| e.to_string())
+    }
+
+    pub fn insert_composition(&self, composition: Composition) -> Result<Uuid, String> {
+        self.compositions
+            .lock()
+            .insert(composition)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn hold_exists(&self, id: Uuid) -> bool {
+        self.legal.lock().contains(id)
+    }
+
+    /// Project cluster-log catalogs into the process maps. In-memory payloads
+    /// (L0 keys, CDC events) stay when the row is still in the snapshot.
+    pub fn sync_from_cluster(&self, state: &spacestorage_controlplane::ClusterState) {
+        let l0_rows = state
+            .l0_containers
+            .values()
+            .filter_map(parse_l0_row)
+            .collect();
+        self.l0.lock().sync_rows(l0_rows);
+        let holds = state
+            .legal_holds
+            .values()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        self.legal.lock().sync_holds(holds);
+        let cdc_rows = state
+            .cdc_streams
+            .values()
+            .filter_map(parse_cdc_row)
+            .collect();
+        self.cdc.lock().sync_rows(cdc_rows);
+        let compositions = state
+            .compositions
+            .values()
+            .filter_map(parse_composition_row)
+            .collect();
+        self.compositions.lock().sync_rows(compositions);
+    }
+}
+
+fn mode_name(mode: StorageModeChoice) -> &'static str {
+    match mode {
+        StorageModeChoice::Memory => "memory",
+        StorageModeChoice::Persistent => "persistent",
+        StorageModeChoice::Hybrid => "hybrid",
+    }
+}
+
+fn mode_from_name(name: &str) -> StorageModeChoice {
+    match name {
+        "persistent" => StorageModeChoice::Persistent,
+        "hybrid" => StorageModeChoice::Hybrid,
+        _ => StorageModeChoice::Memory,
+    }
+}
+
+fn json_uuid(v: &serde_json::Value) -> Option<Uuid> {
+    match v {
+        serde_json::Value::String(s) => Uuid::parse_str(s).ok(),
+        other => serde_json::from_value(other.clone()).ok(),
+    }
+}
+
+fn parse_l0_row(v: &serde_json::Value) -> Option<L0SyncRow> {
+    Some(L0SyncRow {
+        id: json_uuid(v.get("id")?)?,
+        namespace: v.get("namespace")?.as_str()?.to_string(),
+        name: v.get("name")?.as_str()?.to_string(),
+        type_name: v.get("type_name")?.as_str()?.to_string(),
+        mode: mode_from_name(v.get("mode").and_then(|m| m.as_str()).unwrap_or("memory")),
+    })
+}
+
+fn parse_cdc_row(v: &serde_json::Value) -> Option<CdcSyncRow> {
+    Some(CdcSyncRow {
+        id: json_uuid(v.get("id")?)?,
+        namespace: v.get("namespace")?.as_str()?.to_string(),
+        name: v.get("name")?.as_str()?.to_string(),
+        source_container: v.get("source_container")?.as_str()?.to_string(),
+    })
+}
+
+fn parse_composition_row(v: &serde_json::Value) -> Option<CompositionSyncRow> {
+    let kind = CompositionKind::parse(v.get("kind")?.as_str()?)?;
+    let members = serde_json::from_value(v.get("members")?.clone()).ok()?;
+    let placement = serde_json::from_value(v.get("placement")?.clone()).ok()?;
+    Some(CompositionSyncRow {
+        id: json_uuid(v.get("id")?)?,
+        namespace: v.get("namespace")?.as_str()?.to_string(),
+        name: v.get("name")?.as_str()?.to_string(),
+        kind,
+        members,
+        placement,
+    })
+}
+
+pub fn l0_catalog_record(container: &L0Container) -> serde_json::Value {
+    serde_json::json!({
+        "id": container.id,
+        "namespace": container.namespace.as_str(),
+        "name": container.name.as_str(),
+        "type_name": container.type_name,
+        "mode": mode_name(container.mode),
+    })
+}
+
+pub fn cdc_catalog_record(stream: &CdcStream) -> serde_json::Value {
+    serde_json::json!({
+        "id": stream.id,
+        "namespace": stream.namespace,
+        "name": stream.name,
+        "source_container": stream.source_container,
+    })
+}
+
+pub fn composition_catalog_record(composition: &Composition) -> serde_json::Value {
+    serde_json::json!({
+        "id": composition.id,
+        "namespace": composition.namespace.as_str(),
+        "name": composition.name.as_str(),
+        "kind": composition.kind.machine_name(),
+        "members": composition.members,
+        "placement": composition.placement,
+    })
 }
 
 #[derive(Debug, Deserialize)]

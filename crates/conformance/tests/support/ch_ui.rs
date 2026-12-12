@@ -20,15 +20,13 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-use spacestorage_node::handler::clickhouse_ui::{
-    ChUiAuthenticator, ChUiConfig, ChUiService, ChUiState, ch_ui_router,
-};
 use spacestorage_admin_ui::UiPrincipal;
-use spacestorage_authz::{
-    LoginName, PrincipalRecord, PrincipalStore, SCRAM_ITERATIONS_DEFAULT,
-};
+use spacestorage_authz::{LoginName, PrincipalRecord, PrincipalStore, SCRAM_ITERATIONS_DEFAULT};
 use spacestorage_columnar::engine::{ColumnarEngine, ColumnarEngineConfig};
 use spacestorage_handler_clickhouse::ClickHouseAuth;
+use spacestorage_node::handler::clickhouse_ui::{
+    ch_ui_router, ChUiAuthenticator, ChUiConfig, ChUiService, ChUiState,
+};
 use spacestorage_query::capability::SharedColumnarOps;
 use spacestorage_tenancy::roles::ScopeKind;
 use spacestorage_tenancy::{Role, Tenancy};
@@ -204,12 +202,7 @@ impl Harness {
     }
 
     /// Send one request. A JSON body is encoded; the reply is parsed as JSON.
-    pub async fn request(
-        &self,
-        method: Method,
-        uri: &str,
-        body: Option<Value>,
-    ) -> ConsoleReply {
+    pub async fn request(&self, method: Method, uri: &str, body: Option<Value>) -> ConsoleReply {
         let mut builder = Request::builder().method(method).uri(uri);
         let request = match body {
             Some(value) => {
@@ -296,7 +289,11 @@ pub async fn seed_table(harness: &Harness, principal: &UiPrincipal) {
          ('2026-01-15', 1, 'alpha', 10), ('2026-01-20', 2, 'beta', 20), \
          ('2026-02-15', 3, 'gamma', 30)",
     ] {
-        match harness.service.execute(principal, &Default::default(), sql).await {
+        match harness
+            .service
+            .execute(principal, &Default::default(), sql)
+            .await
+        {
             Ok(EditorReply::Ok { .. }) | Ok(EditorReply::Batch { .. }) => {}
             Ok(other) => panic!("seed {sql}: unexpected {other:?}"),
             Err(error) => panic!("seed {sql}: {error:?}"),

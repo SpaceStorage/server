@@ -110,11 +110,7 @@ pub(crate) async fn action(
         request.action.trim().to_ascii_lowercase(),
     );
     let sql = match (kind.as_str(), action.as_str()) {
-        ("view", "drop") => format!(
-            "DROP VIEW {}.{}",
-            quote_ident(database),
-            quote_ident(name)
-        ),
+        ("view", "drop") => format!("DROP VIEW {}.{}", quote_ident(database), quote_ident(name)),
         ("dictionary", "drop") => format!(
             "DROP DICTIONARY {}.{}",
             quote_ident(database),
@@ -129,17 +125,17 @@ pub(crate) async fn action(
             return Err(ChUiError::Invalid(format!(
                 "view action {other} is not supported; this build offers drop \
                  (a view has no engine-side refresh to force)"
-            )))
+            )));
         }
         ("dictionary", other) => {
             return Err(ChUiError::Invalid(format!(
                 "dictionary action {other} is not supported; use reload or drop"
-            )))
+            )));
         }
         (other, _) => {
             return Err(ChUiError::Invalid(format!(
                 "object kind {other} is not supported; use view or dictionary"
-            )))
+            )));
         }
     };
     // The console scope stays the tenant the caller addressed; the statement's

@@ -82,10 +82,7 @@ impl ClickHousePortHandler {
     /// `025` T249/T252: authenticate through the product `014` store. Both
     /// node adapters are handed the same [`bootstrap_clickhouse_auth`] handle,
     /// so the daemon never falls back to the hardcoded `demo`/`demo` path.
-    pub fn with_auth(
-        mut self,
-        auth: Arc<spacestorage_handler_clickhouse::ClickHouseAuth>,
-    ) -> Self {
+    pub fn with_auth(mut self, auth: Arc<spacestorage_handler_clickhouse::ClickHouseAuth>) -> Self {
         self.inner = self.inner.with_auth(auth);
         self
     }
@@ -93,11 +90,7 @@ impl ClickHousePortHandler {
     pub(crate) fn wired_columnar(
         &self,
     ) -> Option<spacestorage_query::capability::SharedColumnarOps> {
-        self.inner
-            .columnar
-            .read()
-            .expect("columnar slot")
-            .clone()
+        self.inner.columnar.read().expect("columnar slot").clone()
     }
 
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
@@ -219,10 +212,7 @@ impl ClickHouseHttpPortHandler {
     /// `025` T249/T252: authenticate through the product `014` store. Both
     /// node adapters are handed the same [`bootstrap_clickhouse_auth`] handle,
     /// so the daemon never falls back to the hardcoded `demo`/`demo` path.
-    pub fn with_auth(
-        mut self,
-        auth: Arc<spacestorage_handler_clickhouse::ClickHouseAuth>,
-    ) -> Self {
+    pub fn with_auth(mut self, auth: Arc<spacestorage_handler_clickhouse::ClickHouseAuth>) -> Self {
         self.inner = self.inner.with_auth(auth);
         self
     }
@@ -230,11 +220,7 @@ impl ClickHouseHttpPortHandler {
     pub(crate) fn wired_columnar(
         &self,
     ) -> Option<spacestorage_query::capability::SharedColumnarOps> {
-        self.inner
-            .columnar
-            .read()
-            .expect("columnar slot")
-            .clone()
+        self.inner.columnar.read().expect("columnar slot").clone()
     }
 
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {

@@ -10,6 +10,7 @@ pub mod later_surfaces;
 pub mod lifecycle;
 pub mod logging;
 pub mod namespace_catalog;
+pub mod quorum;
 pub mod reload;
 pub mod runtime;
 pub mod stats;
@@ -54,6 +55,8 @@ pub struct Node {
     pub search_refusal: Option<String>,
     /// Open storage engine after restore (013); held for runtime I/O.
     pub storage: tokio::sync::RwLock<Option<Arc<StorageEngine>>>,
+    /// Domain HLC. Floor is `max(clock file, WAL / version-log HLC)` before ready.
+    pub domain_clock: tokio::sync::RwLock<Option<Arc<spacestorage_clocks::DomainClock>>>,
     /// The node's one columnar engine (`025` T132/T133). Empty until
     /// `restore_storage` opens and recovers it, before `NodeState::Ready`.
     pub columnar: Arc<std::sync::RwLock<Option<spacestorage_query::capability::SharedColumnarOps>>>,
@@ -84,7 +87,9 @@ pub struct Node {
     pub jobs: Arc<spacestorage_migrate::JobService>,
     /// The node's Cassandra engine (real CQL engine + native protocol). Opened
     /// lazily by [`Node::cassandra_engine`] and eagerly during startup.
-    pub cassandra: Arc<tokio::sync::RwLock<Option<Arc<spacestorage_handler_cassandra::engine::CassandraEngine>>>>,
+    pub cassandra: Arc<
+        tokio::sync::RwLock<Option<Arc<spacestorage_handler_cassandra::engine::CassandraEngine>>>,
+    >,
     /// Base data directory the Cassandra engine opens (`<dir>/cassandra`).
     cassandra_data_dir: PathBuf,
     /// Admin UI (009 slice 11).
@@ -161,6 +166,46 @@ impl Node {
         *self.key_authority.write().await = auth;
     }
 
+    /// Load the on-disk master key so admin sessions can be HMAC bearers.
+    /// A missing file leaves the in-memory token store in place.
+    pub async fn install_session_hmac_key(&self) {
+        if self
+            .sessions
+            .read()
+            .map(|store| store.hmac_key_loaded())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let path = self
+            .config
+            .load()
+            .effective_master_key_file()
+            .map(str::to_string);
+        let Some(path) = path else {
+            if let Ok(mut store) = self.sessions.write() {
+                store.mark_hmac_key_absent();
+            }
+            return;
+        };
+        match spacestorage_crypto::MasterKey::load(path).await {
+            Ok(key) => {
+                if let Ok(mut store) = self.sessions.write() {
+                    store.set_hmac_key(key.bytes().to_vec());
+                }
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "admin session hmac: master key not loaded; sessions stay process-local"
+                );
+                if let Ok(mut store) = self.sessions.write() {
+                    store.mark_hmac_key_absent();
+                }
+            }
+        }
+    }
+
     pub fn handler_names(&self) -> Vec<String> {
         self.handlers.read().unwrap().names()
     }
@@ -234,14 +279,18 @@ impl Node {
         let catalog = Arc::new(RwLock::new(ContainerCatalog::complete_product()));
         let search_profile = spacestorage_release_profile::ReleaseProfile::parse(CLIENT_RELEASE)
             .expect("CLIENT_RELEASE names a release profile");
-        let (search, search_refusal) =
-            match decide_search_engine(search_profile, &cfg, &config_path, Arc::clone(&catalog)) {
-                SearchEngineDecision::Build(engine) => (Some(engine), None),
-                SearchEngineDecision::Refuse(reason) => {
-                    warn!(%reason, "search engine not wired; the elasticsearch handler will refuse");
-                    (None, Some(reason))
-                }
-            };
+        let (search, search_refusal) = match decide_search_engine(
+            search_profile,
+            &cfg,
+            &config_path,
+            Arc::clone(&catalog),
+        ) {
+            SearchEngineDecision::Build(engine) => (Some(engine), None),
+            SearchEngineDecision::Refuse(reason) => {
+                warn!(%reason, "search engine not wired; the elasticsearch handler will refuse");
+                (None, Some(reason))
+            }
+        };
         let admin_ui = {
             let st = if slice11 {
                 spacestorage_admin_ui::AdminUiState {
@@ -292,6 +341,7 @@ impl Node {
             search,
             search_refusal,
             storage: tokio::sync::RwLock::new(None),
+            domain_clock: tokio::sync::RwLock::new(None),
             columnar: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(feature = "clickhouse")]
             columnar_scheduler: Arc::new(std::sync::Mutex::new(None)),
@@ -345,9 +395,10 @@ impl Node {
             .unwrap();
             reg.register(Arc::new(fabric::ReplicationHandler {
                 fabric: fabric_rt,
-                durable,
+                durable: Arc::clone(&durable),
             }))
             .unwrap();
+            // The apply hook is installed after `node` exists; see the end of this block.
             // 010: drive accepted data_* jobs; dual-write + durable JobStore hooks.
             crate::job_driver::install(&node);
             // FR-011: shared counters + live configured limits for auth/size gates.
@@ -389,7 +440,10 @@ impl Node {
                 )
                 .with_node_info(redis_info)
                 .with_max_block(redis_max_block)
-                .with_vector(Arc::clone(&vector)),
+                .with_vector(Arc::clone(&vector))
+                .with_write_quorum(Arc::new(quorum::RedisWriteQuorum {
+                    node: Arc::downgrade(&node),
+                })),
             ))
             .unwrap();
             reg.register(Arc::new(
@@ -436,8 +490,7 @@ impl Node {
                 )
                 .with_columnar_slot(Arc::clone(&node.columnar));
             #[cfg(feature = "clickhouse")]
-            let clickhouse_native =
-                clickhouse_native.with_auth(Arc::clone(&clickhouse_auth));
+            let clickhouse_native = clickhouse_native.with_auth(Arc::clone(&clickhouse_auth));
             reg.register(Arc::new(clickhouse_native)).unwrap();
             let clickhouse_http =
                 crate::handler::clickhouse::ClickHouseHttpPortHandler::with_namespace_control(
@@ -480,11 +533,13 @@ impl Node {
             crate::job_driver::spawn_timeseries_job_tick(Arc::clone(&node), prometheus.registry());
             reg.register(Arc::new(prometheus)).unwrap();
             // `026` T024: dedicated MongoDB OP_MSG port on its own entrypoint.
-            reg.register(Arc::new(crate::handler::mongodb::MongoDbPortHandler::with_limits(
-                Arc::clone(&node.catalog),
-                crate::handler::mongodb::bootstrap_mongodb_auth(),
-                limit_services.clone(),
-            )))
+            reg.register(Arc::new(
+                crate::handler::mongodb::MongoDbPortHandler::with_limits(
+                    Arc::clone(&node.catalog),
+                    crate::handler::mongodb::bootstrap_mongodb_auth(),
+                    limit_services.clone(),
+                ),
+            ))
             .unwrap();
             let _ = limit_services;
         }
@@ -494,6 +549,7 @@ impl Node {
         if let Ok(mut ui) = node.admin_ui.write() {
             ui.console.set_backend(backend);
         }
+        quorum::install_replication_apply(&node, &durable);
         node
     }
 
@@ -509,6 +565,7 @@ impl Node {
     }
 
     async fn run_inner(self: Arc<Self>) -> Result<(), String> {
+        self.install_session_hmac_key().await;
         let sig_node = self.clone();
         tokio::spawn(async move {
             lifecycle::watch_os_signals(sig_node).await;
@@ -566,10 +623,7 @@ impl Node {
                 self.state.set(lifecycle::NodeState::Failed);
                 return Err(format!("search index recovery failed: {error}"));
             }
-            info!(
-                indexes = search.index_names().len(),
-                "search engine: ready"
-            );
+            info!(indexes = search.index_names().len(), "search engine: ready");
         }
 
         let handles = entrypoint::bind_all(self.clone()).await?;
@@ -739,31 +793,19 @@ mod columnar_wiring_tests {
 
         let slot: Arc<std::sync::RwLock<Option<SharedColumnarOps>>> =
             Arc::new(std::sync::RwLock::new(None));
-        let catalog = Arc::new(std::sync::RwLock::new(
-            ContainerCatalog::new(),
-        ));
+        let catalog = Arc::new(std::sync::RwLock::new(ContainerCatalog::new()));
         let native = crate::handler::clickhouse::ClickHousePortHandler::new(Arc::clone(&catalog))
             .with_columnar_slot(Arc::clone(&slot));
-        let http =
-            crate::handler::clickhouse::ClickHouseHttpPortHandler::new(Arc::clone(&catalog))
-                .with_columnar_slot(Arc::clone(&slot));
+        let http = crate::handler::clickhouse::ClickHouseHttpPortHandler::new(Arc::clone(&catalog))
+            .with_columnar_slot(Arc::clone(&slot));
 
         assert!(native.wired_columnar().is_none(), "slot starts empty");
         *slot.write().unwrap() = Some(Arc::clone(&ops));
 
         let native_ops = native.wired_columnar().expect("native sees the engine");
         let http_ops = http.wired_columnar().expect("http sees the engine");
-        assert!(std::ptr::eq(
-            native_ops.admission(),
-            ops.admission()
-        ));
-        assert!(std::ptr::eq(
-            http_ops.admission(),
-            ops.admission()
-        ));
-        assert!(std::ptr::eq(
-            native_ops.admission(),
-            http_ops.admission()
-        ));
+        assert!(std::ptr::eq(native_ops.admission(), ops.admission()));
+        assert!(std::ptr::eq(http_ops.admission(), ops.admission()));
+        assert!(std::ptr::eq(native_ops.admission(), http_ops.admission()));
     }
 }

@@ -64,19 +64,14 @@ pub enum ControlPlaneError {
     #[error(
         "ExclusiveDataBlocked{{node={node}, containers={containers:?}}}: drain tenant replicas off controller voters before exclusive-data on"
     )]
-    ExclusiveDataBlocked {
-        node: Uuid,
-        containers: Vec<Uuid>,
-    },
+    ExclusiveDataBlocked { node: Uuid, containers: Vec<Uuid> },
 
     #[error(
         "Slice7Required{{op={op}}}: enable controlplane-ops (slice 7) for voter migrate / exclusive-data on"
     )]
     Slice7Required { op: String },
 
-    #[error(
-        "UnknownRaftFormat{{version={version}}}: isolate group dir and refuse start (015)"
-    )]
+    #[error("UnknownRaftFormat{{version={version}}}: isolate group dir and refuse start (015)")]
     UnknownRaftFormat { version: u32 },
 
     #[error("io: {0}")]

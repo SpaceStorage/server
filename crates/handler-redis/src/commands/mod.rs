@@ -152,6 +152,9 @@ pub struct SessionState {
     /// Configured blocking cap (`017` US4): surfaced and updated by
     /// `CONFIG GET|SET max_block`; applied in `run_block`.
     pub max_block: Option<Duration>,
+    /// Persistent GET consistency: `one` (product default) or `quorum`.
+    /// Surfaced by `CONFIG GET|SET read_quorum`.
+    pub read_quorum: String,
     /// This connection's `CLIENT SETNAME` label (`017` US4), if any.
     pub client_name: Option<String>,
     /// Wired vector capability (020 US5). `None` before the complete-product
@@ -186,6 +189,7 @@ impl SessionState {
             stats: Arc::new(crate::stats::RedisStats::new()),
             node_info: Arc::new(spacestorage_protocol_core::StandaloneNodeInfo::new()),
             max_block: None,
+            read_quorum: "one".into(),
             client_name: None,
             vector: None,
         }

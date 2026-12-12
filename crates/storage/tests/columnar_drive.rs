@@ -20,7 +20,14 @@ type AppendPending = for<'a> fn(
     Vec<u8>,
     Option<&'a [u8; 32]>,
 ) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<spacestorage_storage::PendingRecord, spacestorage_storage::StorageError>> + 'a>,
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    spacestorage_storage::PendingRecord,
+                    spacestorage_storage::StorageError,
+                >,
+            > + 'a,
+    >,
 >;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -56,9 +63,13 @@ async fn columnar_drive_opens_with_drive_id_and_group_commit() {
         .await
         .unwrap();
     // Group commit: one flush carries both records.
-    let fsyncs_before = metrics.wal_fsync_total.load(std::sync::atomic::Ordering::Relaxed);
+    let fsyncs_before = metrics
+        .wal_fsync_total
+        .load(std::sync::atomic::Ordering::Relaxed);
     wal.flush_pending().await.unwrap();
-    let fsyncs_after = metrics.wal_fsync_total.load(std::sync::atomic::Ordering::Relaxed);
+    let fsyncs_after = metrics
+        .wal_fsync_total
+        .load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(fsyncs_after, fsyncs_before + 1, "one flush per batch");
 
     first.await_durable().await.unwrap();

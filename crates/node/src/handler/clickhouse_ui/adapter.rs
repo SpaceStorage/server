@@ -15,17 +15,17 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use axum::Router;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use axum::Router;
 
 use spacestorage_admin_ui::UiPrincipal;
 use spacestorage_query::capability::SharedColumnarOps;
 
 use super::http::{ChUiAuthenticator, ChUiState, ch_ui_router};
 use super::{ChUiConfig, ChUiService};
-use crate::handler::admin_http::require_ch_api_session;
 use crate::Node;
+use crate::handler::admin_http::require_ch_api_session;
 
 /// Resolve a console request through the node's `014` session store.
 struct SessionUiAuth {
@@ -59,6 +59,11 @@ pub fn console_router(node: &Arc<Node>) -> Option<Router<Arc<Node>>> {
         .with_auth(auth)
         .with_tenancy(Arc::clone(&node.tenancy))
         .with_config(ChUiConfig::default());
-    let state = ChUiState::new(service, Arc::new(SessionUiAuth { node: Arc::clone(node) }));
+    let state = ChUiState::new(
+        service,
+        Arc::new(SessionUiAuth {
+            node: Arc::clone(node),
+        }),
+    );
     Some(ch_ui_router(state))
 }

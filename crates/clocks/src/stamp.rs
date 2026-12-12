@@ -20,11 +20,18 @@ pub struct HlcStamp {
 
 impl HlcStamp {
     /// Tick: physical = max(wall, last.physical); equal → logical += 1 else logical = 0.
+    ///
+    /// A wall clock that moves backwards keeps the previous physical time and
+    /// advances logical. When logical is already `u32::MAX`, physical steps
+    /// forward by one so the next stamp still compares greater.
     pub fn tick(&self, wall_micros: u64, node_id: Uuid) -> Self {
-        let physical = wall_micros.max(self.physical_micros);
-        let logical = if physical == self.physical_micros {
-            self.logical.saturating_add(1)
+        let mut physical = wall_micros.max(self.physical_micros);
+        let logical = if physical > self.physical_micros {
+            0
+        } else if self.logical < u32::MAX {
+            self.logical + 1
         } else {
+            physical = physical.saturating_add(1);
             0
         };
         Self {
@@ -114,5 +121,53 @@ mod tests {
             node_id: Uuid::new_v4(),
         };
         assert_eq!(a.compare(&b).unwrap_err(), HlcCompareError::CrossDomain);
+    }
+
+    fn stamp(domain: &str, physical: u64, logical: u32, node: u128) -> HlcStamp {
+        HlcStamp {
+            domain_id: domain.into(),
+            physical_micros: physical,
+            logical,
+            node_id: Uuid::from_u128(node),
+        }
+    }
+
+    #[test]
+    fn tick_wall_backwards_and_logical_max_still_compares_greater() {
+        let node = Uuid::from_u128(7);
+        let behind = stamp("lab", 1_000, 4, 7);
+        let next = behind.tick(100, node);
+        assert_eq!(next.physical_micros, 1_000);
+        assert_eq!(next.logical, 5);
+        assert_eq!(next.compare(&behind).unwrap(), std::cmp::Ordering::Greater);
+
+        let saturated = stamp("lab", 1_000, u32::MAX, 7);
+        let overflow = saturated.tick(50, node);
+        assert_eq!(overflow.physical_micros, 1_001);
+        assert_eq!(overflow.logical, 0);
+        assert_eq!(
+            overflow.compare(&saturated).unwrap(),
+            std::cmp::Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn observe_then_tick_exceeds_peer_and_other_domain_does_not_compare() {
+        let local = stamp("lab", 10, 0, 1);
+        let peer = stamp("lab", 80, u32::MAX, 2);
+        let observed = local.merge_observe(&peer, Uuid::from_u128(1)).unwrap();
+        let next = observed.tick(1, Uuid::from_u128(1));
+        assert_eq!(next.compare(&peer).unwrap(), std::cmp::Ordering::Greater);
+        assert!(next.compare(&observed).unwrap() == std::cmp::Ordering::Greater);
+
+        let other = stamp("other", 10_000, 0, 9);
+        assert_eq!(
+            local.compare(&other).unwrap_err(),
+            HlcCompareError::CrossDomain
+        );
+        assert_eq!(
+            local.merge_observe(&other, Uuid::from_u128(1)).unwrap_err(),
+            HlcCompareError::CrossDomain
+        );
     }
 }

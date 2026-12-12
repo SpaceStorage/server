@@ -34,8 +34,7 @@ impl ApplyEngine {
                     let vs = self.cluster.voter_set.clone();
                     let mut ns_vs = vs.clone();
                     ns_vs.group = GroupId::Namespace(*id);
-                    self.namespaces
-                        .insert(*id, NamespaceState::new(*id, ns_vs));
+                    self.namespaces.insert(*id, NamespaceState::new(*id, ns_vs));
                 }
                 if let ClusterOp::Tenancy {
                     tenancy_op: spacestorage_tenancy::TenancyOp::NamespaceCreate { .. },
@@ -45,8 +44,7 @@ impl ApplyEngine {
                     let vs = self.cluster.voter_set.clone();
                     let mut ns_vs = vs;
                     ns_vs.group = GroupId::Namespace(*id);
-                    self.namespaces
-                        .insert(*id, NamespaceState::new(*id, ns_vs));
+                    self.namespaces.insert(*id, NamespaceState::new(*id, ns_vs));
                 }
                 if let ClusterOp::DeleteNamespace { id } = &op {
                     self.namespaces.remove(id);
@@ -67,16 +65,23 @@ impl ApplyEngine {
                     .and_then(|x| x.as_str())
                     .and_then(|s| Uuid::parse_str(s).ok())
                     .ok_or_else(|| ControlPlaneError::Msg("namespace body missing id".into()))?;
-                let ns = self.namespaces.get_mut(&ns_id).ok_or_else(|| {
-                    ControlPlaneError::Msg(format!("unknown namespace {ns_id}"))
-                })?;
-                if let Some(cid) = v.get("container_id").and_then(|x| x.as_str()).and_then(|s| Uuid::parse_str(s).ok()) {
+                let ns = self
+                    .namespaces
+                    .get_mut(&ns_id)
+                    .ok_or_else(|| ControlPlaneError::Msg(format!("unknown namespace {ns_id}")))?;
+                if let Some(cid) = v
+                    .get("container_id")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                {
                     if let Some(def) = v.get("definition") {
                         ns.apply_definition(cid, def.clone(), rec.hlc.clone());
                     }
                 }
                 if let (Some(name), Some(schema)) = (
-                    v.get("schema_name").and_then(|x| x.as_str()).map(str::to_string),
+                    v.get("schema_name")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
                     v.get("schema"),
                 ) {
                     ns.apply_schema(name, schema.clone(), rec.hlc.clone());
@@ -88,8 +93,7 @@ impl ApplyEngine {
     }
 
     fn apply_membership(&mut self, op: MembershipOp, hlc: HlcStamp) -> Result<()> {
-        let members: std::collections::BTreeSet<_> =
-            self.cluster.members.keys().copied().collect();
+        let members: std::collections::BTreeSet<_> = self.cluster.members.keys().copied().collect();
         let next = op.apply(&self.cluster.voter_set, &members)?;
         self.cluster.voter_set = next;
         self.cluster.hlc = hlc;

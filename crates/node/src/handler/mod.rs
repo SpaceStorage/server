@@ -92,15 +92,15 @@ pub mod cassandra_admin;
 pub mod console_backend;
 pub mod controlplane_namespaces;
 pub mod echo;
+pub mod effective_grant;
 pub mod fabric;
 pub mod live_map;
 pub mod postgresql;
 pub mod redis;
-pub mod effective_grant;
 pub mod session_auth;
 pub mod stub_cluster;
-pub mod ui_reads;
 pub mod ui_os;
+pub mod ui_reads;
 
 pub mod cassandra;
 pub mod clickhouse;
@@ -165,8 +165,8 @@ mod search_wiring_tests {
     use spacestorage_release_profile::ReleaseProfile;
     use spacestorage_types::ContainerCatalog;
 
-    use super::elasticsearch::{SearchEngineDecision, decide_search_engine};
     use super::elasticsearch;
+    use super::elasticsearch::{SearchEngineDecision, decide_search_engine};
 
     fn config(data_dir: Option<&Path>) -> NodeConfig {
         NodeConfig {

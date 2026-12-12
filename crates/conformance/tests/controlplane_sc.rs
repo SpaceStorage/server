@@ -14,9 +14,17 @@ use uuid::Uuid;
 async fn sc001_sc002_election_single_voter() {
     let dir = tempfile::tempdir().unwrap();
     let id = Uuid::now_v7();
-    let cp = ControlPlane::bootstrap(dir.path(), id, "n1", Uuid::now_v7(), "lab")
-        .await
-        .expect("bootstrap");
+    let cp = ControlPlane::bootstrap(
+        dir.path(),
+        id,
+        "n1",
+        Uuid::now_v7(),
+        "lab",
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .expect("bootstrap");
     let st = cp.raft_status(GroupId::Cluster).await.unwrap();
     assert_eq!(st.leader, Some(id));
     assert!(st.role.contains("Leader"));
@@ -31,9 +39,16 @@ async fn sc001_sc002_election_single_voter() {
 async fn sc003_minority_or_not_leader_on_follower_write() {
     let dir = tempfile::tempdir().unwrap();
     let id = Uuid::now_v7();
-    let cp = ControlPlane::open_existing(dir.path(), id, "n1", true)
-        .await
-        .expect("open");
+    let cp = ControlPlane::open_existing(
+        dir.path(),
+        id,
+        "n1",
+        true,
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .expect("open");
     // Cluster group exists but is not bootstrapped leader → NotLeader / Minority on write.
     let err = cp
         .append_cluster(ClusterOp::CreateNamespace {
@@ -55,9 +70,17 @@ async fn sc003_minority_or_not_leader_on_follower_write() {
 async fn sc004_restore_plan_discovers_cluster() {
     let dir = tempfile::tempdir().unwrap();
     let id = Uuid::now_v7();
-    let _ = ControlPlane::bootstrap(dir.path(), id, "n1", Uuid::now_v7(), "lab")
-        .await
-        .unwrap();
+    let _ = ControlPlane::bootstrap(
+        dir.path(),
+        id,
+        "n1",
+        Uuid::now_v7(),
+        "lab",
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .unwrap();
     let plan = spacestorage_controlplane::restore::RestorePlan::discover(dir.path())
         .await
         .unwrap();
@@ -99,9 +122,17 @@ async fn sc006_epoch_fence_feature() {
 async fn sc007_controllers_view_read() {
     let dir = tempfile::tempdir().unwrap();
     let id = Uuid::now_v7();
-    let cp = ControlPlane::bootstrap(dir.path(), id, "n1", Uuid::now_v7(), "lab")
-        .await
-        .unwrap();
+    let cp = ControlPlane::bootstrap(
+        dir.path(),
+        id,
+        "n1",
+        Uuid::now_v7(),
+        "lab",
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .unwrap();
     let view = cp.controllers_view().await;
     assert_eq!(view.cluster_primary, Some(id));
 }
@@ -128,9 +159,17 @@ async fn sc009_voter_replace_ops() {
     let dir = tempfile::tempdir().unwrap();
     let a = Uuid::now_v7();
     let b = Uuid::now_v7();
-    let cp = ControlPlane::bootstrap(dir.path(), a, "n1", Uuid::now_v7(), "lab")
-        .await
-        .unwrap();
+    let cp = ControlPlane::bootstrap(
+        dir.path(),
+        a,
+        "n1",
+        Uuid::now_v7(),
+        "lab",
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .unwrap();
     cp.admit_member(b, "n2").await.unwrap();
     let _ = cp.voter_op(MembershipOp::Replace { from: a, to: b }).await;
 }
@@ -148,9 +187,17 @@ async fn sc010_exclusive_data() {
 async fn sc011_namespace_primary_metrics_agg() {
     let dir = tempfile::tempdir().unwrap();
     let id = Uuid::now_v7();
-    let cp = ControlPlane::bootstrap(dir.path(), id, "n1", Uuid::now_v7(), "lab")
-        .await
-        .unwrap();
+    let cp = ControlPlane::bootstrap(
+        dir.path(),
+        id,
+        "n1",
+        Uuid::now_v7(),
+        "lab",
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .unwrap();
     let ns = Uuid::now_v7();
     cp.append_cluster(ClusterOp::CreateNamespace {
         id: ns,
@@ -171,9 +218,17 @@ async fn sc011_namespace_primary_metrics_agg() {
 async fn t062_namespace_group_on_create() {
     let dir = tempfile::tempdir().unwrap();
     let id = Uuid::now_v7();
-    let cp = ControlPlane::bootstrap(dir.path(), id, "n1", Uuid::now_v7(), "lab")
-        .await
-        .unwrap();
+    let cp = ControlPlane::bootstrap(
+        dir.path(),
+        id,
+        "n1",
+        Uuid::now_v7(),
+        "lab",
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .unwrap();
     let ns = Uuid::now_v7();
     cp.append_cluster(ClusterOp::CreateNamespace {
         id: ns,
@@ -189,9 +244,17 @@ async fn t062_namespace_group_on_create() {
 async fn t073_kafka_ingest_stays_on_cluster_state() {
     let dir = tempfile::tempdir().unwrap();
     let id = Uuid::now_v7();
-    let cp = ControlPlane::bootstrap(dir.path(), id, "n1", Uuid::now_v7(), "lab")
-        .await
-        .unwrap();
+    let cp = ControlPlane::bootstrap(
+        dir.path(),
+        id,
+        "n1",
+        Uuid::now_v7(),
+        "lab",
+        std::sync::Arc::new(Vec::new()),
+        "inproc://local",
+    )
+    .await
+    .unwrap();
     let kid = Uuid::now_v7();
     cp.append_cluster(ClusterOp::UpsertKafkaIngest {
         decl: serde_json::json!({"id": kid, "name": "k1"}),

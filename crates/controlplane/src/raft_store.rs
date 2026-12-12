@@ -166,13 +166,11 @@ impl RaftStore {
             "voted_for": self.voted_for.map(|u| u.to_string()),
             "commit_index": self.commit_index,
         });
-        let bytes = serde_json::to_vec_pretty(&body)
-            .map_err(|e| ControlPlaneError::Io(e.to_string()))?;
-        tokio::task::spawn_blocking(move || {
-            atomic_write_fsync(&path, &bytes)
-        })
-        .await
-        .map_err(|e| ControlPlaneError::Io(e.to_string()))?
+        let bytes =
+            serde_json::to_vec_pretty(&body).map_err(|e| ControlPlaneError::Io(e.to_string()))?;
+        tokio::task::spawn_blocking(move || atomic_write_fsync(&path, &bytes))
+            .await
+            .map_err(|e| ControlPlaneError::Io(e.to_string()))?
     }
 
     pub async fn append_records(&mut self, entries: &[RaftLogRecord]) -> Result<()> {
@@ -232,13 +230,12 @@ impl RaftStore {
             });
         }
         let path = self.dir.join("snapshot.json");
-        let bytes = serde_json::to_vec_pretty(&snap)
-            .map_err(|e| ControlPlaneError::Io(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec_pretty(&snap).map_err(|e| ControlPlaneError::Io(e.to_string()))?;
         tokio::task::spawn_blocking(move || atomic_write_fsync(&path, &bytes))
             .await
             .map_err(|e| ControlPlaneError::Io(e.to_string()))??;
-        self.records
-            .retain(|r| r.index > snap.last_included_index);
+        self.records.retain(|r| r.index > snap.last_included_index);
         self.snapshot = Some(snap);
         self.persist_meta().await
     }
@@ -256,7 +253,8 @@ fn atomic_write_fsync(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).map_err(|e| ControlPlaneError::Io(e.to_string()))?;
     let f = std::fs::File::open(&tmp).map_err(|e| ControlPlaneError::Io(e.to_string()))?;
-    f.sync_all().map_err(|e| ControlPlaneError::Io(e.to_string()))?;
+    f.sync_all()
+        .map_err(|e| ControlPlaneError::Io(e.to_string()))?;
     drop(f);
     std::fs::rename(&tmp, path).map_err(|e| ControlPlaneError::Io(e.to_string()))?;
     if let Some(parent) = path.parent() {

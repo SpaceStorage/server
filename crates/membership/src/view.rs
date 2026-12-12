@@ -87,22 +87,25 @@ impl MembershipView {
         self.members.values().filter(|m| m.voter).collect()
     }
 
-    /// Adjust voter set per research R12: 1→ keep 1; at 3 members expand to 3 voters;
-    /// further members are learners; 3→2 leaves one voter + one learner.
+    /// Keep existing voter flags. New members stay non-voters until an explicit
+    /// SetVoters / controller change (028). Auto-expand-to-three is removed so
+    /// membership size is not a hard cap at three Raft voters.
     pub fn recompute_voters(&mut self) {
         let n = self.members.len();
-        let ids: Vec<Uuid> = self.members.keys().copied().collect();
-        for id in &ids {
-            if let Some(m) = self.members.get_mut(id) {
-                m.voter = match n {
-                    0 => false,
-                    1 | 2 => {
-                        // Exactly one voter when 1 or 2 members (odd size preserved).
-                        ids.iter().position(|x| x == id) == Some(0)
-                    }
-                    3 => true,
-                    _ => ids.iter().position(|x| x == id).map(|i| i < 3).unwrap_or(false),
-                };
+        if n == 0 {
+            return;
+        }
+        // Bootstrap / single-member: ensure exactly one voter (the first id).
+        if n == 1 {
+            if let Some(m) = self.members.values_mut().next() {
+                m.voter = true;
+            }
+            return;
+        }
+        // If somehow nobody is marked voter, promote the lexicographically first.
+        if !self.members.values().any(|m| m.voter) {
+            if let Some((_, m)) = self.members.iter_mut().next() {
+                m.voter = true;
             }
         }
     }

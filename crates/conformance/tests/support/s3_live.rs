@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use spacestorage_handler_s3::{
-    DEMO_ACCESS_KEY, DEMO_SECRET_KEY, S3Handler, SigV4Request, sign_request,
+    sign_request, S3Handler, SigV4Request, DEMO_ACCESS_KEY, DEMO_SECRET_KEY,
 };
 use spacestorage_types::ContainerCatalog;
 use std::sync::{Arc, RwLock};

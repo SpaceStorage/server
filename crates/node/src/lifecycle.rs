@@ -260,6 +260,55 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
         }
     }
 
+    let clock_dir = data_dir
+        .clone()
+        .or_else(|| drives.first().map(|(_, path)| path.clone()));
+    if let Some(dir) = clock_dir.as_ref() {
+        let version_path = dir.join("replication").join("versions.jsonl");
+        engine
+            .load_version_log(version_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        floor_domain_clock(node, &engine, dir, &cfg).await?;
+    }
+
+    Ok(())
+}
+
+/// Before ready, the domain clock floor is `max(clock file, WAL / version-log HLC)`.
+async fn floor_domain_clock(
+    node: &crate::Node,
+    engine: &spacestorage_storage::StorageEngine,
+    data_dir: &std::path::Path,
+    cfg: &spacestorage_config::NodeConfig,
+) -> Result<(), String> {
+    let domain = cfg
+        .cluster
+        .quorum_domain
+        .clone()
+        .unwrap_or_else(|| "default".into());
+    let node_id = {
+        let membership = node.membership.read().await;
+        membership
+            .as_ref()
+            .and_then(|svc| svc.node_id())
+            .unwrap_or_else(|| {
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, cfg.node_name.as_bytes())
+            })
+    };
+    let clock = spacestorage_clocks::DomainClock::load_or_new(data_dir, &domain, node_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(floor) = engine.hlc_floor(clock.domain_id()) {
+        let stamp = spacestorage_clocks::HlcStamp {
+            domain_id: clock.domain_id().to_string(),
+            physical_micros: floor.physical_micros,
+            logical: floor.logical,
+            node_id: floor.node_id,
+        };
+        clock.observe(&stamp).map_err(|e| e.to_string())?;
+    }
+    *node.domain_clock.write().await = Some(std::sync::Arc::new(clock));
     Ok(())
 }
 
@@ -365,6 +414,15 @@ fn columnar_engine_config(
     config
 }
 
+fn internode_local_addr(cfg: &spacestorage_config::NodeConfig) -> Result<String, String> {
+    let ep = cfg
+        .entrypoints
+        .iter()
+        .find(|ep| ep.handler == "internode")
+        .ok_or_else(|| "controlplane: entrypoint handler internode is required".to_string())?;
+    Ok(format!("{}:{}", ep.address, ep.port))
+}
+
 /// 006: mount `RaftClusterStore` when membership/internodes is live (T061 / T070).
 ///
 /// - Existing `{data_dir}/raft/` → `ControlPlane::open_existing` (no bootstrap).
@@ -392,6 +450,8 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
                 .join("data")
         });
     let raft_cluster = data_dir.join("raft").join("cluster");
+    let join_secret = Arc::new(node.fabric.join_secret_bytes());
+    let local_addr = internode_local_addr(&cfg)?;
     let view = svc.view_snapshot();
     let cluster_uuid = view
         .as_ref()
@@ -415,6 +475,8 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
             node_id,
             &cfg.node_name,
             is_member,
+            Arc::clone(&join_secret),
+            local_addr.clone(),
         )
         .await
         .map_err(|e| e.to_string())?
@@ -427,6 +489,8 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
             &cfg.node_name,
             cluster_uuid,
             &cluster_name,
+            Arc::clone(&join_secret),
+            local_addr.clone(),
         )
         .await
         .map_err(|e| e.to_string())?
@@ -437,6 +501,8 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
             node_id,
             &cfg.node_name,
             is_member,
+            Arc::clone(&join_secret),
+            local_addr.clone(),
         )
         .await
         .map_err(|e| e.to_string())?
@@ -524,6 +590,31 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
     );
     if let Some(cg) = cp.cluster_group.lock().await.as_ref() {
         cp.raft_registry.register(node_id, cg.raft.clone());
+    }
+    // Stamp this node's dial labels onto the CP member before pushing the roster.
+    {
+        let replication_address = cfg
+            .entrypoints
+            .iter()
+            .find(|e| e.handler == "replication")
+            .map(|e| format!("{}:{}", e.address, e.port))
+            .unwrap_or_default();
+        let domain = cfg.cluster.quorum_domain.clone();
+        if let Some(member) = cp.apply.lock().cluster.members.get_mut(&node_id) {
+            if !local_addr.is_empty() {
+                member
+                    .labels
+                    .insert("internodes_address".into(), local_addr.clone());
+            }
+            if !replication_address.is_empty() {
+                member
+                    .labels
+                    .insert("replication_address".into(), replication_address);
+            }
+            if let Some(domain) = domain {
+                member.labels.insert("quorum_domain".into(), domain);
+            }
+        }
     }
     // Roster from control plane → membership view.
     if is_member {
@@ -644,6 +735,19 @@ pub async fn drive_first_join(
         .find(|e| e.handler == "internode")
         .map(|e| format!("{}:{}", e.address, e.port))
         .unwrap_or_else(|| "127.0.0.1:0".into());
+    let replication_address = cfg
+        .entrypoints
+        .iter()
+        .find(|e| e.handler == "replication")
+        .map(|e| format!("{}:{}", e.address, e.port))
+        .unwrap_or_default();
+    let mut join_labels = cfg.labels.clone();
+    if !replication_address.is_empty() {
+        join_labels.insert("replication_address".into(), replication_address);
+    }
+    if let Some(domain) = cfg.cluster.quorum_domain.clone() {
+        join_labels.insert("quorum_domain".into(), domain);
+    }
     let join_token = if let Some(path) = cfg.cluster.join_token_file.as_ref() {
         let text = tokio::fs::read_to_string(path)
             .await
@@ -653,7 +757,7 @@ pub async fn drive_first_join(
         None
     };
     let ack = svc
-        .drive_first_join(&seeds, cfg.labels.clone(), internodes_address, join_token)
+        .drive_first_join(&seeds, join_labels, internodes_address, join_token)
         .await
         .map_err(|e| e.to_string())?;
     match ack {
@@ -944,14 +1048,14 @@ fn quota_delta_peer_addrs(node: &Node) -> Vec<String> {
 #[cfg(all(test, feature = "clickhouse"))]
 mod columnar_recovery_tests {
     use super::*;
+    use spacestorage_query::CancelToken;
+    use spacestorage_query::capability::{ColumnarCatalog, ColumnarOps};
     use spacestorage_query::columnar_ir::{
         ColumnDef, ColumnarTableInfo, PartitionSpec, ReadConsistency, TableSource,
     };
     use spacestorage_query::relational::{
-        DdlNode, DdlOp, RelationalNode, RelationalPlan, IR_VERSION,
+        DdlNode, DdlOp, IR_VERSION, RelationalNode, RelationalPlan,
     };
-    use spacestorage_query::CancelToken;
-    use spacestorage_query::capability::{ColumnarCatalog, ColumnarOps};
     use spacestorage_types::ValueDomain;
 
     fn descriptor() -> ColumnarTableInfo {
@@ -1025,24 +1129,22 @@ mod columnar_recovery_tests {
             let first = open_columnar_at(root.clone(), &decl).await.unwrap();
             let info = descriptor();
             first
-                .execute(
-                    spacestorage_query::capability::ColumnarExec {
-                        namespace: "n",
-                        session: "local",
-                        protocol: "native",
-                        plan: &plan(RelationalNode::Ddl(DdlNode {
-                            on_cluster: None,
-                            op: DdlOp::Create {
-                                info: info.clone(),
-                                if_not_exists: false,
-                            },
-                        })),
-                        prune: None,
-                        options: &spacestorage_query::QueryOptions::default(),
-                        cancel: &CancelToken::new(),
-                        protocol_format: None,
-                    },
-                )
+                .execute(spacestorage_query::capability::ColumnarExec {
+                    namespace: "n",
+                    session: "local",
+                    protocol: "native",
+                    plan: &plan(RelationalNode::Ddl(DdlNode {
+                        on_cluster: None,
+                        op: DdlOp::Create {
+                            info: info.clone(),
+                            if_not_exists: false,
+                        },
+                    })),
+                    prune: None,
+                    options: &spacestorage_query::QueryOptions::default(),
+                    cancel: &CancelToken::new(),
+                    protocol_format: None,
+                })
                 .await
                 .unwrap();
         }
@@ -1096,7 +1198,9 @@ mod columnar_recovery_tests {
         }
         // A table directory that survives without a WAL `CreateTable` record is
         // not trusted: recovery cannot prove what it contains.
-        let orphan = root.join("tables").join(uuid::Uuid::from_u128(0xdead).to_string());
+        let orphan = root
+            .join("tables")
+            .join(uuid::Uuid::from_u128(0xdead).to_string());
         std::fs::create_dir_all(&orphan).unwrap();
         std::fs::write(orphan.join("manifest"), b"not a manifest").unwrap();
 
@@ -1104,12 +1208,10 @@ mod columnar_recovery_tests {
         let error = recovered
             .table_info("n", Some("default"), "ghost")
             .expect_err("an unrecovered table is not served");
+        assert!(error.to_string().contains("clickhouse_code=60"), "{error}");
         assert!(
-            error.to_string().contains("clickhouse_code=60"),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains("UNKNOWN_TABLE") || error.to_string().contains("unknown_table"),
+            error.to_string().contains("UNKNOWN_TABLE")
+                || error.to_string().contains("unknown_table"),
             "{error}"
         );
     }

@@ -31,4 +31,5 @@ anyhow = { workspace = true }
 # `T235`: the crash matrix spawns this package's own binary
 # (`CARGO_BIN_EXE_spacestoraged`) and names the seam registry it arms.
 tempfile = { workspace = true }
+serde_json = { workspace = true }
 spacestorage-columnar = { path = "../columnar" }

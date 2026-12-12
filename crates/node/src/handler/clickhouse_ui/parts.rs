@@ -98,7 +98,10 @@ pub(crate) async fn parts(
             continue;
         };
         let rows = row.get("rows").and_then(Value::as_u64).unwrap_or(0);
-        let bytes = row.get("bytes_on_disk").and_then(Value::as_u64).unwrap_or(0);
+        let bytes = row
+            .get("bytes_on_disk")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let active = row.get("active").and_then(Value::as_u64).unwrap_or(0);
         let entry = grouped.entry(id.to_string()).or_insert((0, 0, 0, 0));
         entry.0 += rows;
@@ -145,7 +148,7 @@ pub(crate) async fn action(
         other => {
             return Err(ChUiError::Invalid(format!(
                 "partition action {other} is not supported; use detach, attach or drop"
-            )))
+            )));
         }
     };
     let partition_id = request.partition_id.trim();

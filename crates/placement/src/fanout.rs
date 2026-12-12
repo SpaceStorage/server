@@ -6,7 +6,7 @@
 
 use crate::error::PlacementError;
 use crate::quorum::QuorumLevel;
-use crate::{may_coordinate, Quorum};
+use crate::{Quorum, may_coordinate};
 use serde::{Deserialize, Serialize};
 
 /// Wire-shaped write (mirrors internode `FanoutWrite`).
@@ -139,9 +139,7 @@ fn write_satisfied_level(level: QuorumLevel, durable: u32, live: u32) -> bool {
     let need = level.required_acks(live);
     // TWO is never reinterpreted as min(2, live) — same rule as [`crate::write_satisfied`].
     match level {
-        QuorumLevel::Two => {
-            crate::write_satisfied(Quorum::Two, durable, live)
-        }
+        QuorumLevel::Two => crate::write_satisfied(Quorum::Two, durable, live),
         QuorumLevel::One | QuorumLevel::LocalOne => durable >= need,
         _ => durable >= need,
     }

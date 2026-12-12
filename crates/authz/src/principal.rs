@@ -50,14 +50,12 @@ impl ScramVerifier {
         let mut salted = [0u8; 32];
         pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut salted);
 
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&salted).expect("HMAC accepts any key length");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&salted).expect("HMAC accepts any key length");
         mac.update(b"Client Key");
         let client_key = mac.finalize().into_bytes();
         let stored_key = Sha256::digest(client_key).to_vec();
 
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&salted).expect("HMAC accepts any key length");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&salted).expect("HMAC accepts any key length");
         mac.update(b"Server Key");
         let server_key = mac.finalize().into_bytes().to_vec();
 
@@ -136,7 +134,10 @@ impl DigestHa1ByRealm {
 
 fn md5_hex(data: &[u8]) -> String {
     use md5::{Digest, Md5};
-    Md5::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    Md5::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

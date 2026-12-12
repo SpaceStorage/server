@@ -6,16 +6,16 @@
 //! `cluster_admin`.
 
 use crate::Node;
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 use spacestorage_handler_cassandra::engine::{CassandraEngine, EngineSession};
-use spacestorage_handler_cassandra::exec::{value_to_serde_json, ExecResult, SelectOptions};
+use spacestorage_handler_cassandra::exec::{ExecResult, SelectOptions, value_to_serde_json};
 use spacestorage_handler_cassandra::schema::{Keyspace, Table};
 use spacestorage_types::cql::CqlValue;
 
@@ -38,7 +38,11 @@ fn bad_request(code: &str, message: impl Into<String>) -> Response {
 }
 
 fn not_found(message: impl Into<String>) -> Response {
-    (StatusCode::NOT_FOUND, Json(error_body("not_found", message))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(error_body("not_found", message)),
+    )
+        .into_response()
 }
 
 fn unavailable(message: impl Into<String>) -> Response {
@@ -50,7 +54,11 @@ fn unavailable(message: impl Into<String>) -> Response {
 }
 
 fn forbidden(message: impl Into<String>) -> Response {
-    (StatusCode::FORBIDDEN, Json(error_body("forbidden", message))).into_response()
+    (
+        StatusCode::FORBIDDEN,
+        Json(error_body("forbidden", message)),
+    )
+        .into_response()
 }
 
 async fn open_engine(node: &Node) -> Result<Arc<CassandraEngine>, Response> {
@@ -198,7 +206,9 @@ fn result_json(result: ExecResult) -> Value {
     match result {
         ExecResult::Void => json!({ "kind": "void" }),
         ExecResult::Rows(rows) => rows_json(rows),
-        ExecResult::SetKeyspace(keyspace) => json!({ "kind": "set_keyspace", "keyspace": keyspace }),
+        ExecResult::SetKeyspace(keyspace) => {
+            json!({ "kind": "set_keyspace", "keyspace": keyspace })
+        }
         ExecResult::SchemaChange(changes) => json!({
             "kind": "schema_change",
             "changes": changes
@@ -222,11 +232,7 @@ async fn session_for(
 ) -> Result<spacestorage_admin_ui::UiPrincipal, Response> {
     let principal = require_ui_session(node, headers, SECTION_PATH).await?;
     if !principal.cluster_admin {
-        let refusal = (
-            StatusCode::FORBIDDEN,
-            Json(isolation_forbidden_section()),
-        )
-            .into_response();
+        let refusal = (StatusCode::FORBIDDEN, Json(isolation_forbidden_section())).into_response();
         if let Some((_, grant)) = ui_session_grant(node, headers).await {
             return Err(with_ui_json_for_grant(node, Some(&grant), refusal));
         }
@@ -450,7 +456,7 @@ pub async fn query(
             return with_ui_json(
                 &node,
                 bad_request("invalid_body", format!("invalid request body: {error}")),
-            )
+            );
         }
     };
     if body.query.trim().is_empty() {
@@ -459,12 +465,7 @@ pub async fn query(
     let keyspace = body.keyspace.clone().unwrap_or_default();
     let prepared = match engine.prepare(&keyspace, &body.query) {
         Ok(prepared) => prepared,
-        Err(error) => {
-            return with_ui_json(
-                &node,
-                bad_request("cql_syntax", format!("{error}")),
-            )
-        }
+        Err(error) => return with_ui_json(&node, bad_request("cql_syntax", format!("{error}"))),
     };
     if body.values.len() > prepared.bind_columns.len() {
         return with_ui_json(
@@ -499,7 +500,7 @@ pub async fn query(
                                     column.ty.cql_name()
                                 ),
                             ),
-                        )
+                        );
                     }
                 }
             }
@@ -512,7 +513,7 @@ pub async fn query(
                 return with_ui_json(
                     &node,
                     bad_request("paging_state", "paging_state must be hexadecimal"),
-                )
+                );
             }
         },
         None => None,
@@ -525,7 +526,7 @@ pub async fn query(
                 return with_ui_json(
                     &node,
                     bad_request("consistency", format!("unknown consistency level `{text}`")),
-                )
+                );
             }
         }
     }
@@ -575,10 +576,12 @@ pub async fn flush(
     body: axum::body::Bytes,
 ) -> Response {
     table_operation(node, headers, body, |engine, keyspace, table| {
-        engine.flush_table(keyspace, table).map(|path| json!({
-            "flushed": path.is_some(),
-            "path": path.map(|p| p.to_string_lossy().to_string()),
-        }))
+        engine.flush_table(keyspace, table).map(|path| {
+            json!({
+                "flushed": path.is_some(),
+                "path": path.map(|p| p.to_string_lossy().to_string()),
+            })
+        })
     })
     .await
 }
@@ -590,10 +593,12 @@ pub async fn compact(
     body: axum::body::Bytes,
 ) -> Response {
     table_operation(node, headers, body, |engine, keyspace, table| {
-        engine.compact_table(keyspace, table).map(|path| json!({
-            "compacted": path.is_some(),
-            "path": path.map(|p| p.to_string_lossy().to_string()),
-        }))
+        engine.compact_table(keyspace, table).map(|path| {
+            json!({
+                "compacted": path.is_some(),
+                "path": path.map(|p| p.to_string_lossy().to_string()),
+            })
+        })
     })
     .await
 }
@@ -619,7 +624,11 @@ async fn table_operation<F>(
     operation: F,
 ) -> Response
 where
-    F: FnOnce(&CassandraEngine, &str, &str) -> spacestorage_handler_cassandra::CassandraResult<Value>,
+    F: FnOnce(
+        &CassandraEngine,
+        &str,
+        &str,
+    ) -> spacestorage_handler_cassandra::CassandraResult<Value>,
 {
     if let Err(response) = session_for(&node, &headers, true).await {
         return response;
@@ -634,14 +643,11 @@ where
             return with_ui_json(
                 &node,
                 bad_request("invalid_body", format!("invalid request body: {error}")),
-            )
+            );
         }
     };
     match operation(&engine, &body.keyspace, &body.table) {
         Ok(payload) => with_ui_json(&node, Json(payload).into_response()),
-        Err(error) => with_ui_json(
-            &node,
-            bad_request("cassandra_error", format!("{error}")),
-        ),
+        Err(error) => with_ui_json(&node, bad_request("cassandra_error", format!("{error}"))),
     }
 }

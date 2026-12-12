@@ -1,9 +1,12 @@
 //! WAL segment replay: skip torn tails; mid-log CRC → quarantine.
 
 use crate::error::StorageError;
-use crate::wal::record::{parse_records, parse_segment_header, WalRecord};
+use crate::wal::record::{WalRecord, parse_records, parse_segment_header};
 
-pub fn replay_bytes(data: &[u8], _expected_drive: &str) -> Result<(Vec<WalRecord>, u64), StorageError> {
+pub fn replay_bytes(
+    data: &[u8],
+    _expected_drive: &str,
+) -> Result<(Vec<WalRecord>, u64), StorageError> {
     if data.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -20,7 +23,7 @@ mod tests {
     use super::*;
     use crate::quarantine::quarantine_sync;
     use crate::wal::record::{
-        encode_record, encode_segment_header, WalRecord, WalRecordType, FORMAT_MAJOR,
+        FORMAT_MAJOR, WalRecord, WalRecordType, encode_record, encode_segment_header,
     };
     use tempfile::tempdir;
     use uuid::Uuid;
@@ -76,11 +79,12 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let dest = quarantine_sync(&path).unwrap();
         assert!(!path.exists());
-        assert!(dest
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .contains(".corrupt."));
+        assert!(
+            dest.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".corrupt.")
+        );
         assert!(dest.exists());
     }
 }

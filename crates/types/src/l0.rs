@@ -8,7 +8,7 @@ use crate::descriptor::{AnnDescriptor, Kind, Level, TypeDescriptor};
 use crate::error::TypeError;
 use crate::ident::{ContainerId, ContainerName, NamespaceName, new_container_id};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Creatable L0 data-structure machine names (16).
 ///
@@ -524,6 +524,42 @@ impl L0Catalog {
         Ok(id)
     }
 
+    /// Insert a container that was already built (Raft apply / survivor hydrate).
+    pub fn insert(&mut self, container: L0Container) -> Result<ContainerId, TypeError> {
+        let key = (
+            container.namespace.as_str().to_string(),
+            container.name.as_str().to_string(),
+        );
+        if self.containers.contains_key(&key) {
+            return Err(TypeError::AlreadyExists);
+        }
+        let id = container.id;
+        self.containers.insert(key, container);
+        Ok(id)
+    }
+
+    /// Snapshot is the catalog membership. Existing rows keep their in-memory store.
+    pub fn sync_rows(&mut self, rows: Vec<L0SyncRow>) {
+        let live: HashSet<(String, String)> = rows
+            .iter()
+            .map(|row| (row.namespace.clone(), row.name.clone()))
+            .collect();
+        self.containers.retain(|key, _| live.contains(key));
+        for row in rows {
+            let key = (row.namespace.clone(), row.name.clone());
+            if self.containers.contains_key(&key) {
+                continue;
+            }
+            let Ok(mut container) =
+                L0Container::create(row.namespace, row.name, &row.type_name, row.mode)
+            else {
+                continue;
+            };
+            container.id = row.id;
+            self.containers.insert(key, container);
+        }
+    }
+
     pub fn get_mut(&mut self, namespace: &str, name: &str) -> Result<&mut L0Container, TypeError> {
         self.containers
             .get_mut(&(namespace.into(), name.into()))
@@ -564,6 +600,16 @@ impl L0Catalog {
         out.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         out
     }
+}
+
+/// Catalog metadata replicated on the cluster log (not the container bytes).
+#[derive(Debug, Clone)]
+pub struct L0SyncRow {
+    pub id: ContainerId,
+    pub namespace: String,
+    pub name: String,
+    pub type_name: String,
+    pub mode: StorageModeChoice,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -426,15 +426,12 @@ impl ChUiService {
         // take a `connections` quota hold. It does keep the data path's
         // "namespace must be registered" gate, which is what `81` answers.
         if let Some(tenancy) = self.inner.tenancy.as_ref() {
-            spacestorage_tenancy::session::ensure_namespace_registered(
-                tenancy,
-                &session.namespace,
-            )
-            .map_err(|error| ChUiError::Engine {
-                code: 81,
-                name: "UNKNOWN_DATABASE".into(),
-                message: error.to_string(),
-            })?;
+            spacestorage_tenancy::session::ensure_namespace_registered(tenancy, &session.namespace)
+                .map_err(|error| ChUiError::Engine {
+                    code: 81,
+                    name: "UNKNOWN_DATABASE".into(),
+                    message: error.to_string(),
+                })?;
             session.registry_accepted = true;
         }
         Ok(session)
@@ -779,12 +776,10 @@ fn decode_result(result: &ColumnarResult) -> Result<QueryRows, ChUiError> {
         if line.trim().is_empty() {
             continue;
         }
-        let value: Value = serde_json::from_str(line).map_err(|error| {
-            ChUiError::Engine {
-                code: 27,
-                name: "CANNOT_PARSE_INPUT_ASSERTION_FAILED".into(),
-                message: format!("JSONEachRow result line is not JSON: {error}"),
-            }
+        let value: Value = serde_json::from_str(line).map_err(|error| ChUiError::Engine {
+            code: 27,
+            name: "CANNOT_PARSE_INPUT_ASSERTION_FAILED".into(),
+            message: format!("JSONEachRow result line is not JSON: {error}"),
         })?;
         rows.push(value);
     }

@@ -510,7 +510,7 @@ fn cmd_config(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-/// Only `max_block` is a known parameter; anything else is omitted (empty array).
+/// Known parameters: `max_block`, `read_quorum`. Anything else is omitted on GET.
 fn config_get(session: &SessionState, param: &str) -> RedisReply {
     if param.eq_ignore_ascii_case("max_block") {
         if let Some(d) = session.max_block {
@@ -520,10 +520,16 @@ fn config_get(session: &SessionState, param: &str) -> RedisReply {
             ]);
         }
     }
+    if param.eq_ignore_ascii_case("read_quorum") {
+        return RedisReply::Array(vec![
+            RedisReply::Bulk(Some(b"read_quorum".to_vec())),
+            RedisReply::Bulk(Some(session.read_quorum.as_bytes().to_vec())),
+        ]);
+    }
     RedisReply::Array(Vec::new())
 }
 
-/// Only `max_block` (seconds) is settable; any other parameter is an error.
+/// `max_block` (seconds) and `read_quorum` (`one`|`quorum`) are settable.
 fn config_set(session: &mut SessionState, param: &str, value: &str) -> RedisReply {
     if param.eq_ignore_ascii_case("max_block") {
         return match value.parse::<u64>() {
@@ -532,6 +538,16 @@ fn config_set(session: &mut SessionState, param: &str, value: &str) -> RedisRepl
                 RedisReply::Ok
             }
             Err(_) => render::error("ERR value is not an integer or out of range"),
+        };
+    }
+    if param.eq_ignore_ascii_case("read_quorum") {
+        let lower = value.to_ascii_lowercase();
+        return match lower.as_str() {
+            "one" | "quorum" => {
+                session.read_quorum = lower;
+                RedisReply::Ok
+            }
+            _ => render::error("ERR read_quorum must be one or quorum"),
         };
     }
     render::error(format!("ERR Unsupported CONFIG parameter: {param}"))

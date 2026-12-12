@@ -45,7 +45,9 @@ pub enum ValueDomain {
     /// Seconds since the Unix epoch, UTC.
     DateTime,
     /// Fixed-width byte string, already zero-padded on write.
-    FixedString { len: u32 },
+    FixedString {
+        len: u32,
+    },
     /// `025` W3 additive scalar inventory (`FR-CH-041`). These are new domains,
     /// never a parallel type hierarchy: every consumer matches `ValueDomain`.
     Int128,
@@ -61,10 +63,17 @@ pub enum ValueDomain {
         timezone: Option<FixedTimeZone>,
     },
     /// Scaled integer coefficient plus `(precision, scale)` (`FR-CH-042`).
-    Decimal { precision: u8, scale: u8 },
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
     /// `Enum8` / `Enum16`: the declared name↔value mapping is part of the type.
-    Enum8 { mapping: Arc<EnumMapping> },
-    Enum16 { mapping: Arc<EnumMapping> },
+    Enum8 {
+        mapping: Arc<EnumMapping>,
+    },
+    Enum16 {
+        mapping: Arc<EnumMapping>,
+    },
     Ipv4,
     Ipv6,
     Point,
@@ -75,7 +84,9 @@ pub enum ValueDomain {
     /// The wrapper is part of the column type tree, never a separate value kind;
     /// every consumer matches this variant and asks [`ValueDomain::nullable_inner`]
     /// for the storage domain.
-    Nullable { inner: Box<ValueDomain> },
+    Nullable {
+        inner: Box<ValueDomain>,
+    },
     /// `LowCardinality(T)` (`025` FR-CH-048): dictionary-encoded `T` with a
     /// declared cardinality bound. Like `Nullable`, it is a wrapper in the same
     /// type tree, not a second hierarchy.
@@ -131,7 +142,9 @@ pub enum ValueDomain {
     /// declared bound on the number of distinct value types. An unbounded
     /// `Dynamic` is never accepted; the default bound is
     /// [`DEFAULT_DYNAMIC_MAX_TYPES`].
-    Dynamic { max_types: u32 },
+    Dynamic {
+        max_types: u32,
+    },
     /// `AggregateFunction(func, [arg …])` (`025` FR-CH-054): a serialized
     /// aggregate state. The function and argument types are part of the type, so
     /// a state can only be merged by the matching function.
@@ -204,7 +217,6 @@ pub const AGGREGATE_STATE_FUNCTIONS: &[&str] = &[
 /// restriction: `avg`/`uniq`/quantile need a multi-field state and are refused.
 pub const SIMPLE_AGGREGATE_FUNCTIONS: &[&str] = &["sum", "min", "max", "any", "anyLast"];
 
-
 impl ValueDomain {
     /// Whether this type is a `Nullable(T)` wrapper.
     pub fn is_nullable(&self) -> bool {
@@ -228,9 +240,9 @@ impl ValueDomain {
     /// each composite level adds one.
     pub fn composite_depth(&self) -> u16 {
         match self {
-            Self::Array { depth, .. }
-            | Self::Tuple { depth, .. }
-            | Self::Map { depth, .. } => *depth,
+            Self::Array { depth, .. } | Self::Tuple { depth, .. } | Self::Map { depth, .. } => {
+                *depth
+            }
             Self::Json { .. } | Self::Variant { .. } | Self::Dynamic { .. } => 1,
             Self::Nullable { inner }
             | Self::LowCardinality { inner, .. }
@@ -489,9 +501,7 @@ impl ValueDomain {
                 }
                 other => format!("Array({})", other.clickhouse_type_name()),
             },
-            Self::Tuple {
-                fields, names, ..
-            } => {
+            Self::Tuple { fields, names, .. } => {
                 let body = fields
                     .iter()
                     .zip(names)
@@ -588,14 +598,7 @@ impl ValueDomain {
             (Self::Array { inner: left, .. }, Self::Array { inner: right, .. }) => {
                 left.widens_to(right)
             }
-            (
-                Self::Tuple {
-                    fields: left, ..
-                },
-                Self::Tuple {
-                    fields: right, ..
-                },
-            ) => {
+            (Self::Tuple { fields: left, .. }, Self::Tuple { fields: right, .. }) => {
                 left.len() == right.len()
                     && left
                         .iter()

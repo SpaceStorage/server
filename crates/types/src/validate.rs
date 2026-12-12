@@ -1,8 +1,8 @@
+use crate::L3Model;
 use crate::catalog::TypeCatalog;
 use crate::definition::ContainerDefinition;
 use crate::error::TypeError;
-use crate::schema::{is_additive_schema_change, ContainerSchema};
-use crate::L3Model;
+use crate::schema::{ContainerSchema, is_additive_schema_change};
 
 /// Validate a create definition against the registered type catalog (FR-016 / FR-018).
 pub fn validate_definition(

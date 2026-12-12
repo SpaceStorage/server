@@ -46,8 +46,10 @@ pub async fn put_durable_in_domain(
         quorum_domain,
     );
     debug_assert!(
-        !(matches!(mode, StorageModeChoice::Persistent | StorageModeChoice::Hybrid)
-            && matches!(labelled.kind, AckKind::Durable))
+        !(matches!(
+            mode,
+            StorageModeChoice::Persistent | StorageModeChoice::Hybrid
+        ) && matches!(labelled.kind, AckKind::Durable))
             || wal.durable_lsn() >= ack.lsn
     );
     Ok((ack.lsn, labelled))
@@ -70,7 +72,8 @@ pub fn put_durable_blocking(
     payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
     payload.extend_from_slice(key);
     payload.extend_from_slice(value);
-    let ack = wal.append_durable_blocking(container_id, stamp, WalRecordType::Put, payload, None)?;
+    let ack =
+        wal.append_durable_blocking(container_id, stamp, WalRecordType::Put, payload, None)?;
     let labelled = WriteAck::from_wal(
         ack.replica.clone(),
         ack.drive_id.clone(),

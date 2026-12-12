@@ -6,20 +6,22 @@
 
 use crate::error::{ControlPlaneError, Result};
 use crate::group::GroupId;
-use crate::openraft_store::{MemLogStore, StateMachineStore};
+use crate::openraft_store::{MemLogStore, SharedApplyEngine, StateMachineStore};
 use crate::raft_net::{InProcessRaftNet, RaftRpc};
 use crate::raft_store::{RaftBody, RaftLogRecord};
 use openraft::alias::{SnapshotOf, VoteOf};
 use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
-use openraft::network::{RaftNetworkFactory, RPCOption};
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse};
+use openraft::network::{RPCOption, RaftNetworkFactory};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
+};
 use openraft::storage::Snapshot;
 use openraft::{BasicNode, Config as OpenRaftConfig, OptionalSend, Raft, ServerState};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use spacestorage_internode::{
-    decode_raft_body, encode_raft_payload, raft_rpc, tcp_dial_addr, RaftPeerHandler, RaftRpcKind,
+    RaftPeerHandler, RaftRpcKind, decode_raft_body, encode_raft_payload, raft_rpc, tcp_dial_addr,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,10 +32,34 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// Application log payload mirrored from cluster / namespace ops.
+///
+/// `hlc` travels with the entry so every voter's state machine applies the same
+/// stamp. Leaders mint it before `client_write`; followers must not tick again.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RaftAppRequest {
     pub group: GroupId,
     pub body: RaftBody,
+    #[serde(default = "default_raft_hlc")]
+    pub hlc: spacestorage_clocks::HlcStamp,
+}
+
+fn default_raft_hlc() -> spacestorage_clocks::HlcStamp {
+    spacestorage_clocks::HlcStamp {
+        domain_id: "raft".into(),
+        physical_micros: 0,
+        logical: 0,
+        node_id: Uuid::nil(),
+    }
+}
+
+/// Test helper: blank app request for the cluster group.
+#[cfg(test)]
+fn noop_app_request() -> RaftAppRequest {
+    RaftAppRequest {
+        group: GroupId::Cluster,
+        body: RaftBody::Noop,
+        hlc: default_raft_hlc(),
+    }
 }
 
 impl fmt::Display for RaftAppRequest {
@@ -111,19 +137,39 @@ pub async fn start_raft(
     node_id: Uuid,
     persist_dir: Option<std::path::PathBuf>,
 ) -> Result<ControlRaft> {
+    start_raft_with_apply(node_id, persist_dir, None).await
+}
+
+pub async fn start_raft_with_apply(
+    node_id: Uuid,
+    persist_dir: Option<std::path::PathBuf>,
+    apply: Option<SharedApplyEngine>,
+) -> Result<ControlRaft> {
     let config = Arc::new(
         openraft_config().map_err(|e| ControlPlaneError::Msg(format!("openraft config: {e}")))?,
     );
     let (log_store, state_machine) = match persist_dir {
         Some(dir) => (
             MemLogStore::with_persist_dir(dir.join("openraft")),
-            StateMachineStore::with_persist_dir(dir.join("openraft")),
+            StateMachineStore::with_persist_dir_and_apply(dir.join("openraft"), apply),
         ),
-        None => (MemLogStore::default(), StateMachineStore::default()),
+        None => (
+            MemLogStore::default(),
+            match apply {
+                Some(a) => StateMachineStore::with_apply(a),
+                None => StateMachineStore::default(),
+            },
+        ),
     };
-    Raft::new(node_id, config, LocalNetworkFactory, log_store, state_machine)
-        .await
-        .map_err(|e| ControlPlaneError::Msg(format!("Raft::new: {e}")))
+    Raft::new(
+        node_id,
+        config,
+        LocalNetworkFactory,
+        log_store,
+        state_machine,
+    )
+    .await
+    .map_err(|e| ControlPlaneError::Msg(format!("Raft::new: {e}")))
 }
 
 /// Multi-node capable factory backed by [`PeerRaftRegistry`] and/or live TCP dial.
@@ -131,7 +177,7 @@ pub async fn start_raft_peered(
     node_id: Uuid,
     registry: Arc<PeerRaftRegistry>,
 ) -> Result<ControlRaft> {
-    start_raft_peered_with_secret(node_id, registry, Arc::new(Vec::new()), None).await
+    start_raft_peered_with_secret(node_id, registry, Arc::new(Vec::new()), None, None).await
 }
 
 /// Same as [`start_raft_peered`] but with a join secret for TCP dial auth.
@@ -140,6 +186,7 @@ pub async fn start_raft_peered_with_secret(
     registry: Arc<PeerRaftRegistry>,
     join_secret: Arc<Vec<u8>>,
     persist_dir: Option<std::path::PathBuf>,
+    apply: Option<SharedApplyEngine>,
 ) -> Result<ControlRaft> {
     let config = Arc::new(
         openraft_config().map_err(|e| ControlPlaneError::Msg(format!("openraft config: {e}")))?,
@@ -147,9 +194,15 @@ pub async fn start_raft_peered_with_secret(
     let (log_store, state_machine) = match persist_dir {
         Some(dir) => (
             MemLogStore::with_persist_dir(dir.join("openraft")),
-            StateMachineStore::with_persist_dir(dir.join("openraft")),
+            StateMachineStore::with_persist_dir_and_apply(dir.join("openraft"), apply),
         ),
-        None => (MemLogStore::default(), StateMachineStore::default()),
+        None => (
+            MemLogStore::default(),
+            match apply {
+                Some(a) => StateMachineStore::with_apply(a),
+                None => StateMachineStore::default(),
+            },
+        ),
     };
     Raft::new(
         node_id,
@@ -166,9 +219,14 @@ pub async fn start_raft_peered_with_secret(
 }
 
 /// Initialize membership `{self}` and wait until this node is Leader.
-pub async fn bootstrap_single_voter(raft: &ControlRaft, node_id: Uuid) -> Result<()> {
+pub async fn bootstrap_single_voter(
+    raft: &ControlRaft,
+    node_id: Uuid,
+    local_addr: impl Into<String>,
+) -> Result<()> {
+    let local_addr = local_addr.into();
     let mut members = BTreeMap::new();
-    members.insert(node_id, BasicNode::default());
+    members.insert(node_id, BasicNode::new(local_addr));
     match raft.initialize(members).await {
         Ok(()) => {}
         Err(e) => {
@@ -245,7 +303,11 @@ pub fn app_request_to_record(
         group,
         term,
         index,
-        hlc,
+        hlc: if req.hlc.physical_micros == 0 && req.hlc.logical == 0 {
+            hlc
+        } else {
+            req.hlc
+        },
         body: req.body,
     }
 }
@@ -355,7 +417,11 @@ pub fn mount_raft_handler_on_fabric(
 
 #[async_trait::async_trait]
 impl RaftPeerHandler for RegistryRaftHandler {
-    async fn handle_raft(&self, kind: RaftRpcKind, payload: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    async fn handle_raft(
+        &self,
+        kind: RaftRpcKind,
+        payload: &[u8],
+    ) -> std::result::Result<Vec<u8>, String> {
         dispatch_peer_rpc(&self.registry, self.local_id, kind, payload)
             .await
             .map_err(|e| e.to_string())
@@ -374,8 +440,7 @@ fn rpc_network(detail: impl fmt::Display) -> RPCError<TypeConfig> {
 
 /// Prove the internodes wire codec can carry an openraft VoteRequest JSON body.
 pub fn encode_vote_wire(rpc: &VoteRequest<TypeConfig>) -> Result<Vec<u8>> {
-    encode_raft_payload(RaftRpcKind::Vote, rpc)
-        .map_err(|e| ControlPlaneError::Msg(e.to_string()))
+    encode_raft_payload(RaftRpcKind::Vote, rpc).map_err(|e| ControlPlaneError::Msg(e.to_string()))
 }
 
 /// Decode a VoteRequest from an internodes frame payload body.
@@ -384,8 +449,7 @@ pub fn decode_vote_wire(payload: &[u8]) -> Result<VoteRequest<TypeConfig>> {
 }
 
 pub fn encode_append_wire(rpc: &AppendEntriesRequest<TypeConfig>) -> Result<Vec<u8>> {
-    encode_raft_payload(RaftRpcKind::Append, rpc)
-        .map_err(|e| ControlPlaneError::Msg(e.to_string()))
+    encode_raft_payload(RaftRpcKind::Append, rpc).map_err(|e| ControlPlaneError::Msg(e.to_string()))
 }
 
 pub fn decode_append_wire(payload: &[u8]) -> Result<AppendEntriesRequest<TypeConfig>> {
@@ -511,8 +575,8 @@ impl PeerNetwork {
     ) -> std::result::Result<Vec<u8>, RPCError<TypeConfig>> {
         // Prove length-prefixed internodes framing round-trips (contracts/raft-rpc.md).
         let framed = spacestorage_internode::encode_frame(kind.msg_type(), body);
-        let (_k, payload) = spacestorage_internode::decode_raft_frame(&framed)
-            .map_err(|e| rpc_network(e))?;
+        let (_k, payload) =
+            spacestorage_internode::decode_raft_frame(&framed).map_err(|e| rpc_network(e))?;
 
         if let Some(dial) = tcp_dial_addr(&self.addr) {
             return raft_rpc(&dial, self.join_secret.as_slice(), kind, &payload)
@@ -584,7 +648,7 @@ mod tests {
     async fn raft_new_bootstraps_single_voter() {
         let id = Uuid::now_v7();
         let raft = start_raft(id, None).await.expect("Raft::new");
-        bootstrap_single_voter(&raft, id)
+        bootstrap_single_voter(&raft, id, "inproc://local")
             .await
             .expect("initialize+leader");
         assert!(raft.is_leader());
@@ -638,12 +702,8 @@ mod tests {
             .await
             .expect("leader state");
 
-        let req = RaftAppRequest {
-            group: GroupId::Cluster,
-            body: RaftBody::Noop,
-        };
         let resp = leader
-            .client_write(req)
+            .client_write(noop_app_request())
             .await
             .expect("client_write on multi-node leader");
         let committed = resp.log_id.index();
@@ -677,7 +737,9 @@ mod tests {
             .await
             .expect("raft");
         registry.register(id, raft.clone());
-        bootstrap_single_voter(&raft, id).await.expect("leader");
+        bootstrap_single_voter(&raft, id, "inproc://local")
+            .await
+            .expect("leader");
 
         // Build a synth vote against the leader (term catch-up path).
         let vote_req = VoteRequest::<TypeConfig>::new(
@@ -685,8 +747,7 @@ mod tests {
             None,
         );
         let framed = encode_vote_wire(&vote_req).expect("encode");
-        let (kind, payload) =
-            spacestorage_internode::decode_raft_frame(&framed).expect("frame");
+        let (kind, payload) = spacestorage_internode::decode_raft_frame(&framed).expect("frame");
         assert_eq!(kind, RaftRpcKind::Vote);
         let out = dispatch_peer_rpc(&registry, id, kind, &payload)
             .await
@@ -759,10 +820,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let dial = format!("{}:{}", addr.ip(), addr.port());
         let id = Uuid::now_v7();
-        let raft =
-            start_raft_peered_with_secret(id, Arc::clone(&registry), Arc::clone(&secret), None)
-                .await
-                .expect("raft");
+        let raft = start_raft_peered_with_secret(
+            id,
+            Arc::clone(&registry),
+            Arc::clone(&secret),
+            None,
+            None,
+        )
+        .await
+        .expect("raft");
         registry.register(id, raft.clone());
         let handler = Arc::new(RegistryRaftHandler {
             registry: Arc::clone(&registry),
@@ -824,18 +890,14 @@ mod tests {
             .expect("leader");
 
         let resp = leader
-            .client_write(RaftAppRequest {
-                group: GroupId::Cluster,
-                body: RaftBody::Noop,
-            })
+            .client_write(noop_app_request())
             .await
             .expect("client_write over live TCP");
         let committed = resp.log_id.index();
         assert!(committed >= 1);
 
         for (_, _, raft, _) in &nodes {
-            raft.wait(Some(Duration::from_secs(15))
-                )
+            raft.wait(Some(Duration::from_secs(15)))
                 .metrics(
                     |m| {
                         m.last_applied
@@ -888,10 +950,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let dial = format!("{}:{}", addr.ip(), addr.port());
         let id = Uuid::now_v7();
-        let raft =
-            start_raft_peered_with_secret(id, Arc::clone(&registry), Arc::clone(&secret), None)
-                .await
-                .expect("raft");
+        let raft = start_raft_peered_with_secret(
+            id,
+            Arc::clone(&registry),
+            Arc::clone(&secret),
+            None,
+            None,
+        )
+        .await
+        .expect("raft");
         registry.register(id, raft.clone());
         let handler = Arc::new(GatedRaftHandler {
             inner: RegistryRaftHandler {
@@ -935,9 +1002,8 @@ mod tests {
                             };
                             match h.handle_raft(kind, &frame.payload).await {
                                 Ok(body) => {
-                                    let _ = stream
-                                        .write_all(&encode_frame(reg::MSG_ACK, &body))
-                                        .await;
+                                    let _ =
+                                        stream.write_all(&encode_frame(reg::MSG_ACK, &body)).await;
                                 }
                                 Err(_) => break, // drop conn on blackhole/error
                             }
@@ -999,10 +1065,7 @@ mod tests {
 
         let leader = nodes[leader_idx].2.clone();
         let resp = leader
-            .client_write(RaftAppRequest {
-                group: GroupId::Cluster,
-                body: RaftBody::Noop,
-            })
+            .client_write(noop_app_request())
             .await
             .expect("majority write during follower blackhole");
         let committed = resp.log_id.index();
@@ -1039,23 +1102,21 @@ mod tests {
             .await
             .expect("raft");
         registry.register(id, raft.clone());
-        bootstrap_single_voter(&raft, id).await.expect("leader");
+        bootstrap_single_voter(&raft, id, "inproc://local")
+            .await
+            .expect("leader");
 
         let meta = openraft::SnapshotMeta {
             last_log_id: raft.metrics().borrow_watched().last_applied,
             last_membership: Default::default(),
         };
         let body = SnapshotWireBody {
-            vote: openraft::Vote::new(
-                raft.metrics().borrow_watched().current_term,
-                id,
-            ),
+            vote: openraft::Vote::new(raft.metrics().borrow_watched().current_term, id),
             meta,
             data: b"snap-bytes".to_vec(),
         };
         let framed = encode_snapshot_wire(&body).expect("encode");
-        let (kind, payload) =
-            spacestorage_internode::decode_raft_frame(&framed).expect("frame");
+        let (kind, payload) = spacestorage_internode::decode_raft_frame(&framed).expect("frame");
         assert_eq!(kind, RaftRpcKind::Snapshot);
         let out = dispatch_peer_rpc(&registry, id, kind, &payload)
             .await
@@ -1103,10 +1164,7 @@ mod tests {
 
         let leader = nodes[leader_idx].2.clone();
         let resp = leader
-            .client_write(RaftAppRequest {
-                group: GroupId::Cluster,
-                body: RaftBody::Noop,
-            })
+            .client_write(noop_app_request())
             .await
             .expect("majority write during partition");
         assert!(resp.log_id.index() >= 1);

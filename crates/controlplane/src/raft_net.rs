@@ -78,13 +78,14 @@ impl InProcessRaftNet {
     }
 
     pub fn send(&self, from: Uuid, to: Uuid, rpc: RaftRpc) {
-        self.mailboxes.lock().entry(to).or_default().push((from, rpc));
+        self.mailboxes
+            .lock()
+            .entry(to)
+            .or_default()
+            .push((from, rpc));
     }
 
     pub fn drain(&self, node: Uuid) -> Vec<(Uuid, RaftRpc)> {
-        self.mailboxes
-            .lock()
-            .remove(&node)
-            .unwrap_or_default()
+        self.mailboxes.lock().remove(&node).unwrap_or_default()
     }
 }

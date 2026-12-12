@@ -3,7 +3,7 @@
 use crate::definition::{ContainerDefinition, StorageModeChoice};
 use crate::descriptor::{ProductVersion, TypeDescriptor};
 use crate::error::TypeError;
-use crate::ident::{ContainerId, ContainerName, NamespaceName, new_container_id};
+use crate::ident::{ContainerId, ContainerName, NamespaceName, container_id_for};
 use crate::schema::ContainerSchema;
 use crate::validate::{validate_definition, validate_schema_alter};
 use crate::{Container, L3Model};
@@ -213,8 +213,7 @@ pub type DurablePutHook =
     Arc<dyn Fn(ContainerId, StorageModeChoice, &str, &[u8]) -> Result<(), String> + Send + Sync>;
 
 /// Sync hook invoked before an in-memory delete for durable modes (`026`).
-pub type DurableDeleteHook =
-    Arc<dyn Fn(ContainerId, &str) -> Result<(), String> + Send + Sync>;
+pub type DurableDeleteHook = Arc<dyn Fn(ContainerId, &str) -> Result<(), String> + Send + Sync>;
 
 /// Sync hook invoked after container create for Persistent/Hybrid (definitions persist).
 pub type DurableCreateHook = Arc<
@@ -339,7 +338,9 @@ impl ContainerCatalog {
         if self.containers.contains_key(&key) {
             return Err(TypeError::AlreadyExists);
         }
-        let id = new_container_id();
+        // Same (namespace, name) → same id on every node so replication and
+        // quorum reads agree without a prior Raft container create.
+        let id = container_id_for(&ns, &n);
         let c = Container {
             id,
             name: ContainerName::new(n.clone()),
@@ -350,7 +351,8 @@ impl ContainerCatalog {
             mode: def.mode,
             encryption: def.encryption.clone(),
         };
-        self.rows.insert(id, HashMap::new());
+        // Preserve rows a peer already applied under this id before local create.
+        self.rows.entry(id).or_default();
         self.containers.insert(key, c);
         if !matches!(def.mode, StorageModeChoice::Memory) {
             if let Some(hook) = &self.durable_create {
@@ -567,6 +569,23 @@ impl ContainerCatalog {
         let map = self.rows.get_mut(&id).ok_or(TypeError::NotFound)?;
         map.insert(key.into(), value);
         Ok(())
+    }
+
+    /// Install a row that a replication apply already fsynced. Does not run the
+    /// durable hook (that hook must not dial peers, and the WAL append already
+    /// happened on the blocking pool). Creates the row map when a peer applied
+    /// before this node created the container metadata.
+    pub fn put_applied(&mut self, id: ContainerId, key: &str, value: Vec<u8>) -> bool {
+        self.rows.entry(id).or_default().insert(key.into(), value);
+        true
+    }
+
+    /// Remove a row after a replicated tombstone has been fsynced.
+    pub fn delete_applied(&mut self, id: ContainerId, key: &str) -> bool {
+        let Some(map) = self.rows.get_mut(&id) else {
+            return false;
+        };
+        map.remove(key).is_some()
     }
 
     pub fn get(&self, id: ContainerId, key: &str) -> Result<Option<&[u8]>, TypeError> {
@@ -927,9 +946,10 @@ mod tests {
     }
 
     #[test]
-    fn container_ids_are_uuid_v7() {
-        let mut c = ContainerCatalog::new();
-        let id = c
+    fn named_container_ids_are_stable_uuid_v5() {
+        let mut a = ContainerCatalog::new();
+        let mut b = ContainerCatalog::new();
+        let id_a = a
             .create(
                 "ns",
                 "kv",
@@ -939,8 +959,20 @@ mod tests {
                 StorageModeChoice::Persistent,
             )
             .unwrap();
-        assert_eq!(id.get_version_num(), 7);
-        assert_ne!(id, Uuid::nil());
+        let id_b = b
+            .create(
+                "ns",
+                "kv",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        assert_eq!(id_a.get_version_num(), 5);
+        assert_eq!(id_a, id_b);
+        assert_eq!(id_a, container_id_for("ns", "kv"));
+        assert_ne!(id_a, Uuid::nil());
     }
 
     #[test]

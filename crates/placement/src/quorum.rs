@@ -56,15 +56,11 @@ mod tests {
 
     #[test]
     fn defaults_and_arithmetic() {
-        assert_eq!(
-            product_defaults(1),
-            (QuorumLevel::One, QuorumLevel::One)
-        );
-        assert_eq!(
-            product_defaults(3),
-            (QuorumLevel::Two, QuorumLevel::One)
-        );
+        assert_eq!(product_defaults(1), (QuorumLevel::One, QuorumLevel::One));
+        assert_eq!(product_defaults(3), (QuorumLevel::Two, QuorumLevel::One));
         assert_eq!(QuorumLevel::Quorum.required_acks(3), 2);
         assert_eq!(QuorumLevel::Two.required_acks(3), 2);
+        assert_eq!(QuorumLevel::Two.required_acks(5), 2);
+        assert_eq!(product_defaults(5).0, QuorumLevel::Two);
     }
 }

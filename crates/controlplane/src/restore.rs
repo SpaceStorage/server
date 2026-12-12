@@ -23,7 +23,8 @@ impl RestorePlan {
             let ns_root_c = ns_root.clone();
             let ids = tokio::task::spawn_blocking(move || -> Result<Vec<Uuid>> {
                 let mut out = Vec::new();
-                let rd = std::fs::read_dir(&ns_root_c).map_err(|e| ControlPlaneError::Io(e.to_string()))?;
+                let rd = std::fs::read_dir(&ns_root_c)
+                    .map_err(|e| ControlPlaneError::Io(e.to_string()))?;
                 for e in rd.flatten() {
                     if let Ok(name) = e.file_name().into_string() {
                         if let Ok(id) = Uuid::parse_str(&name) {

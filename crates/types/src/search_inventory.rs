@@ -86,7 +86,13 @@ mod tests {
         assert_eq!(search.introduced_in, ProductVersion::COMPLETE_PRODUCT);
         assert_eq!(
             search.operations,
-            vec!["search", "mget", "bulk", "update_by_query", "delete_by_query"]
+            vec![
+                "search",
+                "mget",
+                "bulk",
+                "update_by_query",
+                "delete_by_query"
+            ]
         );
         assert_eq!(search.canonical_version, 1);
 
@@ -107,7 +113,11 @@ mod tests {
         let first = TypeCatalog::first_binary();
         assert!(first.get("search_index").is_none());
         assert!(first.get("document_index").is_none());
-        assert!(TypeCatalog::complete_product_base().get("search_index").is_none());
+        assert!(
+            TypeCatalog::complete_product_base()
+                .get("search_index")
+                .is_none()
+        );
     }
 
     /// T008: the registry contains exactly the two search descriptors.

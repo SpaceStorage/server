@@ -5,9 +5,9 @@
 //! with consumer offsets, independent of Kafka ingest (09).
 
 use crate::error::TypeError;
-use crate::ident::{new_container_id, ContainerId};
+use crate::ident::{ContainerId, new_container_id};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +112,34 @@ impl CdcCatalog {
         Ok(id)
     }
 
+    pub fn insert(&mut self, stream: CdcStream) -> Result<ContainerId, TypeError> {
+        let key = (stream.namespace.clone(), stream.name.clone());
+        if self.streams.contains_key(&key) {
+            return Err(TypeError::AlreadyExists);
+        }
+        let id = stream.id;
+        self.streams.insert(key, stream);
+        Ok(id)
+    }
+
+    /// Snapshot membership. An existing stream keeps its events and offsets.
+    pub fn sync_rows(&mut self, rows: Vec<CdcSyncRow>) {
+        let live: HashSet<(String, String)> = rows
+            .iter()
+            .map(|row| (row.namespace.clone(), row.name.clone()))
+            .collect();
+        self.streams.retain(|key, _| live.contains(key));
+        for row in rows {
+            let key = (row.namespace.clone(), row.name.clone());
+            if self.streams.contains_key(&key) {
+                continue;
+            }
+            let mut stream = CdcStream::new(row.namespace, row.name, row.source_container);
+            stream.id = row.id;
+            self.streams.insert(key, stream);
+        }
+    }
+
     pub fn get_mut(&mut self, namespace: &str, name: &str) -> Result<&mut CdcStream, TypeError> {
         self.streams
             .get_mut(&(namespace.into(), name.into()))
@@ -139,6 +167,15 @@ impl CdcCatalog {
         out.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         out
     }
+}
+
+/// CDC stream catalog row replicated on the cluster log.
+#[derive(Debug, Clone)]
+pub struct CdcSyncRow {
+    pub id: ContainerId,
+    pub namespace: String,
+    pub name: String,
+    pub source_container: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

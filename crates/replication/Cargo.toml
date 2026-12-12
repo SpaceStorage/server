@@ -15,7 +15,11 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
 async-trait = { workspace = true }
+uuid = { workspace = true }
 spacestorage-internode = { path = "../internode" }
+spacestorage-clocks = { path = "../clocks" }
+spacestorage-placement = { path = "../placement" }
+spacestorage-types = { path = "../types" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

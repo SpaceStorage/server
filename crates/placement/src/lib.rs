@@ -9,19 +9,20 @@ pub mod replica;
 pub mod stamp;
 pub mod topology;
 
-pub use cluster_store::{apply_placement_event, PlacementEvent};
+pub use cluster_store::{PlacementEvent, apply_placement_event};
 pub use error::PlacementError;
 pub use fanout::{
-    fanout_read, fanout_write, in_source_domain, FanoutAck, FanoutRead, FanoutReadOutcome,
-    FanoutReplica, FanoutWrite, FanoutWriteOutcome,
+    FanoutAck, FanoutRead, FanoutReadOutcome, FanoutReplica, FanoutWrite, FanoutWriteOutcome,
+    fanout_read, fanout_write, in_source_domain,
 };
 pub use planner::{
-    finest_ladder_key, plan_replicas, refuse_fixed_sharding_key_change, resolve_anti_affinity_keys,
-    PlanRequest, PlacementPlan,
+    PlacementPlan, PlanRequest, finest_ladder_key, plan_replicas, refuse_fixed_sharding_key_change,
+    resolve_anti_affinity_keys,
 };
-pub use quorum::{product_defaults, QuorumLevel};
+pub use quorum::{QuorumLevel, product_defaults};
 pub use replica::{
     DescribeSnapshot, Replica, ReplicaDescribe, ReplicaHealth, ReplicaLag, ReplicaSet,
+    propose_replica_set_change,
 };
 pub use stamp::VersionStamp;
 pub use topology::{TopologyLadder, TopologyView};
@@ -163,7 +164,13 @@ mod tests {
             },
         ];
         let lookup = |_r: &str, _d: &str| 100u64;
-        assert!(!write_quorum_satisfied(Quorum::One, &acks, "lab", &lookup, 2));
+        assert!(!write_quorum_satisfied(
+            Quorum::One,
+            &acks,
+            "lab",
+            &lookup,
+            2
+        ));
         assert_eq!(count_durable_acks(&acks, "lab"), 0);
     }
 
@@ -179,8 +186,20 @@ mod tests {
         }];
         let lagging = |_r: &str, _d: &str| 5u64;
         let caught_up = |_r: &str, _d: &str| 10u64;
-        assert!(!write_quorum_satisfied(Quorum::One, &acks, "lab", &lagging, 1));
-        assert!(write_quorum_satisfied(Quorum::One, &acks, "lab", &caught_up, 1));
+        assert!(!write_quorum_satisfied(
+            Quorum::One,
+            &acks,
+            "lab",
+            &lagging,
+            1
+        ));
+        assert!(write_quorum_satisfied(
+            Quorum::One,
+            &acks,
+            "lab",
+            &caught_up,
+            1
+        ));
     }
 
     #[test]
@@ -220,8 +239,20 @@ mod tests {
         ];
         assert_eq!(count_durable_acks(&acks, "lab"), 1);
         let lookup = |_r: &str, _d: &str| 100u64;
-        assert!(write_quorum_satisfied(Quorum::One, &acks, "lab", &lookup, 2));
-        assert!(!write_quorum_satisfied(Quorum::Two, &acks, "lab", &lookup, 2));
+        assert!(write_quorum_satisfied(
+            Quorum::One,
+            &acks,
+            "lab",
+            &lookup,
+            2
+        ));
+        assert!(!write_quorum_satisfied(
+            Quorum::Two,
+            &acks,
+            "lab",
+            &lookup,
+            2
+        ));
     }
 
     #[test]

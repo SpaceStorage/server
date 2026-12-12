@@ -132,7 +132,10 @@ pub fn parse_records(data: &[u8], start: usize) -> Result<(Vec<WalRecord>, u64),
                 torn += 1;
                 break;
             }
-            return Err(StorageError::WalCorrupt(format!("crc mismatch at offset {}", i - 4)));
+            return Err(StorageError::WalCorrupt(format!(
+                "crc mismatch at offset {}",
+                i - 4
+            )));
         }
         if body.len() < 2 + 1 + 8 + 16 + 8 + 4 {
             torn += 1;
@@ -146,9 +149,8 @@ pub fn parse_records(data: &[u8], start: usize) -> Result<(Vec<WalRecord>, u64),
                 path: format!("record format_major={fmt}"),
             });
         }
-        let ty = WalRecordType::from_u8(body[b]).ok_or_else(|| {
-            StorageError::WalCorrupt(format!("bad type {}", body[b]))
-        })?;
+        let ty = WalRecordType::from_u8(body[b])
+            .ok_or_else(|| StorageError::WalCorrupt(format!("bad type {}", body[b])))?;
         b += 1;
         let lsn = u64::from_le_bytes(body[b..b + 8].try_into().unwrap());
         b += 8;
@@ -196,8 +198,8 @@ pub fn maybe_encrypt_payload(
         None => Ok(plaintext.to_vec()),
         Some(k) => {
             use aes_gcm::{
-                aead::{Aead, KeyInit},
                 Aes256Gcm, Nonce,
+                aead::{Aead, KeyInit},
             };
             use rand::RngCore;
             let cipher = Aes256Gcm::new_from_slice(k)
@@ -232,8 +234,8 @@ pub fn maybe_decrypt_payload(
         None => Ok(payload.to_vec()),
         Some(k) => {
             use aes_gcm::{
-                aead::{Aead, KeyInit},
                 Aes256Gcm, Nonce,
+                aead::{Aead, KeyInit},
             };
             if payload.len() < 12 {
                 return Err(StorageError::WalCorrupt("short aead ciphertext".into()));

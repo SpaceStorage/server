@@ -157,10 +157,7 @@ impl ContentStore {
         if matches!(self.mode(container_id), StorageMode::Memory) {
             return HashMap::new();
         }
-        self.rows
-            .get(&container_id)
-            .cloned()
-            .unwrap_or_default()
+        self.rows.get(&container_id).cloned().unwrap_or_default()
     }
 
     /// Replace durable rows for a container (used by restore-fill).

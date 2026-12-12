@@ -26,7 +26,9 @@ impl Uint256 {
     pub const ONE: Self = Self {
         limbs: [1, 0, 0, 0],
     };
-    pub const MAX: Self = Self { limbs: [u64::MAX; 4] };
+    pub const MAX: Self = Self {
+        limbs: [u64::MAX; 4],
+    };
 
     pub const fn from_u64(value: u64) -> Self {
         Self {
@@ -274,7 +276,12 @@ impl std::ops::Not for Uint256 {
 
     fn not(self) -> Self {
         Self {
-            limbs: [!self.limbs[0], !self.limbs[1], !self.limbs[2], !self.limbs[3]],
+            limbs: [
+                !self.limbs[0],
+                !self.limbs[1],
+                !self.limbs[2],
+                !self.limbs[3],
+            ],
         }
     }
 }
@@ -319,9 +326,7 @@ impl Int256 {
     pub const ZERO: Self = Self {
         bits: Uint256::ZERO,
     };
-    pub const ONE: Self = Self {
-        bits: Uint256::ONE,
-    };
+    pub const ONE: Self = Self { bits: Uint256::ONE };
     pub const MAX: Self = Self {
         bits: Uint256 {
             limbs: [u64::MAX, u64::MAX, u64::MAX, 0x7fff_ffff_ffff_ffff],
@@ -336,7 +341,12 @@ impl Int256 {
     pub const fn from_i64(value: i64) -> Self {
         Self {
             bits: Uint256 {
-                limbs: [value as u64, if value < 0 { u64::MAX } else { 0 }, if value < 0 { u64::MAX } else { 0 }, if value < 0 { u64::MAX } else { 0 }],
+                limbs: [
+                    value as u64,
+                    if value < 0 { u64::MAX } else { 0 },
+                    if value < 0 { u64::MAX } else { 0 },
+                    if value < 0 { u64::MAX } else { 0 },
+                ],
             },
         }
     }
@@ -435,9 +445,7 @@ impl Int256 {
             return None;
         }
         let negative = self.is_negative() != rhs.is_negative();
-        let (quotient, _) = self
-            .unsigned_abs()
-            .checked_div_rem(rhs.unsigned_abs())?;
+        let (quotient, _) = self.unsigned_abs().checked_div_rem(rhs.unsigned_abs())?;
         if negative {
             Some(Self {
                 bits: quotient.wrapping_neg(),
@@ -455,9 +463,7 @@ impl Int256 {
         if self == Self::MIN && rhs == Self::from_i64(-1) {
             return Some(Self::ZERO);
         }
-        let (_, remainder) = self
-            .unsigned_abs()
-            .checked_div_rem(rhs.unsigned_abs())?;
+        let (_, remainder) = self.unsigned_abs().checked_div_rem(rhs.unsigned_abs())?;
         if self.is_negative() {
             Some(Self {
                 bits: remainder.wrapping_neg(),
@@ -561,7 +567,10 @@ mod tests {
     #[test]
     fn unsigned_round_trips_decimal_text_at_the_edges() {
         assert_eq!(Uint256::ZERO.to_string(), "0");
-        assert_eq!(Uint256::MAX.to_string(), "115792089237316195423570985008687907853269984665640564039457584007913129639935");
+        assert_eq!(
+            Uint256::MAX.to_string(),
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        );
         assert_eq!(
             Uint256::from_decimal_str(
                 "115792089237316195423570985008687907853269984665640564039457584007913129639935"
@@ -591,17 +600,25 @@ mod tests {
             "UInt256 underflow is named overflow"
         );
         assert_eq!(Uint256::MAX.checked_mul(Uint256::from_u64(2)), None);
-        let big = Uint256::from_u128(u128::MAX).checked_mul(Uint256::from_u128(u128::MAX)).unwrap_or(Uint256::ZERO);
+        let big = Uint256::from_u128(u128::MAX)
+            .checked_mul(Uint256::from_u128(u128::MAX))
+            .unwrap_or(Uint256::ZERO);
         let big = big.checked_add(Uint256::ONE).unwrap_or(big);
         let _ = big;
-        let big = Uint256::MAX.checked_div_rem(Uint256::from_u64(3)).unwrap().0;
+        let big = Uint256::MAX
+            .checked_div_rem(Uint256::from_u64(3))
+            .unwrap()
+            .0;
         assert_eq!(big.checked_mul(Uint256::from_u64(4)), None);
         assert_eq!(big.checked_mul(big), None);
         assert_eq!(
             Uint256::from_u64(1_000_000).checked_mul(Uint256::from_u64(1_000_000)),
             Some(Uint256::from_u64(1_000_000_000_000))
         );
-        assert_eq!(Uint256::from_u64(7).checked_div_rem(Uint256::from_u64(2)), Some((Uint256::from_u64(3), Uint256::from_u64(1))));
+        assert_eq!(
+            Uint256::from_u64(7).checked_div_rem(Uint256::from_u64(2)),
+            Some((Uint256::from_u64(3), Uint256::from_u64(1)))
+        );
         assert_eq!(Uint256::from_u64(7).checked_div_rem(Uint256::ZERO), None);
     }
 
@@ -615,17 +632,35 @@ mod tests {
 
     #[test]
     fn signed_round_trips_and_overflow_is_named() {
-        assert_eq!(Int256::MIN.to_string(), "-57896044618658097711785492504343953926634992332820282019728792003956564819968");
-        assert_eq!(Int256::MAX.to_string(), "57896044618658097711785492504343953926634992332820282019728792003956564819967");
+        assert_eq!(
+            Int256::MIN.to_string(),
+            "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+        );
+        assert_eq!(
+            Int256::MAX.to_string(),
+            "57896044618658097711785492504343953926634992332820282019728792003956564819967"
+        );
         assert_eq!(Int256::from_i128(i128::MIN).to_i128(), Some(i128::MIN));
         assert_eq!(Int256::from_i128(-42).to_string(), "-42");
         assert_eq!(Int256::MIN.checked_neg(), None);
         assert_eq!(Int256::MAX.checked_add(Int256::ONE), None);
         assert_eq!(Int256::MIN.checked_sub(Int256::ONE), None);
-        assert_eq!(Int256::from_i64(6).checked_mul(Int256::from_i64(7)), Some(Int256::from_i64(42)));
-        assert_eq!(Int256::from_i64(-6).checked_mul(Int256::from_i64(7)), Some(Int256::from_i64(-42)));
-        assert_eq!(Int256::from_i64(-7).checked_div(Int256::from_i64(2)), Some(Int256::from_i64(-3)));
-        assert_eq!(Int256::from_i64(-7).checked_rem(Int256::from_i64(2)), Some(Int256::from_i64(-1)));
+        assert_eq!(
+            Int256::from_i64(6).checked_mul(Int256::from_i64(7)),
+            Some(Int256::from_i64(42))
+        );
+        assert_eq!(
+            Int256::from_i64(-6).checked_mul(Int256::from_i64(7)),
+            Some(Int256::from_i64(-42))
+        );
+        assert_eq!(
+            Int256::from_i64(-7).checked_div(Int256::from_i64(2)),
+            Some(Int256::from_i64(-3))
+        );
+        assert_eq!(
+            Int256::from_i64(-7).checked_rem(Int256::from_i64(2)),
+            Some(Int256::from_i64(-1))
+        );
         assert_eq!(Int256::from_i64(1).checked_div(Int256::ZERO), None);
     }
 

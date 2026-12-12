@@ -10,19 +10,19 @@
 
 use std::sync::Arc;
 
-use spacestorage_query::distributed::{
-    distributed_ddl_refusal, expand_replication_path, replication_refusal, ClusterReplica,
-    ClusterShard, ClusterTopology, DistributedDdlShardUpdate, DistributedDdlTaskView,
-    ReplicaPartUpdate, ReplicaStatus, ReplicationDeclaration, ReplicationGroupMember,
-    ReplicationGroupView, ReplicationTarget, TopologySource, unknown_cluster,
-};
 use spacestorage_query::ExecError;
+use spacestorage_query::distributed::{
+    ClusterReplica, ClusterShard, ClusterTopology, DistributedDdlShardUpdate,
+    DistributedDdlTaskView, ReplicaPartUpdate, ReplicaStatus, ReplicationDeclaration,
+    ReplicationGroupMember, ReplicationGroupView, ReplicationTarget, TopologySource,
+    distributed_ddl_refusal, expand_replication_path, replication_refusal, unknown_cluster,
+};
 
+use crate::ControlPlane;
 use crate::cluster::{
     ClusterState, ClusterTopologyRecord, MemberStatus, ReplicationGroupMemberRecord,
     ReplicationGroupRecord,
 };
-use crate::ControlPlane;
 
 /// A live topology source over one control-plane handle. The handle may be
 /// shared by in-process nodes (the conformance harness), exactly like the
@@ -41,7 +41,11 @@ impl ControlPlaneTopology {
         &self.control
     }
 
-    fn resolve(&self, record: &ClusterTopologyRecord, members: &std::collections::BTreeMap<uuid::Uuid, crate::cluster::MemberRecord>) -> ClusterTopology {
+    fn resolve(
+        &self,
+        record: &ClusterTopologyRecord,
+        members: &std::collections::BTreeMap<uuid::Uuid, crate::cluster::MemberRecord>,
+    ) -> ClusterTopology {
         ClusterTopology {
             cluster: record.cluster.clone(),
             shards: record
@@ -54,13 +58,13 @@ impl ControlPlaneTopology {
                         .replicas
                         .iter()
                         .map(|replica| {
-                            let status = match members.get(&replica.node_id).map(|member| &member.status)
-                            {
-                                Some(MemberStatus::Ready) => ReplicaStatus::Ready,
-                                Some(MemberStatus::Draining) => ReplicaStatus::Draining,
-                                Some(MemberStatus::Dead) => ReplicaStatus::Dead,
-                                Some(MemberStatus::Joining) | None => ReplicaStatus::Unknown,
-                            };
+                            let status =
+                                match members.get(&replica.node_id).map(|member| &member.status) {
+                                    Some(MemberStatus::Ready) => ReplicaStatus::Ready,
+                                    Some(MemberStatus::Draining) => ReplicaStatus::Draining,
+                                    Some(MemberStatus::Dead) => ReplicaStatus::Dead,
+                                    Some(MemberStatus::Joining) | None => ReplicaStatus::Unknown,
+                                };
                             ClusterReplica {
                                 node_id: replica.node_id,
                                 node_name: replica.node_name.clone(),
@@ -164,10 +168,7 @@ impl TopologySource for ControlPlaneTopology {
         Ok(())
     }
 
-    async fn publish_replica_parts(
-        &self,
-        update: ReplicaPartUpdate,
-    ) -> Result<(), ExecError> {
+    async fn publish_replica_parts(&self, update: ReplicaPartUpdate) -> Result<(), ExecError> {
         self.control
             .publish_replica_parts(
                 &update.group,
@@ -290,10 +291,7 @@ fn resolve_replication(
 
     let mut members: Vec<ReplicationGroupMemberRecord> = Vec::new();
     if let Some(existing) = state.replication_groups.get(&group) {
-        if existing.path != path
-            || existing.database != database
-            || existing.table != table
-        {
+        if existing.path != path || existing.database != database || existing.table != table {
             return Err(replication_refusal(
                 "replication_path_conflict",
                 format!(
@@ -303,13 +301,14 @@ fn resolve_replication(
             ));
         }
         members = existing.members.clone();
-        if let Some(previous) = members.iter().find(|candidate| candidate.replica == replica) {
+        if let Some(previous) = members
+            .iter()
+            .find(|candidate| candidate.replica == replica)
+        {
             if previous.node_id != member.node_id {
                 return Err(replication_refusal(
                     "replica_conflict",
-                    format!(
-                        "replica {replica} is already bound to another node in group {group}"
-                    ),
+                    format!("replica {replica} is already bound to another node in group {group}"),
                 ));
             }
         }
@@ -383,7 +382,11 @@ pub fn replication_groups(state: &ClusterState) -> Vec<ReplicationGroupView> {
                     replica: member.replica.clone(),
                     node_id: member.node_id,
                     shard: member.shard,
-                    status: match state.members.get(&member.node_id).map(|record| &record.status) {
+                    status: match state
+                        .members
+                        .get(&member.node_id)
+                        .map(|record| &record.status)
+                    {
                         Some(MemberStatus::Ready) => ReplicaStatus::Ready,
                         Some(MemberStatus::Draining) => ReplicaStatus::Draining,
                         Some(MemberStatus::Dead) => ReplicaStatus::Dead,
@@ -410,9 +413,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let self_id = Uuid::now_v7();
         let cp = Arc::new(
-            ControlPlane::bootstrap(dir.path(), self_id, "n0", Uuid::now_v7(), "lab")
-                .await
-                .unwrap(),
+            ControlPlane::bootstrap(
+                dir.path(),
+                self_id,
+                "n0",
+                Uuid::now_v7(),
+                "lab",
+                std::sync::Arc::new(Vec::new()),
+                "inproc://local",
+            )
+            .await
+            .unwrap(),
         );
         let peer = Uuid::now_v7();
         cp.append_cluster(ClusterOp::AdmitMember {

@@ -1,3 +1,11 @@
+## 2026-12-12 — specs/028-operational-cluster
+
+- Three-process proof of an N-node cluster: Raft metadata over `PeerNetwork` with odd-sized `SetVoters`, admit≠voter, openraft log reload after `SIGKILL`.
+- Leaderless durable quorum for catalog Redis writes: `ReplicationPut`/`Delete` through DriveWal on the blocking pool, write `TWO` / read `ONE` (session `CONFIG SET read_quorum quorum`), HLC apply, lost-ack miss, torn VersionLog tail skip, QUORUM repair without a new stamp.
+- Stable named container ids (`container_id_for` UUID v5) so replicas agree without a prior Raft container create.
+- CLI later surfaces call the node (`later_client`); L0/legal/CDC/composition catalogs on `GroupId::Cluster`; admin sessions are HMAC `ss1.` bearers over the shared master key and validate on a survivor.
+- Process gates: `cargo test -p spacestoraged --test operational_cluster_raft --test operational_cluster_data --test operational_cluster_cli`.
+
 ## 2026-12-12 — specs/027-namespace-tenant-admin
 
 - Namespace-scoped tenant administration on the existing admin console: live `EffectiveGrant` from `014` session + `007` `RoleBinding` verbs (not implicit map/browse/metrics from `namespace_scopes`).

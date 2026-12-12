@@ -55,8 +55,7 @@ pub fn resolve_anti_affinity_keys(
         None => Err(PlacementError::PlacementUnsatisfiable {
             container: String::new(),
             constraint: "anti_affinity_default".into(),
-            hint: "RF≥2 requires topology_ladder to default anti-affinity to finest key"
-                .into(),
+            hint: "RF≥2 requires topology_ladder to default anti-affinity to finest key".into(),
         }),
     }
 }
@@ -77,9 +76,7 @@ pub fn plan_replicas(req: &PlanRequest) -> Result<PlacementPlan, PlacementError>
     ) {
         Ok(k) => k,
         Err(PlacementError::PlacementUnsatisfiable {
-            constraint,
-            hint,
-            ..
+            constraint, hint, ..
         }) => {
             return Err(PlacementError::PlacementUnsatisfiable {
                 container: req.container.clone(),
@@ -161,10 +158,7 @@ mod tests {
     fn node_rack_az(name: &str, rack: &str, az: &str) -> NodeTopo {
         NodeTopo {
             name: name.into(),
-            labels: BTreeMap::from([
-                ("rack".into(), rack.into()),
-                ("az".into(), az.into()),
-            ]),
+            labels: BTreeMap::from([("rack".into(), rack.into()), ("az".into(), az.into())]),
             quorum_domain: "lab".into(),
             no_tenant_data: false,
         }
@@ -249,10 +243,7 @@ mod tests {
             replication_factor: 2,
             anti_affinity_keys: vec![],
             topology_ladder: vec!["rack".into(), "az".into()],
-            candidates: vec![
-                node_rack_az("n1", "r1", "a"),
-                node_rack_az("n2", "r1", "b"),
-            ],
+            candidates: vec![node_rack_az("n1", "r1", "a"), node_rack_az("n2", "r1", "b")],
         })
         .unwrap_err();
         assert!(matches!(err, PlacementError::PlacementUnsatisfiable { .. }));
@@ -262,10 +253,7 @@ mod tests {
             replication_factor: 2,
             anti_affinity_keys: vec![],
             topology_ladder: vec!["rack".into(), "az".into()],
-            candidates: vec![
-                node_rack_az("n1", "r1", "a"),
-                node_rack_az("n2", "r2", "a"),
-            ],
+            candidates: vec![node_rack_az("n1", "r1", "a"), node_rack_az("n2", "r2", "a")],
         })
         .unwrap();
         assert_eq!(plan.anti_affinity_keys, vec!["rack"]);

@@ -4,7 +4,7 @@ use crate::checkpoint::stub_checkpoint;
 use crate::content::{ContentStore, UnavailableReason};
 use crate::error::StorageError;
 use crate::mode::StorageMode;
-use crate::wal::{maybe_decrypt_payload, wal_payload_aad, WalRecord, WalRecordType};
+use crate::wal::{WalRecord, WalRecordType, maybe_decrypt_payload, wal_payload_aad};
 use crate::{StorageEngine, WalMetrics};
 use spacestorage_crypto::KeyAuthority;
 use std::collections::HashMap;
@@ -70,9 +70,7 @@ pub async fn resolve_wal_data_keys(
 
 /// Load container definitions from `{data_dir}/catalog/definitions.jsonl` when present.
 /// Each line: `{"id":"<uuid>","mode":"persistent"|"memory"|"hybrid"[,"key_ref":"..."]}`.
-pub async fn restore_catalog(
-    data_dir: Option<&Path>,
-) -> Result<Vec<CatalogEntry>, StorageError> {
+pub async fn restore_catalog(data_dir: Option<&Path>) -> Result<Vec<CatalogEntry>, StorageError> {
     let Some(dir) = data_dir else {
         return Ok(Vec::new());
     };
@@ -227,7 +225,9 @@ pub async fn restore_before_ready(
             Ok(r) => r,
             Err(StorageError::WalCorrupt(_)) => {
                 // Quarantine already attempted inside replay; mark degraded and continue.
-                engine.mark_corrupt(&d.drive_id, "wal mid-log corrupt").await;
+                engine
+                    .mark_corrupt(&d.drive_id, "wal mid-log corrupt")
+                    .await;
                 continue;
             }
             Err(e) => return Err(e),
@@ -242,6 +242,7 @@ pub async fn restore_before_ready(
                 skipped_unavailable += 1;
                 continue;
             }
+            engine.observe_wal_stamp(rec.stamp);
             if apply_record(&mut content, &d.drive_id, &rec, keys) {
                 applied += 1;
             } else if content.is_unavailable(rec.container_id) {
@@ -256,12 +257,14 @@ pub async fn restore_before_ready(
     }
 
     let duration = start.elapsed();
-    metrics
-        .wal_recovery_duration_ns
-        .fetch_add(duration.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    metrics
-        .recovery_duration_ns
-        .fetch_add(duration.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    metrics.wal_recovery_duration_ns.fetch_add(
+        duration.as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    metrics.recovery_duration_ns.fetch_add(
+        duration.as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     metrics
         .recovery_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -291,9 +294,9 @@ pub async fn restore_engine_before_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wal::{SyncMode, WalRecordType};
     use crate::WalMetrics;
     use crate::content::UnavailableReason;
+    use crate::wal::{SyncMode, WalRecordType};
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -354,10 +357,15 @@ mod tests {
                 key_ref: None,
             },
         ];
-        let report =
-            restore_before_ready(&engine, &catalog, &HashMap::new(), &metrics, &WalDataKeys::new())
-                .await
-                .unwrap();
+        let report = restore_before_ready(
+            &engine,
+            &catalog,
+            &HashMap::new(),
+            &metrics,
+            &WalDataKeys::new(),
+        )
+        .await
+        .unwrap();
         assert!(report.applied >= 2);
         assert!(report.memory_cleared);
         let content = engine.content.read().await;
@@ -443,10 +451,9 @@ mod tests {
         // Encrypted + unresolved key.
         let mut keys = WalDataKeys::new();
         keys.insert(cid, None);
-        let report =
-            restore_before_ready(&engine, &catalog, &HashMap::new(), &metrics, &keys)
-                .await
-                .unwrap();
+        let report = restore_before_ready(&engine, &catalog, &HashMap::new(), &metrics, &keys)
+            .await
+            .unwrap();
         assert_eq!(report.applied, 0);
         assert!(report.skipped_unavailable >= 1);
         let content = engine.content.read().await;

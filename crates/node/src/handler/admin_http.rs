@@ -18,30 +18,29 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tracing::debug;
 
+use super::Handler;
 use super::effective_grant::{
-    effective_grant_for_caller, grant_namespace_scoped, load_session_grant, ui_principal_from_grant,
-    ui_session_grant,
+    effective_grant_for_caller, grant_namespace_scoped, load_session_grant,
+    ui_principal_from_grant, ui_session_grant,
 };
 use super::session_auth::{
-    self, auth_mutate, auth_read, caller_audit_read_grant, caller_cluster_admin,
+    self, AuthCaller, auth_mutate, auth_read, caller_audit_read_grant, caller_cluster_admin,
     caller_namespace_scoped_grant, clear_session_cookie, session_view_json, set_session_cookie,
-    AuthCaller,
-};
-use spacestorage_admin_ui::refusal::{
-    isolation_forbidden_namespace, isolation_forbidden_section, MSG_SECTION,
 };
 use super::ui_reads::{
     build_job_rows, build_monitoring_panel, build_namespace_detail, build_namespace_list_rows,
     build_namespace_overview_input, build_node_detail, build_node_list_rows, build_overview_input,
     find_job_row, section_refusal,
 };
-use spacestorage_admin_ui::shell::{parse_limit, LimitError, PageParams};
+use crate::handler::cassandra_admin;
+use spacestorage_admin_ui::refusal::{
+    MSG_SECTION, isolation_forbidden_namespace, isolation_forbidden_section,
+};
+use spacestorage_admin_ui::shell::{LimitError, PageParams, parse_limit};
 use spacestorage_admin_ui::{
     compose_job_detail, compose_jobs_list, compose_monitoring_panel, compose_namespace_detail,
     compose_namespace_list, compose_node_detail, compose_nodes_list,
 };
-use super::Handler;
-use crate::handler::cassandra_admin;
 
 pub struct AdminHttpHandler {
     pub node: Arc<Node>,
@@ -110,7 +109,10 @@ fn router(node: Arc<Node>) -> Router {
         .route("/v1/ui/nodes", get(get_ui_nodes))
         .route("/v1/ui/nodes/{id}", get(get_ui_node_detail))
         .route("/v1/ui/monitoring", get(get_ui_monitoring))
-        .route("/v1/ui/monitoring/namespaces/{name}", get(get_ui_monitoring_ns))
+        .route(
+            "/v1/ui/monitoring/namespaces/{name}",
+            get(get_ui_monitoring_ns),
+        )
         .route("/v1/ui/jobs", get(get_ui_jobs))
         .route("/v1/ui/jobs/{id}", get(get_ui_job_detail))
         .route("/v1/ui/audit", get(get_ui_audit))
@@ -180,7 +182,10 @@ fn router(node: Arc<Node>) -> Router {
             "/v1/cassandra/keyspaces/{keyspace}/tables/{table}",
             get(cassandra_admin::table_detail),
         )
-        .route("/v1/cassandra/diagnostics", get(cassandra_admin::diagnostics))
+        .route(
+            "/v1/cassandra/diagnostics",
+            get(cassandra_admin::diagnostics),
+        )
         .route(
             "/v1/cassandra/hints",
             get(cassandra_admin::hints).post(cassandra_admin::replay_hints),
@@ -193,9 +198,7 @@ fn router(node: Arc<Node>) -> Router {
     // The router is rebuilt per connection, so this is the node's live answer.
     #[cfg(feature = "ch-ui")]
     if let Some(ch) = super::clickhouse_ui::console_router(&node) {
-        router = router
-            .route("/ui/ch", get(ui_shell_page))
-            .merge(ch);
+        router = router.route("/ui/ch", get(ui_shell_page)).merge(ch);
     }
     router
         .fallback(fallback)
@@ -218,6 +221,8 @@ fn admin_op_requires_cluster_admin(op: &AdminOp) -> bool {
             | AdminOp::VoterReplace { .. }
             | AdminOp::VoterGrow { .. }
             | AdminOp::VoterShrink { .. }
+            | AdminOp::SetVoters { .. }
+            | AdminOp::AdmitMember { .. }
             | AdminOp::JoinTokenMint { .. }
             | AdminOp::Membership
             | AdminOp::Drain { .. }
@@ -266,19 +271,17 @@ fn authorize_admin_op(
         AdminOp::AuditList { .. } if !caller_audit_read_grant(grant) => {
             Err(isolation_forbidden_namespace())
         }
-        AdminOp::Drain { .. } | AdminOp::Undrain { .. } if !grant.cluster_admin => {
-            Err(ErrorBody {
-                code: "forbidden".into(),
-                message: "drain requires CLUSTER_ADMIN".into(),
-                details: serde_json::json!({}),
-            })
-        }
+        AdminOp::Drain { .. } | AdminOp::Undrain { .. } if !grant.cluster_admin => Err(ErrorBody {
+            code: "forbidden".into(),
+            message: "drain requires CLUSTER_ADMIN".into(),
+            details: serde_json::json!({}),
+        }),
         _ => Ok(()),
     }
 }
 
 fn record_ui_api_request(node: &Node, status: StatusCode) {
-    use spacestorage_observability::{help_for, LabelSet};
+    use spacestorage_observability::{LabelSet, help_for};
     let mut labels = LabelSet::new();
     let _ = labels.insert("application", spacestorage_admin_ui::APPLICATION_UI);
     let _ = labels.insert("protocol", "admin-http");
@@ -298,7 +301,10 @@ fn record_ui_api_request(node: &Node, status: StatusCode) {
     }
 }
 
-pub(super) fn with_ui_json(node: &Node, resp: axum::response::Response) -> axum::response::Response {
+pub(super) fn with_ui_json(
+    node: &Node,
+    resp: axum::response::Response,
+) -> axum::response::Response {
     with_ui_json_for_grant(node, None, resp)
 }
 
@@ -400,19 +406,14 @@ fn audit_list_for_grant(
     if grant_namespace_scoped(grant) {
         if let Some(ref q) = namespace_q {
             if grant.namespace_name.as_deref() != Some(q.as_str()) {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(isolation_forbidden_namespace()),
-                )
-                    .into_response());
+                return Err(
+                    (StatusCode::FORBIDDEN, Json(isolation_forbidden_namespace())).into_response(),
+                );
             }
         }
     }
     let (namespace_id, namespace_display) = if grant_namespace_scoped(grant) {
-        (
-            grant.namespace_id,
-            grant.namespace_name.clone(),
-        )
+        (grant.namespace_id, grant.namespace_name.clone())
     } else {
         (None, None)
     };
@@ -457,10 +458,7 @@ async fn get_ui_overview(
         return slice11_required();
     }
     if let Err(e) = auth(&headers, &node).await {
-        return with_ui_json(
-            &node,
-            (StatusCode::UNAUTHORIZED, Json(e)).into_response(),
-        );
+        return with_ui_json(&node, (StatusCode::UNAUTHORIZED, Json(e)).into_response());
     }
     let Some((principal, grant)) = ui_principal(&node, &headers).await else {
         return with_ui_json(
@@ -547,7 +545,10 @@ pub(super) async fn require_ui_session(
         return Err(slice11_required());
     }
     if let Err(e) = auth(headers, node).await {
-        return Err(with_ui_json(node, (StatusCode::UNAUTHORIZED, Json(e)).into_response()));
+        return Err(with_ui_json(
+            node,
+            (StatusCode::UNAUTHORIZED, Json(e)).into_response(),
+        ));
     }
     let Some((principal, grant)) = ui_principal(node, headers).await else {
         return Err(with_ui_json(
@@ -568,11 +569,7 @@ pub(super) async fn require_ui_session(
         return Err(with_ui_json_for_grant(
             node,
             Some(&grant),
-            (
-                StatusCode::FORBIDDEN,
-                Json(isolation_forbidden_section()),
-            )
-                .into_response(),
+            (StatusCode::FORBIDDEN, Json(isolation_forbidden_section())).into_response(),
         ));
     }
     Ok(principal)
@@ -587,7 +584,10 @@ pub(super) async fn require_ch_api_session(
         return Err(slice11_required());
     }
     if let Err(e) = auth(headers, node).await {
-        return Err(with_ui_json(node, (StatusCode::UNAUTHORIZED, Json(e)).into_response()));
+        return Err(with_ui_json(
+            node,
+            (StatusCode::UNAUTHORIZED, Json(e)).into_response(),
+        ));
     }
     let Some((principal, grant)) = ui_principal(node, headers).await else {
         return Err(with_ui_json(
@@ -617,11 +617,7 @@ pub(super) async fn require_ch_api_session(
         return Err(with_ui_json_for_grant(
             node,
             Some(&grant),
-            (
-                StatusCode::FORBIDDEN,
-                Json(isolation_forbidden_section()),
-            )
-                .into_response(),
+            (StatusCode::FORBIDDEN, Json(isolation_forbidden_section())).into_response(),
         ));
     }
     Ok(principal)
@@ -699,17 +695,11 @@ async fn get_ui_namespace_detail(
                 .into_response(),
         );
     };
-    if grant_namespace_scoped(&grant)
-        && grant.namespace_name.as_deref() != Some(name.as_str())
-    {
+    if grant_namespace_scoped(&grant) && grant.namespace_name.as_deref() != Some(name.as_str()) {
         return with_ui_json_for_grant(
             &node,
             Some(&grant),
-            (
-                StatusCode::FORBIDDEN,
-                Json(isolation_forbidden_namespace()),
-            )
-                .into_response(),
+            (StatusCode::FORBIDDEN, Json(isolation_forbidden_namespace())).into_response(),
         );
     }
     let params = match page_params(&q) {
@@ -722,7 +712,10 @@ async fn get_ui_namespace_detail(
     with_ui_json_for_grant(
         &node,
         Some(&grant),
-        Json(compose_namespace_detail(&summary, &record, &params, containers)).into_response(),
+        Json(compose_namespace_detail(
+            &summary, &record, &params, containers,
+        ))
+        .into_response(),
     )
 }
 
@@ -746,7 +739,10 @@ async fn get_ui_node_detail(
     };
     if let Some(allowed) = ns_filter {
         let (rows, _) = build_node_list_rows(&node, Some(allowed)).await;
-        if !rows.iter().any(|r| r.node_id == row.node_id || r.node_name == row.node_name) {
+        if !rows
+            .iter()
+            .any(|r| r.node_id == row.node_id || r.node_name == row.node_name)
+        {
             return with_ui_json(&node, ui_forbidden());
         }
     }
@@ -782,11 +778,7 @@ async fn get_ui_monitoring(
         return with_ui_json_for_grant(
             &node,
             Some(&grant),
-            (
-                StatusCode::FORBIDDEN,
-                Json(isolation_forbidden_section()),
-            )
-                .into_response(),
+            (StatusCode::FORBIDDEN, Json(isolation_forbidden_section())).into_response(),
         );
     }
     let (scope, ns, series, want) = build_monitoring_panel(&node, None);
@@ -818,17 +810,11 @@ async fn get_ui_monitoring_ns(
                 .into_response(),
         );
     };
-    if grant_namespace_scoped(&grant)
-        && grant.namespace_name.as_deref() != Some(name.as_str())
-    {
+    if grant_namespace_scoped(&grant) && grant.namespace_name.as_deref() != Some(name.as_str()) {
         return with_ui_json_for_grant(
             &node,
             Some(&grant),
-            (
-                StatusCode::FORBIDDEN,
-                Json(isolation_forbidden_namespace()),
-            )
-                .into_response(),
+            (StatusCode::FORBIDDEN, Json(isolation_forbidden_namespace())).into_response(),
         );
     }
     let (scope, ns, series, want) = build_monitoring_panel(&node, Some(&name));
@@ -879,10 +865,7 @@ async fn get_ui_job_detail(
     let Some(row) = find_job_row(&node, &id, ns_filter) else {
         return with_ui_json(&node, ui_forbidden());
     };
-    with_ui_json(
-        &node,
-        Json(compose_job_detail(&row)).into_response(),
-    )
+    with_ui_json(&node, Json(compose_job_detail(&row)).into_response())
 }
 
 async fn get_ui_audit(
@@ -943,7 +926,11 @@ async fn get_ui_nodes(
         Some(principal.namespace_admin.as_slice())
     };
     let (mut rows, source) = build_node_list_rows(&node, ns_filter).await;
-    if let Some(st) = q.get("status").map(|s| s.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(st) = q
+        .get("status")
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+    {
         rows.retain(|r| r.readiness == st);
     }
     if let Some(needle) = q.get("q").map(|s| s.as_str()).filter(|s| !s.is_empty()) {
@@ -966,6 +953,7 @@ fn admin_token_file_trim(node: &Node) -> String {
 }
 
 async fn auth(headers: &HeaderMap, node: &Node) -> Result<(), ErrorBody> {
+    node.install_session_hmac_key().await;
     let tok = admin_token_file_trim(node);
     match auth_read(headers, &node.sessions, &tok).await {
         Ok(_) => Ok(()),
@@ -974,6 +962,7 @@ async fn auth(headers: &HeaderMap, node: &Node) -> Result<(), ErrorBody> {
 }
 
 async fn auth_post(headers: &HeaderMap, node: &Node) -> Result<(), ErrorBody> {
+    node.install_session_hmac_key().await;
     let tok = admin_token_file_trim(node);
     match auth_mutate(headers, &node.sessions, &tok).await {
         Ok(_) => Ok(()),
@@ -1348,18 +1337,12 @@ fn mongodb_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
     series
 }
 
-async fn metrics(
-    State(node): State<Arc<Node>>,
-    headers: HeaderMap,
-) -> axum::response::Response {
+async fn metrics(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
     let tok = admin_token_file_trim(&node);
     if let Ok(caller) = auth_read(&headers, &node.sessions, &tok).await {
         if let Some(grant) = effective_grant_for_caller(&node, &caller).await {
             if grant_namespace_scoped(&grant) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(isolation_forbidden_section()),
-                )
+                return (StatusCode::FORBIDDEN, Json(isolation_forbidden_section()))
                     .into_response();
             }
         }
@@ -1397,10 +1380,7 @@ async fn metrics_namespace(
                 if grant.namespace_name.as_deref() != Some(name.as_str())
                     || !grant.has_verb(Verb::METRICS_READ)
                 {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(isolation_forbidden_section()),
-                    )
+                    return (StatusCode::FORBIDDEN, Json(isolation_forbidden_section()))
                         .into_response();
                 }
                 namespace_cookie_ok = true;
@@ -1738,8 +1718,68 @@ fn slice11_required() -> axum::response::Response {
 async fn ui_principal(
     node: &Node,
     headers: &HeaderMap,
-) -> Option<(spacestorage_admin_ui::UiPrincipal, spacestorage_authz::EffectiveGrant)> {
+) -> Option<(
+    spacestorage_admin_ui::UiPrincipal,
+    spacestorage_authz::EffectiveGrant,
+)> {
     ui_session_grant(node, headers).await
+}
+
+fn mint_admin_session(
+    node: &Node,
+    principal_id: uuid::Uuid,
+    login: &str,
+    cluster_admin: bool,
+    namespace_scopes: Vec<String>,
+    generation: u64,
+) -> (String, spacestorage_authz::SessionToken) {
+    let ttl = std::time::Duration::from_secs(12 * 3600);
+    let mut store = node.sessions.write().unwrap();
+    if let Some(pair) = store.issue_hmac(
+        principal_id,
+        login,
+        cluster_admin,
+        namespace_scopes.clone(),
+        generation,
+        ttl,
+    ) {
+        return pair;
+    }
+    let (token, mut rec) = store.issue(principal_id, login, cluster_admin, generation, ttl);
+    if !namespace_scopes.is_empty() {
+        store.set_namespace_scopes(&rec.token_hash, namespace_scopes.clone());
+        rec.namespace_scopes = namespace_scopes;
+    }
+    (token, rec)
+}
+
+async fn sync_later_catalogs(node: &Node) {
+    let cp = node.controlplane.read().await.clone();
+    if let Some(cp) = cp {
+        node.later.sync_from_cluster(&cp.cluster_snapshot());
+    }
+}
+
+async fn replicate_catalog(
+    node: &Node,
+    op: spacestorage_controlplane::ClusterOp,
+) -> Result<(), axum::response::Response> {
+    let cp = node.controlplane.read().await.clone();
+    let Some(cp) = cp else {
+        return Ok(());
+    };
+    cp.append_cluster(op).await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                code: "catalog_replicate_failed".into(),
+                message: error.to_string(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response()
+    })?;
+    Ok(())
 }
 
 /// `014` AuthLogin: exchange static admin token (or password) for a SessionToken bearer.
@@ -1775,16 +1815,9 @@ async fn auth_login(
     let json_body: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Object(Default::default()));
     if check_bearer(presented, expected.trim()) {
-        let (tok, rec) = {
-            let mut store = node.sessions.write().unwrap();
-            store.issue(
-                uuid::Uuid::now_v7(),
-                "admin",
-                true,
-                1,
-                std::time::Duration::from_secs(12 * 3600),
-            )
-        };
+        node.install_session_hmac_key().await;
+        let (tok, rec) =
+            mint_admin_session(&node, uuid::Uuid::now_v7(), "admin", true, Vec::new(), 1);
         let grant = spacestorage_authz::EffectiveGrant {
             principal_id: rec.principal_id,
             login: rec.login.clone(),
@@ -1865,16 +1898,20 @@ async fn auth_login(
                 .into_response();
         }
     };
-    let (tok, rec) = {
-        let mut store = node.sessions.write().unwrap();
-        store.issue(
-            record.id,
-            record.login.as_str(),
-            grant.cluster_admin,
-            record.credential_generation,
-            std::time::Duration::from_secs(12 * 3600),
-        )
+    node.install_session_hmac_key().await;
+    let scopes = if grant.cluster_admin {
+        Vec::new()
+    } else {
+        grant.namespace_name.clone().into_iter().collect()
     };
+    let (tok, rec) = mint_admin_session(
+        &node,
+        record.id,
+        record.login.as_str(),
+        grant.cluster_admin,
+        scopes,
+        record.credential_generation,
+    );
     let body = session_view_json(&rec, &grant, 12 * 3600);
     let mut resp = with_ui_json_for_grant(&node, Some(&grant), Json(body).into_response());
     set_session_cookie(resp.headers_mut(), &tok, 12 * 3600);
@@ -1885,36 +1922,26 @@ async fn auth_session(
     State(node): State<Arc<Node>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let rec = {
-        let store = match node.sessions.read() {
-            Ok(s) => s,
-            Err(_) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(ErrorBody {
-                        code: "session_invalid".into(),
-                        message: "session expired or unknown".into(),
-                        details: serde_json::json!({}),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        let Some(rec) = session_auth::resolve_session(&store, &headers) else {
+    node.install_session_hmac_key().await;
+    let admin_tok = admin_token_file_trim(&node);
+    let rec = match session_auth::auth_read(&headers, &node.sessions, &admin_tok).await {
+        Ok(session_auth::AuthCaller::Session(rec)) => rec,
+        Ok(session_auth::AuthCaller::AdminToken) => {
             return (
-                StatusCode::UNAUTHORIZED,
+                StatusCode::BAD_REQUEST,
                 Json(ErrorBody {
-                    code: "session_invalid".into(),
-                    message: "session expired or unknown".into(),
+                    code: "session_required".into(),
+                    message: "static admin token is not a session".into(),
                     details: serde_json::json!({}),
                 }),
             )
                 .into_response();
-        };
-        rec
+        }
+        Err(error) => {
+            return (StatusCode::UNAUTHORIZED, Json(error)).into_response();
+        }
     };
-    let grant =
-        effective_grant_for_caller(&node, &AuthCaller::Session(rec.clone())).await;
+    let grant = effective_grant_for_caller(&node, &AuthCaller::Session(rec.clone())).await;
     let Some(grant) = grant else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1936,6 +1963,7 @@ async fn auth_logout(
     State(node): State<Arc<Node>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
+    node.install_session_hmac_key().await;
     let admin_tok = admin_token_file_trim(&node);
     let caller = match auth_mutate(&headers, &node.sessions, &admin_tok).await {
         Ok(c) => c,
@@ -1974,11 +2002,7 @@ async fn cluster_map(
             .into_response();
     };
     if grant_namespace_scoped(&grant) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(isolation_forbidden_section()),
-        )
-            .into_response();
+        return (StatusCode::FORBIDDEN, Json(isolation_forbidden_section())).into_response();
     }
     let authz = principal.map_authz();
     // Live compose from 011 membership, catalog, 010 jobs (004 replica ids when present).
@@ -2184,7 +2208,9 @@ async fn serve_ui_shell(
             }
         }
     }
-    shell_page_response(spacestorage_admin_ui::pages::shell_html_with(path, section, &opts))
+    shell_page_response(spacestorage_admin_ui::pages::shell_html_with(
+        path, section, &opts,
+    ))
 }
 
 /// What the shell should advertise for this node right now.
@@ -2235,10 +2261,8 @@ async fn ui_shell_page(
         return slice11_required();
     }
     let path = uri.path();
-    let section =
-        spacestorage_admin_ui::shell::ShellSection::from_path(path).unwrap_or(
-            spacestorage_admin_ui::shell::ShellSection::Overview,
-        );
+    let section = spacestorage_admin_ui::shell::ShellSection::from_path(path)
+        .unwrap_or(spacestorage_admin_ui::shell::ShellSection::Overview);
     serve_ui_shell(&node, &headers, path, section).await
 }
 
@@ -2281,15 +2305,8 @@ async fn ui_os_bridge(
         return with_ui_json(&node, refusal);
     }
     let started = std::time::Instant::now();
-    let response = super::ui_os::bridge(
-        &node,
-        method.as_str(),
-        &path,
-        uri.query(),
-        &headers,
-        body,
-    )
-    .await;
+    let response =
+        super::ui_os::bridge(&node, method.as_str(), &path, uri.query(), &headers, body).await;
     let status = response.status();
     spacestorage_admin_ui::search_ui_metrics().record_bridge(
         started.elapsed(),
@@ -2584,6 +2601,7 @@ async fn l0_list(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::res
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
+    sync_later_catalogs(&node).await;
     let items = node.later.l0.lock().list();
     with_headers(
         &node,
@@ -2616,10 +2634,47 @@ async fn l0_create(
                 .into_response();
         }
     };
-    match node
-        .later
-        .create_l0(&req.namespace, &req.name, &req.type_name, req.mode())
+    sync_later_catalogs(&node).await;
+    if node.later.describe_l0(&req.namespace, &req.name).is_ok() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "l0_create_failed".into(),
+                message: "already exists".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    }
+    let container = match spacestorage_types::L0Container::create(
+        &req.namespace,
+        &req.name,
+        &req.type_name,
+        req.mode(),
+    ) {
+        Ok(container) => container,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    code: "l0_create_failed".into(),
+                    message: error.to_string(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let record = crate::later_surfaces::l0_catalog_record(&container);
+    if let Err(response) = replicate_catalog(
+        &node,
+        spacestorage_controlplane::ClusterOp::UpsertL0Container { record },
+    )
+    .await
     {
+        return response;
+    }
+    match node.later.insert_l0(container) {
         Ok(id) => (
             StatusCode::CREATED,
             with_headers(
@@ -2651,6 +2706,7 @@ async fn l0_get(
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
+    sync_later_catalogs(&node).await;
     match node.later.describe_l0(&namespace, &name) {
         Ok(v) => with_headers(&node, Json(v).into_response()),
         Err(e) => (
@@ -2702,6 +2758,15 @@ async fn legal_hold_place(
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
     };
+    let hold_json = serde_json::to_value(&hold).unwrap_or(serde_json::json!({}));
+    if let Err(response) = replicate_catalog(
+        &node,
+        spacestorage_controlplane::ClusterOp::UpsertLegalHold { hold: hold_json },
+    )
+    .await
+    {
+        return response;
+    }
     let _ = node.later.place_hold(hold.clone());
     (
         StatusCode::CREATED,
@@ -2732,17 +2797,43 @@ async fn legal_hold_release(
         )
             .into_response();
     };
-    match node.later.release_hold(uid) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
+    sync_later_catalogs(&node).await;
+    if node.controlplane.read().await.is_some() && !node.later.hold_exists(uid) {
+        return (
             StatusCode::NOT_FOUND,
             Json(ErrorBody {
                 code: "not_found".into(),
-                message: e,
+                message: "not_found".into(),
                 details: serde_json::json!({}),
             }),
         )
-            .into_response(),
+            .into_response();
+    }
+    if let Err(response) = replicate_catalog(
+        &node,
+        spacestorage_controlplane::ClusterOp::ReleaseLegalHold { id: uid },
+    )
+    .await
+    {
+        return response;
+    }
+    match node.later.release_hold(uid) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            if node.controlplane.read().await.is_some() {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(ErrorBody {
+                        code: "not_found".into(),
+                        message: e,
+                        details: serde_json::json!({}),
+                    }),
+                )
+                    .into_response()
+            }
+        }
     }
 }
 
@@ -2780,7 +2871,8 @@ async fn legal_erase(
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
     };
-    // Migrate job path uses the same LegalHoldStore gate (010 erase orchestration).
+    // Holds replicated on the cluster log gate erase on every voter.
+    sync_later_catalogs(&node).await;
     match spacestorage_migrate::erase_with_legal(&node.later.legal, erase) {
         Ok(rec) => (
             StatusCode::OK,
@@ -2824,10 +2916,30 @@ async fn cdc_create(
                 .into_response();
         }
     };
-    match node
-        .later
-        .create_cdc(&req.namespace, &req.name, &req.source_container)
+    sync_later_catalogs(&node).await;
+    let stream =
+        spacestorage_types::CdcStream::new(&req.namespace, &req.name, &req.source_container);
+    if node.later.cdc.lock().get(&req.namespace, &req.name).is_ok() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "cdc_create_failed".into(),
+                message: "already exists".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    }
+    let record = crate::later_surfaces::cdc_catalog_record(&stream);
+    if let Err(response) = replicate_catalog(
+        &node,
+        spacestorage_controlplane::ClusterOp::UpsertCdcStream { record },
+    )
+    .await
     {
+        return response;
+    }
+    match node.later.insert_cdc(stream) {
         Ok(id) => (
             StatusCode::CREATED,
             with_headers(
@@ -2879,14 +2991,65 @@ async fn composition_create(
                 .into_response();
         }
     };
+    sync_later_catalogs(&node).await;
     let ns = req.namespace.clone();
     let name = req.name.clone();
     let kind = req.kind.clone();
     let (members, placement) = req.into_parts();
-    match node
-        .later
-        .create_composition(&ns, &name, &kind, members, placement)
+    let composition = match spacestorage_types::Composition::create(
+        &ns,
+        &name,
+        match spacestorage_types::CompositionKind::parse(&kind) {
+            Some(kind) => kind,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        code: "composition_create_failed".into(),
+                        message: format!("unknown_kind:{kind}"),
+                        details: serde_json::json!({}),
+                    }),
+                )
+                    .into_response();
+            }
+        },
+        members,
+        placement,
+    ) {
+        Ok(composition) => composition,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    code: "composition_create_failed".into(),
+                    message: error.to_string(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+    if node.later.compositions.lock().get(&ns, &name).is_ok() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "composition_create_failed".into(),
+                message: "already exists".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    }
+    let record = crate::later_surfaces::composition_catalog_record(&composition);
+    if let Err(response) = replicate_catalog(
+        &node,
+        spacestorage_controlplane::ClusterOp::UpsertComposition { record },
+    )
+    .await
     {
+        return response;
+    }
+    match node.later.insert_composition(composition) {
         Ok(id) => (
             StatusCode::CREATED,
             with_headers(

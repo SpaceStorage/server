@@ -117,19 +117,84 @@ pub fn should_expand_to_three(current_voters: &BTreeSet<Uuid>, admitted_count: u
     current_voters.len() == 1 && admitted_count == 3
 }
 
+/// Joint voter proposal checked before it is committed.
+///
+/// The proposed set must be odd, every id must already be admitted, and the
+/// old and new sets must overlap. The joint set is their union: an old majority
+/// and a new majority are both subsets of that union, so both overlap it.
+/// A replacement whose sets are disjoint is refused (`VoterSetMajorityLost`)
+/// because a crash could not recover to a single old majority or a single new
+/// majority.
+pub fn validate_joint_voter_proposal(
+    old: &BTreeSet<Uuid>,
+    proposed: &[Uuid],
+    members: &BTreeSet<Uuid>,
+) -> Result<BTreeSet<Uuid>> {
+    if proposed.is_empty() || proposed.len() % 2 == 0 {
+        return Err(ControlPlaneError::VoterSetOdd {
+            size: proposed.len(),
+        });
+    }
+    let mut new_set = BTreeSet::new();
+    for id in proposed {
+        if !members.contains(id) {
+            return Err(ControlPlaneError::NotMember);
+        }
+        new_set.insert(*id);
+    }
+    if new_set.is_empty() || new_set.len() % 2 == 0 {
+        return Err(ControlPlaneError::VoterSetOdd {
+            size: new_set.len(),
+        });
+    }
+    let joint: BTreeSet<Uuid> = old.union(&new_set).copied().collect();
+    if !majority_overlaps(old, &joint) || !majority_overlaps(&new_set, &joint) {
+        return Err(ControlPlaneError::VoterSetMajorityLost);
+    }
+    if old.intersection(&new_set).next().is_none() {
+        return Err(ControlPlaneError::VoterSetMajorityLost);
+    }
+    Ok(new_set)
+}
+
+/// True when some majority of `voters` intersects `joint`.
+fn majority_overlaps(voters: &BTreeSet<Uuid>, joint: &BTreeSet<Uuid>) -> bool {
+    if voters.is_empty() {
+        return false;
+    }
+    let outside = voters.iter().filter(|id| !joint.contains(id)).count();
+    outside < voters.len() / 2 + 1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum MembershipOp {
-    ExpandToThree { b: Uuid, c: Uuid },
-    Replace { from: Uuid, to: Uuid },
-    Grow { add: [Uuid; 2] },
-    Shrink { remove: [Uuid; 2] },
+    ExpandToThree {
+        b: Uuid,
+        c: Uuid,
+    },
+    /// Replace the voter set with `voters`. Always available (not slice-7).
+    /// `voters` must be a non-empty odd-length list of current members.
+    SetVoters {
+        voters: Vec<Uuid>,
+    },
+    Replace {
+        from: Uuid,
+        to: Uuid,
+    },
+    Grow {
+        add: [Uuid; 2],
+    },
+    Shrink {
+        remove: [Uuid; 2],
+    },
 }
 
 impl MembershipOp {
     pub fn name(&self) -> &'static str {
         match self {
             Self::ExpandToThree { .. } => "ExpandToThree",
+            Self::SetVoters { .. } => "SetVoters",
             Self::Replace { .. } => "Replace",
             Self::Grow { .. } => "Grow",
             Self::Shrink { .. } => "Shrink",
@@ -161,6 +226,26 @@ impl MembershipOp {
                 next.validate()?;
                 Ok(next)
             }
+            Self::SetVoters { voters } => {
+                if voters.is_empty() || voters.len() % 2 == 0 {
+                    return Err(ControlPlaneError::VoterSetOdd { size: voters.len() });
+                }
+                let mut next = VoterSet::empty(vs.group);
+                for id in voters {
+                    if !members.contains(id) {
+                        return Err(ControlPlaneError::NotMember);
+                    }
+                    next.voters.insert(*id);
+                }
+                next.learners = members
+                    .iter()
+                    .copied()
+                    .filter(|id| !next.voters.contains(id))
+                    .collect();
+                next.epoch = vs.epoch.saturating_add(1);
+                next.validate()?;
+                Ok(next)
+            }
             Self::Replace { from, to } => {
                 #[cfg(not(feature = "controlplane-ops"))]
                 {
@@ -178,9 +263,7 @@ impl MembershipOp {
                 #[cfg(not(feature = "controlplane-ops"))]
                 {
                     let _ = add;
-                    return Err(ControlPlaneError::Slice7Required {
-                        op: "Grow".into(),
-                    });
+                    return Err(ControlPlaneError::Slice7Required { op: "Grow".into() });
                 }
                 #[cfg(feature = "controlplane-ops")]
                 {
@@ -252,7 +335,9 @@ fn apply_grow(vs: &VoterSet, add: [Uuid; 2], members: &BTreeSet<Uuid>) -> Result
         }
     }
     if add[0] == add[1] {
-        return Err(ControlPlaneError::VoterSetOdd { size: vs.voters.len() + 1 });
+        return Err(ControlPlaneError::VoterSetOdd {
+            size: vs.voters.len() + 1,
+        });
     }
     let mut next = vs.clone();
     next.voters.insert(add[0]);
@@ -370,5 +455,78 @@ mod tests {
             .apply(&vs, &members)
             .unwrap_err();
         assert!(matches!(err, ControlPlaneError::Slice7Required { .. }));
+    }
+
+    #[test]
+    fn set_voters_odd_sizes_and_rejections() {
+        let all = ids(5);
+        let members: BTreeSet<_> = all.iter().copied().collect();
+        let vs = VoterSet::singleton(GroupId::Cluster, all[0]).unwrap();
+        for n in [1usize, 3, 5] {
+            let next = MembershipOp::SetVoters {
+                voters: all[..n].to_vec(),
+            }
+            .apply(&vs, &members)
+            .unwrap();
+            assert_eq!(next.voters.len(), n);
+            assert_eq!(next.epoch, vs.epoch + 1);
+            let learners: BTreeSet<_> = members.difference(&next.voters).copied().collect();
+            assert_eq!(next.learners, learners);
+            next.validate().unwrap();
+        }
+        let even = MembershipOp::SetVoters {
+            voters: all[..4].to_vec(),
+        }
+        .apply(&vs, &members)
+        .unwrap_err();
+        assert!(matches!(even, ControlPlaneError::VoterSetOdd { size: 4 }));
+        let outsider = Uuid::from_u128(99);
+        let missing = MembershipOp::SetVoters {
+            voters: vec![outsider],
+        }
+        .apply(&vs, &members)
+        .unwrap_err();
+        assert!(matches!(missing, ControlPlaneError::NotMember));
+    }
+
+    #[test]
+    fn joint_three_to_five_requires_overlap() {
+        let all = ids(6);
+        let members: BTreeSet<_> = all.iter().copied().collect();
+        let old: BTreeSet<_> = all[..3].iter().copied().collect();
+        let grown = validate_joint_voter_proposal(&old, &all[..5], &members).unwrap();
+        assert_eq!(grown.len(), 5);
+        assert!(old.is_subset(&grown));
+
+        let even = validate_joint_voter_proposal(&old, &all[..4], &members).unwrap_err();
+        assert!(matches!(even, ControlPlaneError::VoterSetOdd { size: 4 }));
+
+        let mut with_outsider = all[..4].to_vec();
+        with_outsider.push(Uuid::from_u128(99));
+        let missing = validate_joint_voter_proposal(&old, &with_outsider, &members).unwrap_err();
+        assert!(matches!(missing, ControlPlaneError::NotMember));
+
+        let disjoint_old: BTreeSet<_> = all[..3].iter().copied().collect();
+        let replacement =
+            validate_joint_voter_proposal(&disjoint_old, &all[3..6], &members).unwrap_err();
+        assert!(matches!(
+            replacement,
+            ControlPlaneError::VoterSetMajorityLost
+        ));
+    }
+
+    #[test]
+    fn replica_set_drop_returns_replica_drain_required() {
+        use spacestorage_placement::{PlacementError, propose_replica_set_change};
+        let current = ["a", "b", "c"].into_iter().map(str::to_string).collect();
+        let grown = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        propose_replica_set_change(&current, &grown).unwrap();
+        let dropped = ["a", "b"].into_iter().map(str::to_string).collect();
+        let err = propose_replica_set_change(&current, &dropped).unwrap_err();
+        assert_eq!(err, PlacementError::ReplicaDrainRequired);
+        assert_eq!(err.to_string(), "replica_drain_required");
     }
 }

@@ -21,6 +21,9 @@ pub enum PlacementError {
         "fixed sharding-key change refused for {container}; use data_transformation job (010 rewrite=sharding_key)"
     )]
     FixedShardingKeyChange { container: String },
+    /// Dropping a replica needs a drain that copies the latest version first.
+    #[error("replica_drain_required")]
+    ReplicaDrainRequired,
     #[error("{0}")]
     Msg(String),
 }

@@ -108,12 +108,7 @@ impl Handler for CassandraPortHandler {
             None => None,
         };
         match engine {
-            Some(engine) => {
-                self.inner
-                    .for_engine(engine)
-                    .serve(stream, cancel)
-                    .await
-            }
+            Some(engine) => self.inner.for_engine(engine).serve(stream, cancel).await,
             None => self.inner.serve(stream, cancel).await,
         }
     }

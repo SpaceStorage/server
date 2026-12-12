@@ -17,7 +17,7 @@ use spacestorage_handler_redis::{
 use spacestorage_types::ContainerCatalog;
 use tokio_util::sync::CancellationToken;
 
-use crate::handler::{client_dialect, ClientStream, Handler};
+use crate::handler::{ClientStream, Handler, client_dialect};
 
 /// Default Redis key-space namespace (the handler default) used to resolve the
 /// namespace the best-effort lease mirror targets.
@@ -71,6 +71,15 @@ impl RedisPortHandler {
                 .with_profile(client_dialect())
                 .with_stream_leases(Arc::new(ControlPlaneStreamLease::new(controlplane))),
         }
+    }
+
+    /// Persistent SET/DEL wait for the leaderless quorum before `+OK`.
+    pub fn with_write_quorum(
+        mut self,
+        quorum: Arc<dyn spacestorage_handler_redis::WriteQuorum>,
+    ) -> Self {
+        self.inner = self.inner.with_write_quorum(quorum);
+        self
     }
 
     /// `017` US4 T051: inject this node's real facts for the Redis `INFO`
@@ -148,11 +157,9 @@ impl NodeInfoProvider for NodeRedisInfo {
 /// still fences locally (a missing lease is `NotGranted`, never "fall open"); a
 /// successful grant is mirrored into a live control plane best-effort.
 pub struct ControlPlaneStreamLease {
-    controlplane:
-        Arc<tokio::sync::RwLock<Option<Arc<spacestorage_controlplane::ControlPlane>>>>,
+    controlplane: Arc<tokio::sync::RwLock<Option<Arc<spacestorage_controlplane::ControlPlane>>>>,
     holder: uuid::Uuid,
-    leases:
-        Mutex<BTreeMap<String, spacestorage_controlplane::LeadershipLease>>,
+    leases: Mutex<BTreeMap<String, spacestorage_controlplane::LeadershipLease>>,
 }
 
 impl ControlPlaneStreamLease {
@@ -178,14 +185,9 @@ impl StreamLeaseProvider for ControlPlaneStreamLease {
         // The workspace `uuid` has no v5, so derive a stable per-key container id
         // with a random v4 cached in the lease (stable for this node's lifetime).
         let container_id = uuid::Uuid::new_v4();
-        let lease = spacestorage_controlplane::lease::grant(
-            container_id,
-            self.holder,
-            None,
-            1,
-            "stream",
-        )
-        .map_err(|_| StreamLeaseError::NotGranted)?;
+        let lease =
+            spacestorage_controlplane::lease::grant(container_id, self.holder, None, 1, "stream")
+                .map_err(|_| StreamLeaseError::NotGranted)?;
         leases.insert(key.to_string(), lease.clone());
         // Best-effort mirror into a live control plane: a missing/unstarted
         // control plane or an unresolvable namespace must not fail the append.

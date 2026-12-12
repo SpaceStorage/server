@@ -51,6 +51,22 @@ pub enum AdminOp {
         group: String,
         remove: Vec<Uuid>,
     },
+    /// 028: replace the Raft voter set with an odd-sized list of admitted members.
+    SetVoters {
+        voters: Vec<Uuid>,
+    },
+    /// 028: admit a joined member into the control-plane roster (with dial address).
+    AdmitMember {
+        node_id: Uuid,
+        node_name: String,
+        #[serde(default)]
+        internodes_address: String,
+        /// Replication port `host:port` for leaderless durable quorum dials.
+        #[serde(default)]
+        replication_address: String,
+        #[serde(default)]
+        quorum_domain: String,
+    },
     /// 011: one-time join token bound to `node_name` (unattended admit).
     JoinTokenMint {
         node_name: String,

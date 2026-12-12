@@ -61,18 +61,17 @@ impl AuditLog {
             })
             .collect();
         rows.sort_by(|a, b| b.id.cmp(&a.id));
-        let start = if let Some(cursor_id) =
-            params.cursor.as_ref().and_then(|c| Uuid::parse_str(c).ok())
-        {
-            match rows.iter().position(|e| e.id == cursor_id) {
-                Some(i) => i + 1,
-                None => return Err(AuditListError::InvalidCursor),
-            }
-        } else if params.cursor.is_some() {
-            return Err(AuditListError::InvalidCursor);
-        } else {
-            0
-        };
+        let start =
+            if let Some(cursor_id) = params.cursor.as_ref().and_then(|c| Uuid::parse_str(c).ok()) {
+                match rows.iter().position(|e| e.id == cursor_id) {
+                    Some(i) => i + 1,
+                    None => return Err(AuditListError::InvalidCursor),
+                }
+            } else if params.cursor.is_some() {
+                return Err(AuditListError::InvalidCursor);
+            } else {
+                0
+            };
         let slice = rows.into_iter().skip(start).take(params.limit);
         let mut out = Vec::new();
         let mut last_id = None;

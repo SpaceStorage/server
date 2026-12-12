@@ -172,9 +172,9 @@ pub fn spawn_mongodb_ttl_tick(node: Arc<Node>) {
                 .unwrap_or(0);
             let catalog = Arc::clone(&node.catalog);
             let removed = match catalog.write() {
-                Ok(mut cat) => spacestorage_query::document_scan::sweep_expired_by_namespace(
-                    &mut cat, now,
-                ),
+                Ok(mut cat) => {
+                    spacestorage_query::document_scan::sweep_expired_by_namespace(&mut cat, now)
+                }
                 Err(poisoned) => {
                     let mut cat = poisoned.into_inner();
                     spacestorage_query::document_scan::sweep_expired_by_namespace(&mut cat, now)
@@ -182,10 +182,7 @@ pub fn spawn_mongodb_ttl_tick(node: Arc<Node>) {
             };
             let total: usize = removed.iter().map(|(_, count)| *count).sum();
             for (namespace, count) in removed {
-                spacestorage_handler_mongodb::handler::record_ttl_deletes(
-                    &namespace,
-                    count as u64,
-                );
+                spacestorage_handler_mongodb::handler::record_ttl_deletes(&namespace, count as u64);
             }
             if total > 0 {
                 tracing::debug!(removed = total, "mongodb ttl sweep");

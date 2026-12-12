@@ -1,11 +1,11 @@
 //! Load live `EffectiveGrant` for admin-http callers (027).
 
 use crate::Node;
-use spacestorage_authz::affordances::{affordances_for_grant, Affordances};
-use spacestorage_authz::{
-    compute_effective_grant, BindingView, EffectiveGrant, GrantInputs, Session, SessionToken,
-};
 use spacestorage_admin_ui::shell::NavAffordances;
+use spacestorage_authz::affordances::{Affordances, affordances_for_grant};
+use spacestorage_authz::{
+    BindingView, EffectiveGrant, GrantInputs, Session, SessionToken, compute_effective_grant,
+};
 
 use super::session_auth::AuthCaller;
 
@@ -42,9 +42,10 @@ pub async fn load_session_grant(node: &Node, rec: &SessionToken) -> Option<Effec
     if session.recheck(enabled, current_gen).is_err() {
         return None;
     }
-    let (binding, role_verbs, namespace_name) = tenancy_snapshot_for_principal(node, rec.principal_id)
-        .await
-        .unwrap_or((None, None, None));
+    let (binding, role_verbs, namespace_name) =
+        tenancy_snapshot_for_principal(node, rec.principal_id)
+            .await
+            .unwrap_or((None, None, None));
     compute_effective_grant(GrantInputs {
         principal_id: rec.principal_id,
         login: rec.login.clone(),
@@ -138,6 +139,7 @@ pub async fn ui_session_grant(
     node: &Node,
     headers: &axum::http::HeaderMap,
 ) -> Option<(spacestorage_admin_ui::UiPrincipal, EffectiveGrant)> {
+    node.install_session_hmac_key().await;
     let tok = node
         .config
         .load()

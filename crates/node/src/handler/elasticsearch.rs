@@ -158,7 +158,7 @@ pub(crate) fn decide_search_engine(
             Err(error) => {
                 return SearchEngineDecision::Refuse(format!(
                     "[storage.sync] is [{text}], which is not a sync mode: {error}"
-                ))
+                ));
             }
         },
         None => SyncMode::Fdatasync,

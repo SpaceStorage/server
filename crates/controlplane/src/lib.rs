@@ -19,13 +19,13 @@ pub mod topology;
 // In-process Raft group + ControlPlane live in this module file below.
 
 use crate::apply::ApplyEngine;
-use crate::cluster::{MemberRecord, MemberStatus};
 use crate::error::{ControlPlaneError, Result};
 use crate::group::GroupId;
 use crate::lease::fence_ordered_append;
-use crate::membership::{first_binary_voter_set, MembershipOp, VoterSet};
+use crate::membership::{MembershipOp, VoterSet};
 use crate::metrics_agg::MetricsAggregator;
-use crate::openraft_adapter::{app_request_to_record, RaftAppRequest};
+use crate::openraft_adapter::{RaftAppRequest, app_request_to_record};
+use crate::openraft_store::SharedApplyEngine;
 use crate::raft_net::{InProcessRaftNet, RaftAppend, RaftRpc, RaftVote};
 use crate::raft_store::{RaftBody, RaftLogRecord, RaftStore};
 use crate::read::ReadIndex;
@@ -36,24 +36,25 @@ use spacestorage_clocks::HlcStamp;
 use spacestorage_observability::Metrics;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub use crate::error::{ControlPlaneError as Error, Result as CpResult};
-pub use crate::openraft_adapter::{
-    bootstrap_multi_voter, bootstrap_single_voter, dispatch_peer_rpc, mount_raft_handler_on_fabric,
-    start_raft, start_raft_peered, start_raft_peered_with_secret, wait_for_leader, ControlRaft,
-    PeerNetworkFactory, PeerRaftRegistry, RegistryRaftHandler, OPENRAFT_ACTIVE_PIN,
-};
 pub use crate::cluster::{
     ClusterOp, ClusterReplicaRecord, ClusterShardRecord, ClusterState, ClusterTopologyRecord,
-    DriveInventory, MemoryInventory, ReplicationGroupMemberRecord, ReplicationGroupRecord,
+    DriveInventory, MemberRecord, MemberStatus, MemoryInventory, ReplicationGroupMemberRecord,
+    ReplicationGroupRecord,
 };
 pub use crate::election_metrics::record_election;
+pub use crate::error::{ControlPlaneError as Error, Result as CpResult};
 pub use crate::lease::LeadershipLease;
+pub use crate::openraft_adapter::{
+    ControlRaft, OPENRAFT_ACTIVE_PIN, PeerNetworkFactory, PeerRaftRegistry, RegistryRaftHandler,
+    bootstrap_multi_voter, bootstrap_single_voter, dispatch_peer_rpc, mount_raft_handler_on_fabric,
+    start_raft, start_raft_peered, start_raft_peered_with_secret, wait_for_leader,
+};
 pub use crate::raft_store::RAFT_FORMAT_VERSION;
 pub use crate::topology::ControlPlaneTopology;
 
@@ -70,11 +71,13 @@ pub struct RaftGroup {
     pub group: GroupId,
     pub node_id: Uuid,
     pub store: RaftStore,
-    /// Openraft 0.10 runtime (spawned via [`start_raft`]).
+    /// Openraft 0.10 runtime (spawned via [`start_raft_peered_with_secret`]).
     pub raft: ControlRaft,
     pub role: RaftRole,
     pub leader: Option<Uuid>,
     pub voter_set: VoterSet,
+    /// `host:port` stored on this node's [`openraft::BasicNode`] at initialize.
+    pub local_addr: String,
     match_index: BTreeMap<Uuid, u64>,
     pub elections_total: AtomicU64,
 }
@@ -85,10 +88,16 @@ impl RaftGroup {
         group: GroupId,
         node_id: Uuid,
         voter_set: VoterSet,
+        registry: Arc<PeerRaftRegistry>,
+        join_secret: Arc<Vec<u8>>,
+        local_addr: String,
+        apply: Option<SharedApplyEngine>,
     ) -> Result<Self> {
         let store = RaftStore::open(data_dir, group).await?;
         let persist = group.raft_dir(data_dir);
-        let raft = start_raft(node_id, Some(persist)).await?;
+        let raft =
+            start_raft_peered_with_secret(node_id, registry, join_secret, Some(persist), apply)
+                .await?;
         Ok(Self {
             group,
             node_id,
@@ -97,6 +106,7 @@ impl RaftGroup {
             role: RaftRole::Follower,
             leader: None,
             voter_set,
+            local_addr,
             match_index: BTreeMap::new(),
             elections_total: AtomicU64::new(0),
         })
@@ -119,7 +129,7 @@ impl RaftGroup {
     /// Bootstrap openraft membership `{self}` and mark this node Leader (single-voter path).
     pub async fn become_leader(&mut self) -> Result<()> {
         let started = Instant::now();
-        bootstrap_single_voter(&self.raft, self.node_id).await?;
+        bootstrap_single_voter(&self.raft, self.node_id, self.local_addr.clone()).await?;
         self.role = RaftRole::Leader;
         self.leader = Some(self.node_id);
         let m = self.raft.metrics().borrow_watched().clone();
@@ -167,11 +177,14 @@ impl RaftGroup {
             return Err(ControlPlaneError::NotMember);
         }
 
-        // Prefer openraft client_write when alone (production single-voter / first-binary).
-        if net.is_none() && self.voter_set.voters.len() == 1 {
+        // Production path (no harness net): openraft client_write, including
+        // multi-voter sets. Quorum is the openraft membership, replicated
+        // through PeerNetwork. The in-process net stays the harness path.
+        if net.is_none() {
             let req = RaftAppRequest {
                 group: self.group,
                 body: body.clone(),
+                hlc: hlc.clone(),
             };
             let resp = self
                 .raft
@@ -224,26 +237,11 @@ impl RaftGroup {
             }
         }
 
-        // Single-voter majority is immediate; multi-voter needs acks.
-        let majority = self.voter_set.majority();
-        let acked = self
-            .match_index
-            .values()
-            .filter(|&&m| m >= index)
-            .count();
-        if acked >= majority || self.voter_set.voters.len() == 1 {
-            self.store.commit_index = index;
-            self.store.persist_meta().await?;
-            Ok(index)
-        } else if net.is_none() {
-            Err(ControlPlaneError::Minority {
-                group: self.group,
-            })
-        } else {
-            self.store.commit_index = index;
-            self.store.persist_meta().await?;
-            Ok(index)
-        }
+        // Harness net is present: record the local append as committed.
+        // Production quorum lives in the client_write path above.
+        self.store.commit_index = index;
+        self.store.persist_meta().await?;
+        Ok(index)
     }
 
     pub async fn handle_rpc(&mut self, from: Uuid, rpc: RaftRpc) -> Result<Option<RaftRpc>> {
@@ -284,8 +282,7 @@ impl RaftGroup {
                     self.store.append_records(&a.entries).await?;
                 }
                 if a.leader_commit > self.store.commit_index {
-                    self.store.commit_index =
-                        a.leader_commit.min(self.store.last_index());
+                    self.store.commit_index = a.leader_commit.min(self.store.last_index());
                     self.store.persist_meta().await?;
                 }
                 a.success = true;
@@ -298,10 +295,7 @@ impl RaftGroup {
     }
 
     /// Start an election; with in-process net, collect votes from peer groups.
-    pub async fn campaign(
-        &mut self,
-        peers: &BTreeMap<Uuid, Arc<Mutex<RaftGroup>>>,
-    ) -> Result<()> {
+    pub async fn campaign(&mut self, peers: &BTreeMap<Uuid, Arc<Mutex<RaftGroup>>>) -> Result<()> {
         if !self.voter_set.is_voter(&self.node_id) {
             return Err(ControlPlaneError::NotMember);
         }
@@ -349,9 +343,7 @@ impl RaftGroup {
             Ok(())
         } else {
             self.role = RaftRole::Follower;
-            Err(ControlPlaneError::Minority {
-                group: self.group,
-            })
+            Err(ControlPlaneError::Minority { group: self.group })
         }
     }
 }
@@ -360,7 +352,8 @@ impl RaftGroup {
 pub struct ControlPlane {
     pub data_dir: PathBuf,
     pub node_id: Uuid,
-    pub apply: SyncMutex<ApplyEngine>,
+    /// Shared with the openraft state machine so followers fold the same catalog.
+    pub apply: SharedApplyEngine,
     pub cluster_group: Mutex<Option<RaftGroup>>,
     pub namespace_groups: Mutex<BTreeMap<Uuid, RaftGroup>>,
     pub elections_total: AtomicU64,
@@ -373,6 +366,10 @@ pub struct ControlPlane {
     pub node_name: SyncMutex<String>,
     /// Raft peer registry for internodes mount (T061).
     pub raft_registry: Arc<PeerRaftRegistry>,
+    /// Join secret presented on outbound Raft TCP dials.
+    pub join_secret: Arc<Vec<u8>>,
+    /// This node's internode `host:port`, stored on its openraft `BasicNode`.
+    pub local_addr: String,
 }
 
 impl ControlPlane {
@@ -380,13 +377,16 @@ impl ControlPlane {
         data_dir: PathBuf,
         node_id: Uuid,
         node_name: String,
-        cluster: ClusterState,
+        apply: SharedApplyEngine,
         is_member: bool,
+        raft_registry: Arc<PeerRaftRegistry>,
+        join_secret: Arc<Vec<u8>>,
+        local_addr: String,
     ) -> Self {
         Self {
             data_dir,
             node_id,
-            apply: SyncMutex::new(ApplyEngine::new(cluster)),
+            apply,
             cluster_group: Mutex::new(None),
             namespace_groups: Mutex::new(BTreeMap::new()),
             elections_total: AtomicU64::new(0),
@@ -394,7 +394,9 @@ impl ControlPlane {
             metrics_aggs: SyncMutex::new(BTreeMap::new()),
             metrics: SyncMutex::new(None),
             node_name: SyncMutex::new(node_name),
-            raft_registry: Arc::new(PeerRaftRegistry::new()),
+            raft_registry,
+            join_secret,
+            local_addr,
         }
     }
 
@@ -404,20 +406,46 @@ impl ControlPlane {
         node_name: impl Into<String>,
         cluster_uuid: Uuid,
         cluster_name: impl Into<String>,
+        join_secret: Arc<Vec<u8>>,
+        local_addr: impl Into<String>,
     ) -> Result<Self> {
         let data_dir = data_dir.into();
         let node_name = node_name.into();
-        let cluster = ClusterState::bootstrap(
-            cluster_uuid,
-            cluster_name,
-            node_id,
-            node_name.clone(),
-        );
+        let local_addr = local_addr.into();
+        let registry = Arc::new(PeerRaftRegistry::new());
+        let mut cluster =
+            ClusterState::bootstrap(cluster_uuid, cluster_name, node_id, node_name.clone());
+        if !local_addr.is_empty() {
+            if let Some(m) = cluster.members.get_mut(&node_id) {
+                m.labels
+                    .insert("internodes_address".into(), local_addr.clone());
+            }
+        }
         let voter_set = cluster.voter_set.clone();
-        let mut group = RaftGroup::open(&data_dir, GroupId::Cluster, node_id, voter_set).await?;
+        let apply: SharedApplyEngine = Arc::new(SyncMutex::new(ApplyEngine::new(cluster)));
+        let mut group = RaftGroup::open(
+            &data_dir,
+            GroupId::Cluster,
+            node_id,
+            voter_set,
+            Arc::clone(&registry),
+            Arc::clone(&join_secret),
+            local_addr.clone(),
+            Some(Arc::clone(&apply)),
+        )
+        .await?;
         let started = Instant::now();
         group.become_leader().await?;
-        let cp = Self::empty_shell(data_dir, node_id, node_name.clone(), cluster, true);
+        let cp = Self::empty_shell(
+            data_dir,
+            node_id,
+            node_name.clone(),
+            apply,
+            true,
+            registry,
+            join_secret,
+            local_addr,
+        );
         cp.elections_total.store(1, Ordering::Relaxed);
         group.record_election_metric(None, &node_name, true, started.elapsed());
         *cp.cluster_group.lock().await = Some(group);
@@ -433,9 +461,13 @@ impl ControlPlane {
         node_id: Uuid,
         node_name: impl Into<String>,
         is_member: bool,
+        join_secret: Arc<Vec<u8>>,
+        local_addr: impl Into<String>,
     ) -> Result<Self> {
         let data_dir = data_dir.into();
         let node_name = node_name.into();
+        let local_addr = local_addr.into();
+        let registry = Arc::new(PeerRaftRegistry::new());
         let plan = RestorePlan::discover(&data_dir).await?;
         let stores = plan.open_stores(&data_dir).await?;
         let mut eng = ApplyEngine::new(ClusterState::bootstrap(
@@ -450,16 +482,30 @@ impl ControlPlane {
                 let _ = eng.apply_record(rec);
             }
         }
-        let cluster = eng.cluster.clone();
-        let namespaces = eng.namespaces.clone();
-        let voter_set = cluster.voter_set.clone();
-        let group = RaftGroup::open(&data_dir, GroupId::Cluster, node_id, voter_set).await?;
+        let voter_set = eng.cluster.voter_set.clone();
+        let apply: SharedApplyEngine = Arc::new(SyncMutex::new(eng));
+        let group = RaftGroup::open(
+            &data_dir,
+            GroupId::Cluster,
+            node_id,
+            voter_set,
+            Arc::clone(&registry),
+            Arc::clone(&join_secret),
+            local_addr.clone(),
+            Some(Arc::clone(&apply)),
+        )
+        .await?;
         // Do NOT call become_leader / initialize — existing openraft dir / election owns role.
-        let cp = Self::empty_shell(data_dir.clone(), node_id, node_name, cluster, is_member);
-        {
-            let mut a = cp.apply.lock();
-            a.namespaces = namespaces;
-        }
+        let cp = Self::empty_shell(
+            data_dir.clone(),
+            node_id,
+            node_name,
+            apply,
+            is_member,
+            registry,
+            join_secret,
+            local_addr,
+        );
         *cp.cluster_group.lock().await = Some(group);
         // Re-open namespace groups discovered on disk without bootstrap.
         for g in plan.groups {
@@ -475,7 +521,17 @@ impl ControlPlane {
                             v
                         })
                 };
-                let ng = RaftGroup::open(&data_dir, GroupId::Namespace(id), node_id, vs).await?;
+                let ng = RaftGroup::open(
+                    &data_dir,
+                    GroupId::Namespace(id),
+                    node_id,
+                    vs,
+                    Arc::clone(&cp.raft_registry),
+                    Arc::clone(&cp.join_secret),
+                    cp.local_addr.clone(),
+                    Some(Arc::clone(&cp.apply)),
+                )
+                .await?;
                 cp.namespace_groups.lock().await.insert(id, ng);
             }
         }
@@ -641,7 +697,7 @@ impl ControlPlane {
             } => Some(*id),
             _ => None,
         };
-        let maybe_vs = {
+        {
             let mut apply = self.apply.lock();
             apply.cluster.apply(op.clone(), hlc);
             if let Some(id) = created_ns {
@@ -660,23 +716,8 @@ impl ControlPlane {
             if let Some(id) = deleted_ns {
                 apply.namespaces.remove(&id);
             }
-            if let ClusterOp::AdmitMember { .. } = &op {
-                let ids = apply.cluster.member_ids_ordered();
-                if let Ok(vs) = first_binary_voter_set(GroupId::Cluster, &ids) {
-                    apply.cluster.voter_set = vs.clone();
-                    Some(vs)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            // AdmitMember adds a member only. Voters change through SetVoters.
         };
-        if let Some(vs) = maybe_vs {
-            if let Some(cg) = self.cluster_group.lock().await.as_mut() {
-                cg.voter_set = vs;
-            }
-        }
         // T062: start namespace Raft group with cluster voter set (+ learners).
         if let Some(id) = created_ns {
             self.start_namespace_group(id).await?;
@@ -690,10 +731,7 @@ impl ControlPlane {
 
     /// Append a typed `007` operation to the cluster group. The applied maps are
     /// changed only after `append_cluster` has committed on a voter majority.
-    pub async fn append_tenancy(
-        &self,
-        op: spacestorage_tenancy::TenancyOp,
-    ) -> Result<u64> {
+    pub async fn append_tenancy(&self, op: spacestorage_tenancy::TenancyOp) -> Result<u64> {
         let assigned_id = match &op {
             spacestorage_tenancy::TenancyOp::NamespaceCreate { name } => {
                 spacestorage_tenancy::name::validate_namespace_name(name)
@@ -713,7 +751,13 @@ impl ControlPlane {
                         "NamespaceExists{{name={new_name}}}"
                     )));
                 }
-                if !self.apply.lock().cluster.tenancy_namespaces.contains_key(id) {
+                if !self
+                    .apply
+                    .lock()
+                    .cluster
+                    .tenancy_namespaces
+                    .contains_key(id)
+                {
                     return Err(ControlPlaneError::Msg(format!(
                         "NamespaceNotFound{{name={id}}}"
                     )));
@@ -726,7 +770,7 @@ impl ControlPlane {
             tenancy_op: op,
             assigned_id,
         })
-            .await
+        .await
     }
 
     /// Cluster-applied tenancy read; does not contact a namespace group.
@@ -765,9 +809,17 @@ impl ControlPlane {
                     ControlPlaneError::Msg(format!("namespace {namespace_id} state missing"))
                 })?
         };
-        let mut ng =
-            RaftGroup::open(&self.data_dir, GroupId::Namespace(namespace_id), self.node_id, vs)
-                .await?;
+        let mut ng = RaftGroup::open(
+            &self.data_dir,
+            GroupId::Namespace(namespace_id),
+            self.node_id,
+            vs,
+            Arc::clone(&self.raft_registry),
+            Arc::clone(&self.join_secret),
+            self.local_addr.clone(),
+            Some(Arc::clone(&self.apply)),
+        )
+        .await?;
         // Single-voter first-binary: become leader locally when we are the sole voter.
         if ng.voter_set.voters.len() == 1 && ng.voter_set.is_voter(&self.node_id) {
             let started = Instant::now();
@@ -777,10 +829,7 @@ impl ControlPlane {
             ng.record_election_metric(metrics.as_deref(), &name, true, started.elapsed());
             self.elections_total.fetch_add(1, Ordering::Relaxed);
         }
-        self.namespace_groups
-            .lock()
-            .await
-            .insert(namespace_id, ng);
+        self.namespace_groups.lock().await.insert(namespace_id, ng);
         // Metrics aggregator lives only on the namespace primary (FR-013 / T068).
         let hb = Duration::from_millis(500);
         self.metrics_aggs
@@ -836,18 +885,24 @@ impl ControlPlane {
         type_name: &str,
     ) -> Result<u64> {
         let apply = self.apply.lock();
-        let ns = apply.namespaces.get(&namespace_id).ok_or_else(|| {
-            ControlPlaneError::Msg(format!("unknown namespace {namespace_id}"))
-        })?;
+        let ns = apply
+            .namespaces
+            .get(&namespace_id)
+            .ok_or_else(|| ControlPlaneError::Msg(format!("unknown namespace {namespace_id}")))?;
         fence_ordered_append(&ns.leases, container_id, presented_epoch, type_name)
     }
 
-    pub fn put_lease(&self, namespace_id: Uuid, lease: crate::lease::LeadershipLease) -> Result<()> {
+    pub fn put_lease(
+        &self,
+        namespace_id: Uuid,
+        lease: crate::lease::LeadershipLease,
+    ) -> Result<()> {
         let hlc = self.next_hlc();
         let mut apply = self.apply.lock();
-        let ns = apply.namespaces.get_mut(&namespace_id).ok_or_else(|| {
-            ControlPlaneError::Msg(format!("unknown namespace {namespace_id}"))
-        })?;
+        let ns = apply
+            .namespaces
+            .get_mut(&namespace_id)
+            .ok_or_else(|| ControlPlaneError::Msg(format!("unknown namespace {namespace_id}")))?;
         ns.put_lease(lease, hlc);
         Ok(())
     }
@@ -877,7 +932,8 @@ impl ControlPlane {
         &self,
         event: spacestorage_placement::PlacementEvent,
     ) -> Result<u64> {
-        self.append_cluster(ClusterOp::PlacementEvent { event }).await
+        self.append_cluster(ClusterOp::PlacementEvent { event })
+            .await
     }
 
     /// Membership roster for `apply_controlplane_roster` (T061).
@@ -897,7 +953,11 @@ impl ControlPlane {
                     }
                 },
                 incarnation: 1,
-                quorum_domain: "default".into(),
+                quorum_domain: m
+                    .labels
+                    .get("quorum_domain")
+                    .cloned()
+                    .unwrap_or_else(|| "default".into()),
                 voter: apply.cluster.voter_set.is_voter(&m.node_id),
                 labels: m.labels.clone(),
             })
@@ -908,9 +968,9 @@ impl ControlPlane {
         match group {
             GroupId::Cluster => {
                 let g = self.cluster_group.lock().await;
-                let cg = g.as_ref().ok_or_else(|| {
-                    ControlPlaneError::Msg("cluster group not started".into())
-                })?;
+                let cg = g
+                    .as_ref()
+                    .ok_or_else(|| ControlPlaneError::Msg("cluster group not started".into()))?;
                 Ok(RaftStatusView {
                     group,
                     term: cg.store.current_term,
@@ -941,9 +1001,10 @@ impl ControlPlane {
 
     pub fn leases_view(&self, namespace_id: Uuid) -> Result<Vec<crate::lease::LeadershipLease>> {
         let apply = self.apply.lock();
-        let ns = apply.namespaces.get(&namespace_id).ok_or_else(|| {
-            ControlPlaneError::Msg(format!("unknown namespace {namespace_id}"))
-        })?;
+        let ns = apply
+            .namespaces
+            .get(&namespace_id)
+            .ok_or_else(|| ControlPlaneError::Msg(format!("unknown namespace {namespace_id}")))?;
         Ok(ns.leases.values().cloned().collect())
     }
 
@@ -974,21 +1035,48 @@ impl ControlPlane {
         }
     }
 
-    /// Admit a member and expand voters per first-binary table.
-    pub async fn admit_member(
+    /// Admit a member. Voters stay unchanged until an explicit [`MembershipOp::SetVoters`].
+    pub async fn admit_member(&self, node_id: Uuid, node_name: impl Into<String>) -> Result<()> {
+        self.admit_member_with_labels(node_id, node_name, BTreeMap::new())
+            .await
+    }
+
+    /// Admit a member with labels (must include `internodes_address` for peer dial).
+    pub async fn admit_member_with_labels(
         &self,
         node_id: Uuid,
         node_name: impl Into<String>,
+        labels: BTreeMap<String, String>,
     ) -> Result<()> {
+        let addr = labels.get("internodes_address").cloned();
         self.append_cluster(ClusterOp::AdmitMember {
             record: MemberRecord {
                 node_id,
                 node_name: node_name.into(),
                 status: MemberStatus::Ready,
-                labels: BTreeMap::new(),
+                labels,
             },
         })
         .await?;
+        // Register as an openraft learner so the leader can replicate before SetVoters.
+        if let Some(addr) = addr {
+            if let Some(cg) = self.cluster_group.lock().await.as_ref() {
+                if cg.is_leader() {
+                    let node = openraft::BasicNode::new(addr);
+                    match cg.raft.add_learner(node_id, node, true).await {
+                        Ok(_) => {}
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if !msg.contains("already") && !msg.contains("Exists") {
+                                return Err(ControlPlaneError::Msg(format!(
+                                    "add_learner {node_id}: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1016,16 +1104,72 @@ impl ControlPlane {
     }
 
     pub async fn voter_op(&self, op: MembershipOp) -> Result<()> {
-        let (vs, members) = {
+        let (vs, members, member_addrs) = {
             let a = self.apply.lock();
+            let addrs: BTreeMap<Uuid, String> = a
+                .cluster
+                .members
+                .iter()
+                .filter_map(|(id, m)| {
+                    m.labels
+                        .get("internodes_address")
+                        .cloned()
+                        .map(|addr| (*id, addr))
+                })
+                .collect();
             (
                 a.cluster.voter_set.clone(),
                 a.cluster.members.keys().copied().collect::<BTreeSet<_>>(),
+                addrs,
             )
         };
         let next = crate::ops::propose_membership_op(&vs, op, &members)?;
-        self.append_cluster(ClusterOp::SetVoterSet { voter_set: next })
-            .await?;
+        // Ensure every new voter is an openraft learner with a dialable address
+        // before the joint membership change.
+        {
+            let g = self.cluster_group.lock().await;
+            let cg = g
+                .as_ref()
+                .ok_or_else(|| ControlPlaneError::Msg("cluster group not started".into()))?;
+            if !cg.is_leader() {
+                return Err(ControlPlaneError::NotLeader {
+                    group: GroupId::Cluster,
+                    leader: cg.leader,
+                });
+            }
+            for id in &next.voters {
+                if *id == cg.node_id {
+                    continue;
+                }
+                let addr = member_addrs.get(id).cloned().ok_or_else(|| {
+                    ControlPlaneError::Msg(format!(
+                        "SetVoters: member {id} has no internodes_address label"
+                    ))
+                })?;
+                let node = openraft::BasicNode::new(addr);
+                match cg.raft.add_learner(*id, node, true).await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if !msg.contains("already") && !msg.contains("Exists") {
+                            return Err(ControlPlaneError::Msg(format!("add_learner {id}: {e}")));
+                        }
+                    }
+                }
+            }
+            let voter_ids: BTreeSet<Uuid> = next.voters.iter().copied().collect();
+            cg.raft
+                .change_membership(voter_ids, false)
+                .await
+                .map_err(|e| ControlPlaneError::Msg(format!("change_membership: {e}")))?;
+        }
+        self.append_cluster(ClusterOp::SetVoterSet {
+            voter_set: next.clone(),
+        })
+        .await?;
+        if let Some(cg) = self.cluster_group.lock().await.as_mut() {
+            cg.voter_set = next;
+        }
         Ok(())
     }
 }

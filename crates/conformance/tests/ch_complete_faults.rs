@@ -440,7 +440,11 @@ async fn setup(engine: &Arc<ColumnarEngine>, seam: &str) -> u64 {
             .await;
             // Rows 1..=3 are expired; row 4 is live.
             for id in 1..=ACKED_ROWS {
-                let day = if id < ACKED_ROWS { "'1970-01-02'" } else { "'2100-01-01'" };
+                let day = if id < ACKED_ROWS {
+                    "'1970-01-02'"
+                } else {
+                    "'2100-01-01'"
+                };
                 insert(engine, &format!("INSERT INTO ttt VALUES ({day}, {id})")).await;
             }
             ACKED_ROWS
@@ -578,6 +582,8 @@ async fn topology_for(root: &Path) -> (Arc<ControlPlaneTopology>, Uuid, Uuid) {
             "rs",
             Uuid::now_v7(),
             "lab",
+            std::sync::Arc::new(Vec::new()),
+            "inproc://local",
         )
         .await
         .expect("control-plane bootstrap"),
@@ -705,9 +711,8 @@ async fn assert_insert_rows(engine: &Arc<ColumnarEngine>, seam: &str) {
 }
 
 async fn assert_composite_rows(engine: &Arc<ColumnarEngine>, seam: &str) {
-    let rows = ch::result_rows(
-        &select(engine, "c", "SELECT id, a, tup, m, na FROM c ORDER BY id").await,
-    );
+    let rows =
+        ch::result_rows(&select(engine, "c", "SELECT id, a, tup, m, na FROM c ORDER BY id").await);
     let present: Vec<u64> = rows
         .iter()
         .map(|row| match row.first() {
@@ -761,8 +766,7 @@ async fn assert_composite_rows(engine: &Arc<ColumnarEngine>, seam: &str) {
 }
 
 async fn assert_mutation_rows(engine: &Arc<ColumnarEngine>, seam: &str) {
-    let rows =
-        ch::result_rows(&select(engine, "m", "SELECT id, v FROM m ORDER BY id").await);
+    let rows = ch::result_rows(&select(engine, "m", "SELECT id, v FROM m ORDER BY id").await);
     assert_eq!(rows.len(), ACKED_ROWS as usize, "child [{seam}]: {rows:?}");
     for row in &rows {
         assert_eq!(
@@ -783,8 +787,7 @@ async fn assert_mutation_rows(engine: &Arc<ColumnarEngine>, seam: &str) {
 }
 
 async fn assert_schema_rows(engine: &Arc<ColumnarEngine>, seam: &str) {
-    let rows =
-        ch::result_rows(&select(engine, "t", "SELECT id, n FROM t ORDER BY id").await);
+    let rows = ch::result_rows(&select(engine, "t", "SELECT id, n FROM t ORDER BY id").await);
     let ids: Vec<u64> = rows
         .iter()
         .map(|row| match row.first() {
@@ -873,11 +876,14 @@ async fn assert_transfer_rows(engine: &Arc<ColumnarEngine>, seam: &str, root: &P
     // Boot reaps the renamed-but-unpublished part: only the receiver's own part
     // file remains.
     let table_id = live(engine, "events").table_id;
-    let table_dir = root.join("receiver").join("tables").join(table_id.to_string());
+    let table_dir = root
+        .join("receiver")
+        .join("tables")
+        .join(table_id.to_string());
     let mut part_files = Vec::new();
-    for entry in std::fs::read_dir(&table_dir).unwrap_or_else(|error| {
-        panic!("child [{seam}] table dir {}: {error}", table_dir.display())
-    }) {
+    for entry in std::fs::read_dir(&table_dir)
+        .unwrap_or_else(|error| panic!("child [{seam}] table dir {}: {error}", table_dir.display()))
+    {
         let name = entry.unwrap().file_name().to_string_lossy().to_string();
         if name.ends_with(".part") {
             part_files.push(name);
@@ -1032,10 +1038,7 @@ fn every_declared_seam_has_a_case() {
     .unwrap();
     for seam in seams {
         let scenario = scenario(seam);
-        assert!(
-            !scenario.is_empty(),
-            "seam {seam} has no scenario"
-        );
+        assert!(!scenario.is_empty(), "seam {seam} has no scenario");
         assert!(
             source.contains(&format!("\"{seam}\"")),
             "seam {seam} has no case in ch_complete_faults"

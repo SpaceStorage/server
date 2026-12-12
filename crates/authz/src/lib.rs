@@ -3,27 +3,28 @@
 
 pub mod access_key;
 pub mod affordances;
-pub mod grant;
 pub mod audit;
 pub mod bootstrap;
 pub mod error;
+pub mod grant;
 pub mod permission;
 pub mod principal;
 pub mod scram;
 pub mod session;
 
 pub use access_key::{AccessKeyRecord, AccessKeyStore};
+pub use affordances::{Affordances, affordances_for_grant, affordances_for_session};
+pub use audit::{AuditEntry, AuditListError, AuditListParams, AuditLog, SharedAuditLog};
 pub use error::AuthzError;
-pub use permission::{role_put_custom, Authorizer, CustomRole, Resource, Verb};
+pub use grant::{BindingView, EffectiveGrant, GrantInputs, compute_effective_grant};
+pub use permission::{Authorizer, CustomRole, Resource, Verb, role_put_custom};
 pub use principal::{
     BasicVerifier, DigestHa1ByRealm, LoginName, PrincipalId, PrincipalRecord, PrincipalStore,
 };
-pub use affordances::{affordances_for_grant, affordances_for_session, Affordances};
-pub use grant::{
-    compute_effective_grant, BindingView, EffectiveGrant, GrantInputs,
+pub use session::{
+    Session, SessionToken, SessionTokenStore, csrf_tokens_equal, mint_hmac_session,
+    validate_hmac_session,
 };
-pub use audit::{AuditEntry, AuditListError, AuditListParams, AuditLog, SharedAuditLog};
-pub use session::{csrf_tokens_equal, Session, SessionToken, SessionTokenStore};
 
 pub const SCRAM_ITERATIONS_DEFAULT: u32 = 16384;
 

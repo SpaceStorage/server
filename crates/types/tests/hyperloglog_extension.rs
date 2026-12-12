@@ -7,7 +7,7 @@
 //! baseline descriptor was reduced or replaced.
 
 use spacestorage_types::{
-    HyperLogLog, Kind, L0Catalog, L0_CREATABLE, L0_NOT_CREATABLE, Level, StorageModeChoice,
+    HyperLogLog, Kind, L0_CREATABLE, L0_NOT_CREATABLE, L0Catalog, Level, StorageModeChoice,
     TypeCatalog,
 };
 
@@ -106,13 +106,22 @@ fn baseline_descriptors_unchanged_by_the_extension() {
     // Every baseline descriptor the first-binary catalog already registered is
     // still present with its original level/kind.
     assert_eq!(cat.get("kv_store").map(|d| d.level), Some(Level::L3));
-    assert_eq!(cat.get("relational_table").map(|d| d.level), Some(Level::L3));
+    assert_eq!(
+        cat.get("relational_table").map(|d| d.level),
+        Some(Level::L3)
+    );
     assert_eq!(cat.get("document_store").map(|d| d.level), Some(Level::L3));
-    assert_eq!(cat.get("object_collection").map(|d| d.level), Some(Level::L3));
+    assert_eq!(
+        cat.get("object_collection").map(|d| d.level),
+        Some(Level::L3)
+    );
     assert_eq!(cat.get("bitmap").map(|d| d.kind), Some(Kind::DataStructure));
     assert_eq!(cat.get("bloom_filter").map(|d| d.level), Some(Level::L0));
     assert_eq!(cat.get("wal").map(|d| d.kind), Some(Kind::StoragePrimitive));
-    assert_eq!(cat.get("lsm_tree").map(|d| d.kind), Some(Kind::StorageLayout));
+    assert_eq!(
+        cat.get("lsm_tree").map(|d| d.kind),
+        Some(Kind::StorageLayout)
+    );
     assert_eq!(cat.get("union").map(|d| d.level), Some(Level::L4));
 
     // The extension replaced no baseline: every descriptor except

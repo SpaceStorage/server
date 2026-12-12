@@ -23,17 +23,24 @@
 //! cluster-scoped migrate/backup jobs (cross-namespace, placement, multi-ns backup).
 //! Same-namespace transform/copy MAY instead append to the namespace Raft group; the
 //! in-memory `JobStore` hydrates from both. Never schemas/definitions here.
+//!
+//! ## Later catalogs (L0, legal hold, CDC, composition)
+//!
+//! [`ClusterOp::UpsertL0Container`], [`ClusterOp::UpsertLegalHold`] /
+//! [`ClusterOp::ReleaseLegalHold`], [`ClusterOp::UpsertCdcStream`], and
+//! [`ClusterOp::UpsertComposition`] are additive catalog rows. Creating one
+//! appends the row; every voter applies it, so a survivor's
+//! [`ClusterState`] still lists the object after the leader process is gone.
+//! Schemas and container definitions stay on the namespace log (FR-003).
 
 use crate::group::GroupId;
 use crate::membership::VoterSet;
 use serde::{Deserialize, Serialize};
 use spacestorage_clocks::HlcStamp;
-use spacestorage_placement::{apply_placement_event, DescribeSnapshot, PlacementEvent};
-use spacestorage_tenancy::{NamespaceRecord, TenancyOp};
+use spacestorage_placement::{DescribeSnapshot, PlacementEvent, apply_placement_event};
+use spacestorage_query::distributed::{DdlTaskStatus, DistributedDdlTaskView, ReplicatedPart};
 use spacestorage_tenancy::roles::{Role, RoleBinding};
-use spacestorage_query::distributed::{
-    DdlTaskStatus, DistributedDdlTaskView, ReplicatedPart,
-};
+use spacestorage_tenancy::{NamespaceRecord, TenancyOp};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -161,6 +168,18 @@ pub struct ClusterState {
     /// Additive cluster-log payload for 010 data_* JobRecord JSON (T061).
     #[serde(default)]
     pub data_jobs: BTreeMap<Uuid, serde_json::Value>,
+    /// L0 container catalog rows (`id`, namespace, name, type, mode).
+    #[serde(default)]
+    pub l0_containers: BTreeMap<Uuid, serde_json::Value>,
+    /// Legal-hold catalog rows. Release removes the id.
+    #[serde(default)]
+    pub legal_holds: BTreeMap<Uuid, serde_json::Value>,
+    /// Named CDC stream catalog rows.
+    #[serde(default)]
+    pub cdc_streams: BTreeMap<Uuid, serde_json::Value>,
+    /// L4 composition catalog rows.
+    #[serde(default)]
+    pub compositions: BTreeMap<Uuid, serde_json::Value>,
     /// Per-member drive inventory published into the cluster log (FR-003 / T065).
     #[serde(default)]
     pub drives: BTreeMap<Uuid, Vec<DriveInventory>>,
@@ -191,7 +210,12 @@ pub struct ClusterState {
 }
 
 impl ClusterState {
-    pub fn bootstrap(cluster_uuid: Uuid, cluster_name: impl Into<String>, self_id: Uuid, self_name: impl Into<String>) -> Self {
+    pub fn bootstrap(
+        cluster_uuid: Uuid,
+        cluster_name: impl Into<String>,
+        self_id: Uuid,
+        self_name: impl Into<String>,
+    ) -> Self {
         let mut members = BTreeMap::new();
         members.insert(
             self_id,
@@ -214,6 +238,10 @@ impl ClusterState {
             roles: serde_json::json!({}),
             kafka_ingests: BTreeMap::new(),
             data_jobs: BTreeMap::new(),
+            l0_containers: BTreeMap::new(),
+            legal_holds: BTreeMap::new(),
+            cdc_streams: BTreeMap::new(),
+            compositions: BTreeMap::new(),
             drives: BTreeMap::new(),
             memory: BTreeMap::new(),
             replica_describe: DescribeSnapshot::default(),
@@ -241,19 +269,35 @@ impl ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClusterOp {
-    AdmitMember { record: MemberRecord },
-    CreateNamespace { id: Uuid, name: String },
-    RenameNamespace { id: Uuid, new_name: String },
-    DeleteNamespace { id: Uuid },
+    AdmitMember {
+        record: MemberRecord,
+    },
+    CreateNamespace {
+        id: Uuid,
+        name: String,
+    },
+    RenameNamespace {
+        id: Uuid,
+        new_name: String,
+    },
+    DeleteNamespace {
+        id: Uuid,
+    },
     /// A tenancy operation with a leader-assigned id for deterministic create apply.
     Tenancy {
         tenancy_op: TenancyOp,
         #[serde(default)]
         assigned_id: Option<Uuid>,
     },
-    SetRoles { roles: serde_json::Value },
-    SetExclusiveData { on: bool },
-    SetVoterSet { voter_set: VoterSet },
+    SetRoles {
+        roles: serde_json::Value,
+    },
+    SetExclusiveData {
+        on: bool,
+    },
+    SetVoterSet {
+        voter_set: VoterSet,
+    },
     /// Publish member drive inventory (FR-003); never carries schemas/definitions.
     PublishDrives {
         node_id: Uuid,
@@ -265,22 +309,56 @@ pub enum ClusterOp {
         memory: MemoryInventory,
     },
     /// Upsert Kafka ingest declaration (009) into the cluster log (additive T073).
-    UpsertKafkaIngest { decl: serde_json::Value },
+    UpsertKafkaIngest {
+        decl: serde_json::Value,
+    },
     /// Delete Kafka ingest by id (009).
-    DeleteKafkaIngest { id: Uuid },
+    DeleteKafkaIngest {
+        id: Uuid,
+    },
     /// Upsert 010 data_* JobRecord (cluster-scoped jobs; T061).
-    UpsertDataJob { job: serde_json::Value },
+    UpsertDataJob {
+        job: serde_json::Value,
+    },
     /// Delete a finished/cancelled data job from the cluster log.
-    DeleteDataJob { id: Uuid },
+    DeleteDataJob {
+        id: Uuid,
+    },
+    /// Upsert one L0 catalog row (operational cluster). JSON includes `id`.
+    UpsertL0Container {
+        record: serde_json::Value,
+    },
+    /// Upsert one legal hold. JSON includes `id`.
+    UpsertLegalHold {
+        hold: serde_json::Value,
+    },
+    /// Drop one legal hold from the cluster catalog.
+    ReleaseLegalHold {
+        id: Uuid,
+    },
+    /// Upsert one CDC stream catalog row. JSON includes `id`.
+    UpsertCdcStream {
+        record: serde_json::Value,
+    },
+    /// Upsert one composition catalog row. JSON includes `id`.
+    UpsertComposition {
+        record: serde_json::Value,
+    },
     /// `004` placement event (`ReplicaHealth`, …). Never schemas or container definitions.
-    PlacementEvent { event: PlacementEvent },
+    PlacementEvent {
+        event: PlacementEvent,
+    },
     /// Declare or replace one named cluster topology (`025` W4 `FR-CH-134`).
     /// Additive metadata: it names members/replicas, never a schema.
-    UpsertClusterTopology { topology: ClusterTopologyRecord },
+    UpsertClusterTopology {
+        topology: ClusterTopologyRecord,
+    },
     /// Register/merge one `ReplicatedMergeTree` group (`025` W4
     /// `FR-CH-104/154`). Validation happens before the append; this apply is
     /// the applied-state merge every node sees.
-    UpsertReplicationGroup { group: ReplicationGroupRecord },
+    UpsertReplicationGroup {
+        group: ReplicationGroupRecord,
+    },
     /// Publish one replica's applied part set and position (`025` W4
     /// `FR-CH-143/144/150`). Identity, epoch and part immutability are validated
     /// before the append (`ControlPlane::publish_replica_parts`); this apply is
@@ -297,7 +375,9 @@ pub enum ClusterOp {
     /// Record one durable `ON CLUSTER` DDL task before any shard is contacted
     /// (`025` W4 `FR-CH-135`). Applying the same task id twice is a no-op: the
     /// first record stands.
-    CreateDistributedDdl { task: DistributedDdlTaskView },
+    CreateDistributedDdl {
+        task: DistributedDdlTaskView,
+    },
     /// Record one host's DDL outcome (`025` W4 `FR-CH-135/136/211`). The update
     /// is keyed by task id and entry, so it is idempotent and never creates a
     /// second row.
@@ -312,6 +392,13 @@ pub enum ClusterOp {
         #[serde(default)]
         query_duration_ms: u64,
     },
+}
+
+fn json_record_id(v: &serde_json::Value) -> Option<Uuid> {
+    v.get("id").and_then(|id| match id {
+        serde_json::Value::String(s) => Uuid::parse_str(s).ok(),
+        other => serde_json::from_value::<Uuid>(other.clone()).ok(),
+    })
 }
 
 impl ClusterState {
@@ -360,13 +447,7 @@ impl ClusterState {
                 self.memory.insert(node_id, memory);
             }
             ClusterOp::UpsertKafkaIngest { decl } => {
-                let id = decl
-                    .get("id")
-                    .and_then(|v| match v {
-                        serde_json::Value::String(s) => Uuid::parse_str(s).ok(),
-                        other => serde_json::from_value::<Uuid>(other.clone()).ok(),
-                    });
-                if let Some(id) = id {
+                if let Some(id) = json_record_id(&decl) {
                     self.kafka_ingests.insert(id, decl);
                 }
             }
@@ -374,24 +455,42 @@ impl ClusterState {
                 self.kafka_ingests.remove(&id);
             }
             ClusterOp::UpsertDataJob { job } => {
-                let id = job
-                    .get("id")
-                    .and_then(|v| match v {
-                        serde_json::Value::String(s) => Uuid::parse_str(s).ok(),
-                        other => serde_json::from_value::<Uuid>(other.clone()).ok(),
-                    });
-                if let Some(id) = id {
+                if let Some(id) = json_record_id(&job) {
                     self.data_jobs.insert(id, job);
                 }
             }
             ClusterOp::DeleteDataJob { id } => {
                 self.data_jobs.remove(&id);
             }
+            ClusterOp::UpsertL0Container { record } => {
+                if let Some(id) = json_record_id(&record) {
+                    self.l0_containers.insert(id, record);
+                }
+            }
+            ClusterOp::UpsertLegalHold { hold } => {
+                if let Some(id) = json_record_id(&hold) {
+                    self.legal_holds.insert(id, hold);
+                }
+            }
+            ClusterOp::ReleaseLegalHold { id } => {
+                self.legal_holds.remove(&id);
+            }
+            ClusterOp::UpsertCdcStream { record } => {
+                if let Some(id) = json_record_id(&record) {
+                    self.cdc_streams.insert(id, record);
+                }
+            }
+            ClusterOp::UpsertComposition { record } => {
+                if let Some(id) = json_record_id(&record) {
+                    self.compositions.insert(id, record);
+                }
+            }
             ClusterOp::PlacementEvent { event } => {
                 apply_placement_event(&mut self.replica_describe, &event);
             }
             ClusterOp::UpsertClusterTopology { topology } => {
-                self.cluster_topologies.insert(topology.cluster.clone(), topology);
+                self.cluster_topologies
+                    .insert(topology.cluster.clone(), topology);
             }
             ClusterOp::UpsertReplicationGroup { group } => {
                 self.replication_groups.insert(group.group.clone(), group);
@@ -399,9 +498,7 @@ impl ClusterState {
             ClusterOp::CreateDistributedDdl { task } => {
                 // Idempotent per task id: a replayed create never replaces the
                 // record (and never resets a status a later op has advanced).
-                self.distributed_ddl
-                    .entry(task.task_id)
-                    .or_insert(task);
+                self.distributed_ddl.entry(task.task_id).or_insert(task);
             }
             ClusterOp::UpdateDistributedDdlShard {
                 task_id,
@@ -439,8 +536,7 @@ impl ClusterState {
                         .find(|member| member.replica == replica)
                     {
                         if member.node_id == node_id && member.epoch == epoch {
-                            member.applied_position =
-                                member.applied_position.max(applied_position);
+                            member.applied_position = member.applied_position.max(applied_position);
                             for part in parts {
                                 if member
                                     .parts
@@ -553,5 +649,51 @@ mod tests {
         assert_eq!(rows[0].health, ReplicaHealth::Behind);
         // Cluster log still has no schema/definition maps — only describe rows.
         assert!(st.namespaces.is_empty());
+    }
+
+    #[test]
+    fn later_catalog_ops_survive_apply() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let hlc = HlcStamp {
+            domain_id: "cluster".into(),
+            physical_micros: 1,
+            logical: 0,
+            node_id: self_id,
+        };
+        let l0_id = Uuid::from_u128(1);
+        let hold_id = Uuid::from_u128(2);
+        let cdc_id = Uuid::from_u128(3);
+        let comp_id = Uuid::from_u128(4);
+        st.apply(
+            ClusterOp::UpsertL0Container {
+                record: serde_json::json!({"id": l0_id, "namespace": "acme", "name": "ht"}),
+            },
+            hlc.clone(),
+        );
+        st.apply(
+            ClusterOp::UpsertLegalHold {
+                hold: serde_json::json!({"id": hold_id, "namespace": "acme"}),
+            },
+            hlc.clone(),
+        );
+        st.apply(
+            ClusterOp::UpsertCdcStream {
+                record: serde_json::json!({"id": cdc_id, "name": "orders"}),
+            },
+            hlc.clone(),
+        );
+        st.apply(
+            ClusterOp::UpsertComposition {
+                record: serde_json::json!({"id": comp_id, "name": "fed"}),
+            },
+            hlc.clone(),
+        );
+        assert!(st.l0_containers.contains_key(&l0_id));
+        assert!(st.legal_holds.contains_key(&hold_id));
+        assert!(st.cdc_streams.contains_key(&cdc_id));
+        assert!(st.compositions.contains_key(&comp_id));
+        st.apply(ClusterOp::ReleaseLegalHold { id: hold_id }, hlc);
+        assert!(!st.legal_holds.contains_key(&hold_id));
     }
 }

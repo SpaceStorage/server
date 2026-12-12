@@ -37,17 +37,18 @@ pub use catalog::{
     Catalog, ContainerCatalog, DurableCreateHook, DurableDeleteHook, DurablePutHook, TypeCatalog,
     WriteInterceptorHook,
 };
+pub use cdc::{CdcCatalog, CdcEvent, CdcOp, CdcStream, CdcStreamSummary, CdcSyncRow};
+pub use composition::{
+    Composition, CompositionCatalog, CompositionKind, CompositionMember, CompositionSyncRow,
+    L4_COMPOSITIONS, PlanetaryPlacement,
+};
 pub use cql::{
     BigInt, CqlDecimal, CqlDuration, CqlType, CqlTypeError, CqlValue, CqlValueError,
     civil_from_days, days_from_civil, format_date_days, format_duration, format_time_nanos,
     format_timestamp_millis, format_uuid, parse_date_days, parse_duration, parse_iso8601_millis,
     parse_time_nanos, parse_uuid, split_once_top_level, split_top_level,
 };
-pub use cdc::{CdcCatalog, CdcEvent, CdcOp, CdcStream, CdcStreamSummary};
-pub use composition::{
-    Composition, CompositionCatalog, CompositionKind, CompositionMember, L4_COMPOSITIONS,
-    PlanetaryPlacement,
-};
+pub use decimal::{DecimalValue, MAX_DECIMAL_PRECISION, compare_decimal_text};
 pub use definition::{
     ContainerDefinition, EncryptionAlgorithm, EncryptionDeclaration, EncryptionScope,
     StorageModeChoice,
@@ -57,21 +58,19 @@ pub use descriptor::{
     TypeDescriptor, VECTOR_OPERATION_SPECS, VECTOR_OPERATIONS, vector_operation_spec,
 };
 pub use error::TypeError;
-pub use ident::{ContainerId, ContainerName, NamespaceName, new_container_id};
+pub use ident::{ContainerId, ContainerName, NamespaceName, container_id_for, new_container_id};
 pub use l0::{
     HyperLogLog, L0_CREATABLE, L0_NOT_CREATABLE, L0Catalog, L0Container, L0ContainerSummary,
-    L0CreateRequest, hll_hash64,
+    L0CreateRequest, L0SyncRow, hll_hash64,
 };
-pub use decimal::{DecimalValue, MAX_DECIMAL_PRECISION, compare_decimal_text};
 pub use schema::{
     AGGREGATE_STATE_CODEC_VERSION, AGGREGATE_STATE_FUNCTIONS, ContainerSchema,
     DEFAULT_DYNAMIC_MAX_TYPES, DEFAULT_JSON_MAX_DYNAMIC_DEPTH, DEFAULT_JSON_MAX_DYNAMIC_PATHS,
     DEFAULT_JSON_MAX_DYNAMIC_TYPES, DEFAULT_LOW_CARDINALITY_MAX_DICTIONARY, EnumEntry, EnumMapping,
-    Field, FixedTimeZone, MAX_COMPOSITE_TYPE_DEPTH, MAX_VARIANT_TYPES,
-    SIMPLE_AGGREGATE_FUNCTIONS, ScoreOrder, VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, ValueDomain,
-    VectorDatatype, VectorMetric, validate_vector_field,
+    Field, FixedTimeZone, MAX_COMPOSITE_TYPE_DEPTH, MAX_VARIANT_TYPES, SIMPLE_AGGREGATE_FUNCTIONS,
+    ScoreOrder, VECTOR_MAX_DIMS, VECTOR_MIN_DIMS, ValueDomain, VectorDatatype, VectorMetric,
+    validate_vector_field,
 };
-pub use wide::{Int256, Uint256};
 pub use search_inventory::{
     DOCUMENT_INDEX_OPERATIONS, DOCUMENT_INDEX_TYPE, SEARCH_INDEX_OPERATIONS, SEARCH_INDEX_TYPE,
     document_index_descriptor, search_descriptors, search_index_descriptor,
@@ -90,6 +89,7 @@ pub use vector_inventory::{
     VECTOR_PAYLOAD_INDEX_KINDS, VECTOR_QUANTIZATION_MODES, VECTOR_QUERY_OPERATIONS,
     VECTOR_SEARCH_TYPE, VectorRegistry,
 };
+pub use wide::{Int256, Uint256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum L3Model {
@@ -148,10 +148,7 @@ impl L3Model {
     pub fn schema_required(self) -> bool {
         matches!(
             self,
-            Self::RelationalTable
-                | Self::TimeSeries
-                | Self::CassandraTable
-                | Self::ColumnarTable
+            Self::RelationalTable | Self::TimeSeries | Self::CassandraTable | Self::ColumnarTable
         )
     }
 

@@ -4,14 +4,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
-use spacestorage_types::ContainerCatalog;
+use spacestorage_types::{ContainerCatalog, ContainerId, StorageModeChoice};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::block::{BlockKind, BlockRegistry, BlockRequest, effective_timeout, parse_block};
+use crate::commands::txn::TxnState;
 use crate::commands::{RedisReply, SessionState, dispatch, list, stream, zset};
 use crate::pubsub::{PubSubBus, PushFrame};
 use crate::resp::{RespError, RespValue, encode, try_decode};
@@ -25,6 +27,49 @@ const BLOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Process-unique connection ids for the pub/sub bus (`017` US3).
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Persistent SET/DEL the coordinator must ack before the client succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentMutation {
+    pub container_id: ContainerId,
+    pub key: String,
+    pub value: Option<Vec<u8>>,
+}
+
+/// Persistent GET. A single local replica stays on the catalog path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentRead {
+    pub container_id: ContainerId,
+    pub key: String,
+    /// `one` (product default) or `quorum`. Session `CONFIG SET read_quorum`.
+    pub consistency: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadDecision {
+    /// One replica: read the local catalog (TTL and canonical decode stay there).
+    Local,
+    /// Quorum value. `None` is a miss or a tombstone.
+    Value(Option<Vec<u8>>),
+}
+
+/// Async durable quorum. Invoked from the serve loop, never from the sync catalog hook.
+#[async_trait]
+pub trait WriteQuorum: Send + Sync {
+    async fn replicate(&self, write: PersistentMutation) -> Result<(), String>;
+    async fn read_key(&self, read: PersistentRead) -> Result<ReadDecision, String>;
+}
+
+/// `SET NX`/`XX` that will not mutate does not need a quorum round.
+pub(crate) fn set_should_replicate(nx: bool, xx: bool, exists: bool) -> bool {
+    if nx && exists {
+        return false;
+    }
+    if xx && !exists {
+        return false;
+    }
+    true
+}
 
 pub struct RedisHandler {
     pub catalog: Arc<RwLock<ContainerCatalog>>,
@@ -56,6 +101,8 @@ pub struct RedisHandler {
     /// Wired vector capability (020 T108); `None` before the complete-product
     /// vector wiring, so `SS.*` is refused naming the dialect and the element.
     pub vector: Option<spacestorage_query::capability::SharedVectorCapability>,
+    /// Leaderless durable quorum for persistent SET/DEL/GET. Absent in unit tests.
+    pub write_quorum: Option<Arc<dyn WriteQuorum>>,
 }
 
 impl RedisHandler {
@@ -86,7 +133,14 @@ impl RedisHandler {
             max_block: None,
             node_info: Arc::new(spacestorage_protocol_core::StandaloneNodeInfo::new()),
             vector: None,
+            write_quorum: None,
         }
+    }
+
+    /// Persistent writes wait for this coordinator before the client is acked.
+    pub fn with_write_quorum(mut self, quorum: Arc<dyn WriteQuorum>) -> Self {
+        self.write_quorum = Some(quorum);
+        self
     }
 
     /// Wire a shared vector capability into every connection of this handler
@@ -197,6 +251,7 @@ impl RedisHandler {
             stats: Arc::clone(&self.stats),
             node_info: Arc::clone(&self.node_info),
             max_block: self.max_block,
+            read_quorum: "one".into(),
             client_name: None,
             vector: self.vector.clone(),
         };
@@ -210,7 +265,7 @@ impl RedisHandler {
                 match try_decode(&mut buf) {
                     Ok(None) => break,
                     Ok(Some(frame)) => {
-                        let (reply, close) = match handle_frame(&mut session, frame) {
+                        let (reply, close) = match handle_frame(self.write_quorum.as_ref(), &mut session, frame).await {
                             FrameOutcome::Reply(r) => (r, false),
                             FrameOutcome::Block(req) => {
                                 (run_block(&mut session, req).await, false)
@@ -312,7 +367,11 @@ async fn write_push<S: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
-fn handle_frame(session: &mut SessionState, frame: RespValue) -> FrameOutcome {
+async fn handle_frame(
+    quorum: Option<&Arc<dyn WriteQuorum>>,
+    session: &mut SessionState,
+    frame: RespValue,
+) -> FrameOutcome {
     let args = match frame_to_args(frame) {
         Ok(a) => a,
         Err(e) => return FrameOutcome::Reply(RedisReply::Error(e)),
@@ -334,7 +393,128 @@ fn handle_frame(session: &mut SessionState, frame: RespValue) -> FrameOutcome {
             return FrameOutcome::Block(req);
         }
     }
+    if let Some(quorum) = quorum {
+        if let Some(reply) = quorum_before_dispatch(quorum.as_ref(), session, &cmd, &rest).await {
+            return FrameOutcome::Reply(reply);
+        }
+    }
     FrameOutcome::Reply(dispatch(session, &cmd, &rest))
+}
+
+fn container_is_durable(session: &SessionState) -> bool {
+    let Ok(cat) = session.catalog.read() else {
+        return false;
+    };
+    match cat.describe(&session.namespace, &session.container) {
+        Ok(container) => !matches!(container.mode, StorageModeChoice::Memory),
+        Err(_) => false,
+    }
+}
+
+fn set_nx_xx(args: &[&str]) -> (bool, bool) {
+    let mut nx = false;
+    let mut xx = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_ascii_uppercase().as_str() {
+            "NX" => nx = true,
+            "XX" => xx = true,
+            "EX" | "PX" | "EXAT" | "PXAT" => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (nx, xx)
+}
+
+/// `Some` replaces dispatch: a quorum error, or a quorum GET result.
+/// `None` lets dispatch apply the command (after a successful write quorum).
+async fn quorum_before_dispatch(
+    quorum: &dyn WriteQuorum,
+    session: &mut SessionState,
+    cmd: &str,
+    args: &[&str],
+) -> Option<RedisReply> {
+    if !session.authenticated || !matches!(session.txn.state(), TxnState::Idle) {
+        return None;
+    }
+    let upper = cmd.to_ascii_uppercase();
+    match upper.as_str() {
+        "SET" if args.len() >= 2 => {
+            let id = session.keyspace_id().ok()?;
+            if !container_is_durable(session) {
+                return None;
+            }
+            let (nx, xx) = set_nx_xx(&args[2..]);
+            let exists = session
+                .load_entry(id, args[0])
+                .ok()
+                .flatten()
+                .is_some();
+            if !set_should_replicate(nx, xx, exists) {
+                return None;
+            }
+            match quorum
+                .replicate(PersistentMutation {
+                    container_id: id,
+                    key: args[0].to_string(),
+                    value: Some(args[1].as_bytes().to_vec()),
+                })
+                .await
+            {
+                Ok(()) => None,
+                Err(err) => Some(RedisReply::Error(format!("ERR quorum {err}"))),
+            }
+        }
+        "DEL" if !args.is_empty() => {
+            let id = session.keyspace_id().ok()?;
+            if !container_is_durable(session) {
+                return None;
+            }
+            for key in args {
+                let exists = session.load_entry(id, key).ok().flatten().is_some();
+                if !exists {
+                    continue;
+                }
+                if let Err(err) = quorum
+                    .replicate(PersistentMutation {
+                        container_id: id,
+                        key: (*key).to_string(),
+                        value: None,
+                    })
+                    .await
+                {
+                    return Some(RedisReply::Error(format!("ERR quorum {err}")));
+                }
+            }
+            None
+        }
+        "GET" if args.len() == 1 => {
+            let id = session.keyspace_id().ok()?;
+            if !container_is_durable(session) {
+                return None;
+            }
+            let started = Instant::now();
+            match quorum
+                .read_key(PersistentRead {
+                    container_id: id,
+                    key: args[0].to_string(),
+                    consistency: session.read_quorum.clone(),
+                })
+                .await
+            {
+                Ok(ReadDecision::Local) => None,
+                Ok(ReadDecision::Value(value)) => {
+                    session
+                        .stats
+                        .record_command("GET", started.elapsed().as_micros() as u64);
+                    Some(RedisReply::Bulk(value))
+                }
+                Err(err) => Some(RedisReply::Error(format!("ERR quorum {err}"))),
+            }
+        }
+        _ => None,
+    }
 }
 
 /// A decoded frame's outcome: an immediate reply, a parked blocking command, or
@@ -442,5 +622,19 @@ fn reply_to_value(reply: &RedisReply) -> RespValue {
         RedisReply::Frames(items) => RespValue::Array(items.iter().map(reply_to_value).collect()),
         RedisReply::NullArray => RespValue::NullArray,
         RedisReply::Error(e) => RespValue::Error(e.clone()),
+    }
+}
+
+#[cfg(test)]
+mod quorum_gate_tests {
+    use super::set_should_replicate;
+
+    #[test]
+    fn nx_and_xx_skip_a_quorum_round_when_they_would_not_write() {
+        assert!(!set_should_replicate(true, false, true));
+        assert!(set_should_replicate(true, false, false));
+        assert!(!set_should_replicate(false, true, false));
+        assert!(set_should_replicate(false, true, true));
+        assert!(set_should_replicate(false, false, true));
     }
 }

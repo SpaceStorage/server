@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use spacestorage_conformance::{LabNode, boot_one_node, reboot_lab};
+use spacestorage_conformance::{boot_one_node, reboot_lab, LabNode};
 
 /// Boot the first-binary one-node lab and require storage hooks (WAL) to be open.
 pub async fn boot_with_storage(root: &Path) -> LabNode {

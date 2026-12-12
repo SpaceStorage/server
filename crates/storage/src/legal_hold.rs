@@ -62,6 +62,18 @@ impl LegalHoldStore {
         id
     }
 
+    pub fn contains(&self, id: Uuid) -> bool {
+        self.holds.contains_key(&id)
+    }
+
+    /// Replace the hold catalog from the cluster snapshot. Erase tombstones stay.
+    pub fn sync_holds(&mut self, holds: Vec<LegalHold>) {
+        self.holds.clear();
+        for hold in holds {
+            self.holds.insert(hold.id, hold);
+        }
+    }
+
     pub fn release_hold(&mut self, id: Uuid) -> Result<(), LegalError> {
         self.holds
             .remove(&id)
@@ -69,7 +81,12 @@ impl LegalHoldStore {
             .ok_or(LegalError::NotFound)
     }
 
-    pub fn active_holds(&self, namespace: &str, container: &str, key: Option<&str>) -> Vec<&LegalHold> {
+    pub fn active_holds(
+        &self,
+        namespace: &str,
+        container: &str,
+        key: Option<&str>,
+    ) -> Vec<&LegalHold> {
         self.holds
             .values()
             .filter(|h| {

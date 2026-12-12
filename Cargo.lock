@@ -2611,6 +2611,7 @@ dependencies = [
  "spacestorage-migrate",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3027,6 +3028,7 @@ dependencies = [
 name = "spacestorage-handler-redis"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "serde_json",
  "spacestorage-compat",
@@ -3192,6 +3194,7 @@ dependencies = [
  "spacestorage-admin-ui",
  "spacestorage-authz",
  "spacestorage-backup",
+ "spacestorage-clocks",
  "spacestorage-columnar",
  "spacestorage-compat",
  "spacestorage-config",
@@ -3321,11 +3324,15 @@ dependencies = [
  "bytes",
  "serde",
  "serde_json",
+ "spacestorage-clocks",
  "spacestorage-internode",
+ "spacestorage-placement",
+ "spacestorage-types",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3492,6 +3499,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde_json",
  "spacestorage-columnar",
  "spacestorage-config",
  "spacestorage-node",

@@ -130,7 +130,7 @@ fn where_clause(filters: &[BrowseFilter], real: &[ChUiColumn]) -> Result<String,
             other => {
                 return Err(ChUiError::Invalid(format!(
                     "filter operator {other} is not one of eq, ne, gt, gte, lt, lte, like"
-                )))
+                )));
             }
         };
         parts.push(format!(
@@ -158,7 +158,7 @@ fn order_clause(sort: Option<&BrowseSort>, real: &[ChUiColumn]) -> Result<String
         other => {
             return Err(ChUiError::Invalid(format!(
                 "sort direction {other} is not asc or desc"
-            )))
+            )));
         }
     };
     Ok(format!(" ORDER BY {} {direction}", quote_ident(column)))
@@ -247,7 +247,9 @@ pub(crate) async fn insert(
         ));
     }
     if request.values.is_empty() {
-        return Err(ChUiError::Invalid("an insert needs at least one row".into()));
+        return Err(ChUiError::Invalid(
+            "an insert needs at least one row".into(),
+        ));
     }
     if request.values.len() > CH_UI_MAX_INSERT_ROWS {
         return Err(ChUiError::Bound {
@@ -318,11 +320,9 @@ fn export_format(name: &str) -> Result<(FormatKind, &'static str, &'static str),
             "text/tab-separated-values; charset=utf-8",
             "tsv",
         )),
-        "jsonl" | "jsoneachrow" | "json" => Ok((
-            FormatKind::JsonEachRow,
-            "application/x-ndjson",
-            "jsonl",
-        )),
+        "jsonl" | "jsoneachrow" | "json" => {
+            Ok((FormatKind::JsonEachRow, "application/x-ndjson", "jsonl"))
+        }
         other => Err(ChUiError::Invalid(format!(
             "export format {other} is not supported; use csv, tsv or jsonl"
         ))),
@@ -363,9 +363,11 @@ pub(crate) async fn export(
     let reply = spacestorage_handler_clickhouse::execute_sql_async(&mut session, &sql).await;
     let result = match reply {
         ClickHouseReply::Columnar { result, .. } => result,
-        other => return Err(service.decode(other).err().unwrap_or_else(|| {
-            ChUiError::Invalid("the engine returned no rows for the export".into())
-        })),
+        other => {
+            return Err(service.decode(other).err().unwrap_or_else(|| {
+                ChUiError::Invalid("the engine returned no rows for the export".into())
+            }));
+        }
     };
     let rows = result.rows;
     let bytes = encode_to_vec(&result, kind, &FormatConfig::default(), &CancelToken::new())

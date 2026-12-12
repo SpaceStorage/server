@@ -34,9 +34,8 @@ impl Verb {
     );
 
     /// First-binary FR-017 implicit tenant grant on bound namespace.
-    pub const IMPLICIT_TENANT: Verb = Verb(
-        Self::READ.0 | Self::WRITE.0 | Self::CREATE.0 | Self::DROP.0 | Self::CONFIGURE.0,
-    );
+    pub const IMPLICIT_TENANT: Verb =
+        Verb(Self::READ.0 | Self::WRITE.0 | Self::CREATE.0 | Self::DROP.0 | Self::CONFIGURE.0);
 
     pub fn contains(self, other: Verb) -> bool {
         if self.0 & Self::CLUSTER_ADMIN.0 != 0 {
@@ -114,12 +113,7 @@ impl Default for Authorizer {
 }
 
 impl Authorizer {
-    pub fn authorize(
-        &self,
-        grants: Verb,
-        verb: Verb,
-        _resource: &Resource,
-    ) -> AuthzDecision {
+    pub fn authorize(&self, grants: Verb, verb: Verb, _resource: &Resource) -> AuthzDecision {
         if grants.contains(verb) {
             AuthzDecision::Allow
         } else {

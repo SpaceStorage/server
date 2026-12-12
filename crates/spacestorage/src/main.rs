@@ -2,10 +2,11 @@ mod admin_client;
 mod args;
 mod exit;
 mod http_client;
+mod later_client;
 mod output;
 
 use clap::Parser;
-use spacestorage_config::{ValidateOptions, load_file};
+use spacestorage_config::{load_file, ValidateOptions};
 use std::process::ExitCode;
 
 const _: () = assert!(
@@ -206,78 +207,81 @@ fn main() -> ExitCode {
                 }
             }
         }
-        args::Command::L0 { action, endpoint } => {
-            match action {
-                args::L0Action::List => {
-                    println!("GET {endpoint}/v1/l0/containers");
-                }
-                args::L0Action::Create {
-                    namespace,
-                    name,
-                    type_name,
-                } => {
-                    println!(
-                        "POST {endpoint}/v1/l0/containers body={{\"namespace\":\"{namespace}\",\"name\":\"{name}\",\"type_name\":\"{type_name}\"}}"
-                    );
-                }
-                args::L0Action::Get { namespace, name } => {
-                    println!("GET {endpoint}/v1/l0/containers/{namespace}/{name}");
-                }
+        args::Command::L0 { action, endpoint } => match action {
+            args::L0Action::List => later_client::l0_list(&endpoint),
+            args::L0Action::Create {
+                namespace,
+                name,
+                type_name,
+            } => later_client::l0_create(&endpoint, &namespace, &name, &type_name),
+            args::L0Action::Get { namespace, name } => {
+                later_client::l0_get(&endpoint, &namespace, &name)
             }
-            ExitCode::from(exit::OK)
-        }
-        args::Command::Legal { action, endpoint } => {
-            match action {
-                args::LegalAction::Hold { .. } => {
-                    println!("POST {endpoint}/v1/legal/holds");
-                }
-                args::LegalAction::Erase { .. } => {
-                    println!("POST {endpoint}/v1/legal/erase");
-                }
+        },
+        args::Command::Legal { action, endpoint } => match action {
+            args::LegalAction::Hold {
+                namespace,
+                container,
+                reason,
+                key,
+            } => {
+                let body = serde_json::json!({
+                    "namespace": namespace,
+                    "container": container,
+                    "reason": reason,
+                    "key": key,
+                });
+                later_client::legal_hold(&endpoint, &body.to_string())
             }
-            ExitCode::from(exit::OK)
-        }
-        args::Command::Cdc { endpoint } => {
-            println!("POST {endpoint}/v1/cdc/streams");
-            ExitCode::from(exit::OK)
-        }
+            args::LegalAction::Erase {
+                namespace,
+                container,
+                key,
+            } => {
+                let body = serde_json::json!({
+                    "namespace": namespace,
+                    "container": container,
+                    "key": key,
+                });
+                later_client::legal_erase(&endpoint, &body.to_string())
+            }
+        },
+        args::Command::Cdc { endpoint } => later_client::cdc_create(&endpoint, "{}"),
         args::Command::Composition { endpoint } => {
-            println!("POST {endpoint}/v1/compositions");
-            ExitCode::from(exit::OK)
+            later_client::composition_create(&endpoint, "{}")
         }
-        args::Command::Billing { endpoint } => {
-            println!("POST {endpoint}/v1/billing/estimate");
-            ExitCode::from(exit::OK)
-        }
-        args::Command::Kms { endpoint } => {
-            println!("GET {endpoint}/v1/kms/status");
-            ExitCode::from(exit::OK)
-        }
+        args::Command::Billing { endpoint } => later_client::billing_estimate(&endpoint, "{}"),
+        args::Command::Kms { endpoint } => later_client::kms_status(&endpoint),
         args::Command::Controllers { endpoint, voters } => match voters {
-            None => {
-                println!("POST {endpoint}/v1/admin op=controllers");
-                ExitCode::from(exit::OK)
-            }
+            None => later_client::controllers(&endpoint),
             Some(args::ControllersVoters::Replace { group, from, to }) => {
-                println!(
-                    "POST {endpoint}/v1/admin op=voter_replace group={group} from={from} to={to}"
-                );
-                ExitCode::from(exit::OK)
+                let from = match parse_uuid("from", &from) {
+                    Ok(id) => id,
+                    Err(code) => return code,
+                };
+                let to = match parse_uuid("to", &to) {
+                    Ok(id) => id,
+                    Err(code) => return code,
+                };
+                later_client::voter_replace(&endpoint, group, from, to)
             }
             Some(args::ControllersVoters::Grow { group, add }) => {
-                println!("POST {endpoint}/v1/admin op=voter_grow group={group} add={add:?}");
-                ExitCode::from(exit::OK)
+                let add = match parse_uuids("add", &add) {
+                    Ok(ids) => ids,
+                    Err(code) => return code,
+                };
+                later_client::voter_grow(&endpoint, group, add)
             }
             Some(args::ControllersVoters::Shrink { group, remove }) => {
-                println!(
-                    "POST {endpoint}/v1/admin op=voter_shrink group={group} remove={remove:?}"
-                );
-                ExitCode::from(exit::OK)
+                let remove = match parse_uuids("remove", &remove) {
+                    Ok(ids) => ids,
+                    Err(code) => return code,
+                };
+                later_client::voter_shrink(&endpoint, group, remove)
             }
         },
         args::Command::RaftStatus { group, endpoint } => {
-            println!("POST {endpoint}/v1/admin op=raft_status group={group}");
-            ExitCode::from(exit::OK)
+            later_client::raft_status(&endpoint, Some(group))
         }
         args::Command::Namespaces { endpoint, output } => admin_client::run_admin_op(
             &endpoint,
@@ -359,6 +363,17 @@ fn main() -> ExitCode {
             Some(&output),
         ),
     }
+}
+
+fn parse_uuid(label: &str, raw: &str) -> Result<uuid::Uuid, ExitCode> {
+    uuid::Uuid::parse_str(raw).map_err(|e| {
+        eprintln!("invalid {label} uuid {raw}: {e}");
+        ExitCode::from(exit::CONFIG_INVALID)
+    })
+}
+
+fn parse_uuids(label: &str, raw: &[String]) -> Result<Vec<uuid::Uuid>, ExitCode> {
+    raw.iter().map(|s| parse_uuid(label, s)).collect()
 }
 
 fn split_ns_container(s: &str) -> (String, String) {

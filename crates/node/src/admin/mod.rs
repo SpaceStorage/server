@@ -117,6 +117,31 @@ impl AdminService {
                 )
                 .await
             }
+            AdminOp::SetVoters { voters } => {
+                controlplane_voter_op(
+                    node,
+                    spacestorage_controlplane::membership::MembershipOp::SetVoters { voters },
+                    "cluster",
+                )
+                .await
+            }
+            AdminOp::AdmitMember {
+                node_id,
+                node_name,
+                internodes_address,
+                replication_address,
+                quorum_domain,
+            } => {
+                controlplane_admit_member(
+                    node,
+                    node_id,
+                    node_name,
+                    internodes_address,
+                    replication_address,
+                    quorum_domain,
+                )
+                .await
+            }
             AdminOp::JoinTokenMint {
                 node_name,
                 node_id,
@@ -164,10 +189,7 @@ async fn audit_list(
         namespace_id: None,
         namespace_display: None,
     };
-    let (entries, next_cursor) = node
-        .audit
-        .list(params)
-        .unwrap_or((Vec::new(), None));
+    let (entries, next_cursor) = node.audit.list(params).unwrap_or((Vec::new(), None));
     Ok(serde_json::json!({
         "generated_at": "1970-01-01T00:00:00Z",
         "limit": limit,
@@ -509,6 +531,36 @@ async fn controlplane_voter_op(
     Ok(serde_json::json!({"ok": true}))
 }
 
+async fn controlplane_admit_member(
+    node: &Node,
+    node_id: uuid::Uuid,
+    node_name: String,
+    internodes_address: String,
+    replication_address: String,
+    quorum_domain: String,
+) -> Result<serde_json::Value, ErrorBody> {
+    let cp = require_cp(node).await?;
+    let mut labels = std::collections::BTreeMap::new();
+    if !internodes_address.is_empty() {
+        labels.insert("internodes_address".into(), internodes_address);
+    }
+    if !replication_address.is_empty() {
+        labels.insert("replication_address".into(), replication_address);
+    }
+    if !quorum_domain.is_empty() {
+        labels.insert("quorum_domain".into(), quorum_domain);
+    }
+    cp.admit_member_with_labels(node_id, node_name, labels)
+        .await
+        .map_err(cp_err)?;
+    // Push the updated CP roster into the local membership view so replica
+    // dials see replication_address without waiting for a seed refresh.
+    if let Some(svc) = node.membership.read().await.as_ref() {
+        let _ = svc.apply_controlplane_roster(cp.membership_roster());
+    }
+    Ok(serde_json::json!({"ok": true}))
+}
+
 async fn require_membership(
     node: &Node,
 ) -> Result<std::sync::Arc<spacestorage_membership::MembershipService>, ErrorBody> {
@@ -531,11 +583,13 @@ async fn membership_join_token_mint(
 ) -> Result<serde_json::Value, ErrorBody> {
     let svc = require_membership(node).await?;
     let ttl = std::time::Duration::from_secs(ttl_secs.unwrap_or(12 * 3600));
-    let token = svc.mint_join_token(&node_name, node_id, ttl).map_err(|e| ErrorBody {
-        code: "join_token_mint_failed".into(),
-        message: e.to_string(),
-        details: serde_json::json!({}),
-    })?;
+    let token = svc
+        .mint_join_token(&node_name, node_id, ttl)
+        .map_err(|e| ErrorBody {
+            code: "join_token_mint_failed".into(),
+            message: e.to_string(),
+            details: serde_json::json!({}),
+        })?;
     Ok(serde_json::json!({
         "token": token.token_id,
         "node_name": token.node_name,

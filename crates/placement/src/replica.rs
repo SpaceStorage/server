@@ -2,8 +2,9 @@
 //!
 //! Describe returns only replicas placement already holds — never mints ids (FR-024 / T098).
 
+use crate::error::PlacementError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +68,22 @@ pub struct Replica {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplicaSet {
     pub replicas: Vec<Replica>,
+}
+
+/// Accept a replica-set change only when `proposed` keeps every current member.
+///
+/// A superset stays durable: previous copies remain. Dropping or replacing a
+/// member returns [`PlacementError::ReplicaDrainRequired`] until a drain copies
+/// the latest version onto the remaining replicas. That copy is not this call.
+pub fn propose_replica_set_change(
+    current: &BTreeSet<String>,
+    proposed: &BTreeSet<String>,
+) -> Result<(), PlacementError> {
+    if current.is_subset(proposed) {
+        Ok(())
+    } else {
+        Err(PlacementError::ReplicaDrainRequired)
+    }
 }
 
 /// One described replica row (node, health, lag; optional existing id only).
@@ -183,5 +200,28 @@ mod tests {
         assert_eq!(n1.health.as_str(), "behind");
         let n2 = rows.iter().find(|r| r.node_name == "n2").unwrap();
         assert_eq!(n2.id.as_deref(), Some("already-held"));
+    }
+
+    fn names(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn replica_set_superset_ok_and_drop_requires_drain() {
+        let current = names(&["a", "b", "c"]);
+        propose_replica_set_change(&current, &current).unwrap();
+        let grown = names(&["a", "b", "c", "d", "e"]);
+        propose_replica_set_change(&current, &grown).unwrap();
+
+        let dropped = names(&["a", "b"]);
+        let err = propose_replica_set_change(&current, &dropped).unwrap_err();
+        assert_eq!(err, PlacementError::ReplicaDrainRequired);
+        assert_eq!(err.to_string(), "replica_drain_required");
+
+        let replaced = names(&["a", "b", "d"]);
+        assert_eq!(
+            propose_replica_set_change(&current, &replaced).unwrap_err(),
+            PlacementError::ReplicaDrainRequired
+        );
     }
 }

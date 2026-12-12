@@ -2,21 +2,21 @@
 
 use crate::Node;
 use crate::handler::live_map::placement_describe_snapshot;
+use spacestorage_admin_ui::UiPrincipal;
 use spacestorage_admin_ui::jobs_view::JobRow;
+use spacestorage_admin_ui::namespaces::DescriptorScanBudget;
 use spacestorage_admin_ui::namespaces::{NamespaceContainerRow, NamespaceListRow};
 use spacestorage_admin_ui::nodes::{NodeDetailView, NodeListRow};
-use spacestorage_migrate::JobRecord;
-use spacestorage_observability::filter_namespace;
-use spacestorage_observability::sample::SeriesSnapshot;
 use spacestorage_admin_ui::overview::{
     LagLine, MemberLine, NamespaceOverviewInput, OverviewComposeInput,
 };
-use spacestorage_authz::{EffectiveGrant, Verb};
-use spacestorage_admin_ui::namespaces::DescriptorScanBudget;
-use spacestorage_admin_ui::UiPrincipal;
-use spacestorage_membership::events::MemberStatus;
-use spacestorage_placement::{ReplicaHealth, ReplicaLag};
 use spacestorage_admin_ui::shell::ShellSection;
+use spacestorage_authz::{EffectiveGrant, Verb};
+use spacestorage_membership::events::MemberStatus;
+use spacestorage_migrate::JobRecord;
+use spacestorage_observability::filter_namespace;
+use spacestorage_observability::sample::SeriesSnapshot;
+use spacestorage_placement::{ReplicaHealth, ReplicaLag};
 use spacestorage_tenancy::QuotaUnit;
 use spacestorage_types::StorageModeChoice;
 use std::collections::{BTreeMap, HashSet};
@@ -91,7 +91,13 @@ pub async fn build_namespace_overview_input(
         }
         input.container_count += 1;
     }
-  if node.tenancy.usage.exceeded_labeled().iter().any(|(id, _, _)| *id == ns_id) {
+    if node
+        .tenancy
+        .usage
+        .exceeded_labeled()
+        .iter()
+        .any(|(id, _, _)| *id == ns_id)
+    {
         health = "degraded";
     }
     input.health = health;
@@ -191,10 +197,7 @@ pub async fn build_overview_input(
                     input.lagging_named.push(LagLine {
                         namespace: ns.to_string(),
                         container: c.name.as_str().to_string(),
-                        replica: r
-                            .id
-                            .clone()
-                            .unwrap_or_else(|| r.node_name.clone()),
+                        replica: r.id.clone().unwrap_or_else(|| r.node_name.clone()),
                         lag_ms: r.lag.duration_ms,
                     });
                 }
@@ -206,8 +209,7 @@ pub async fn build_overview_input(
         }
     }
     input.container_count = container_count;
-    input.container_count_complete =
-        input.container_count_complete && !budget.at_cap();
+    input.container_count_complete = input.container_count_complete && !budget.at_cap();
     if input.namespace_count == 0 {
         input.namespace_count = node
             .tenancy
@@ -225,7 +227,8 @@ pub async fn build_overview_input(
         .filter(|j| {
             matches!(
                 j.status,
-                spacestorage_migrate::JobStatus::Running | spacestorage_migrate::JobStatus::Starting
+                spacestorage_migrate::JobStatus::Running
+                    | spacestorage_migrate::JobStatus::Starting
             )
         })
         .count() as u32;
@@ -302,7 +305,11 @@ pub async fn build_namespace_list_rows(
 pub async fn build_namespace_detail(
     node: &Arc<Node>,
     name: &str,
-) -> Option<(NamespaceListRow, serde_json::Value, Vec<NamespaceContainerRow>)> {
+) -> Option<(
+    NamespaceListRow,
+    serde_json::Value,
+    Vec<NamespaceContainerRow>,
+)> {
     let rec = {
         let registry = node.tenancy.registry.lock();
         let rec = registry.get_by_name(name)?;
@@ -457,12 +464,14 @@ pub async fn build_node_detail(
     let is_local = row.node_name == cfg.node_name || row.node_id == cfg.node_name;
     let state = Some(node.state.get().as_str().to_string());
     let (worker_threads, buffers) = if is_local {
-        let threads = crate::admin::AdminService::execute(node, spacestorage_admin_proto::AdminOp::Threads)
-            .await
-            .ok();
-        let buffers = crate::admin::AdminService::execute(node, spacestorage_admin_proto::AdminOp::Buffers)
-            .await
-            .ok();
+        let threads =
+            crate::admin::AdminService::execute(node, spacestorage_admin_proto::AdminOp::Threads)
+                .await
+                .ok();
+        let buffers =
+            crate::admin::AdminService::execute(node, spacestorage_admin_proto::AdminOp::Buffers)
+                .await
+                .ok();
         (threads, buffers)
     } else {
         (None, None)
@@ -518,8 +527,11 @@ pub fn section_refusal(
             return Some(MSG_SECTION);
         }
     }
-    if !spacestorage_admin_ui::shell::section_allowed_for_scope_with_aff(section, scope, Some(nav_aff))
-    {
+    if !spacestorage_admin_ui::shell::section_allowed_for_scope_with_aff(
+        section,
+        scope,
+        Some(nav_aff),
+    ) {
         if section == ShellSection::Monitoring && monitoring_ns.is_some() && grant.cluster_admin {
             // cluster-only unscoped panel
         } else {
@@ -527,11 +539,7 @@ pub fn section_refusal(
         }
     }
     if scope == "namespace" {
-        let allowed = grant
-            .namespace_name
-            .clone()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let allowed = grant.namespace_name.clone().into_iter().collect::<Vec<_>>();
         spacestorage_admin_ui::shell::check_namespace_path(path, scope, &allowed)
             .err()
             .map(|_| MSG_NAMESPACE)
@@ -541,12 +549,7 @@ pub fn section_refusal(
 }
 
 /// Test helper: seed lagging replica describe for conformance.
-pub async fn seed_lagging_replica(
-    node: &Arc<Node>,
-    namespace: &str,
-    container: &str,
-    lag_ms: u64,
-) {
+pub async fn seed_lagging_replica(node: &Arc<Node>, namespace: &str, container: &str, lag_ms: u64) {
     seed_lagging_replica_on(node, namespace, container, "db-c", lag_ms).await;
 }
 
@@ -636,10 +639,7 @@ fn job_allowed_target(target: &str, filter: Option<&[String]>) -> bool {
 }
 
 pub fn job_to_row(j: &JobRecord) -> JobRow {
-    let target = j
-        .target_internal_name
-        .clone()
-        .unwrap_or_else(|| "—".into());
+    let target = j.target_internal_name.clone().unwrap_or_else(|| "—".into());
     JobRow {
         id: j.id.to_string(),
         kind: j.kind.as_str().into(),

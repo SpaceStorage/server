@@ -15,9 +15,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use spacestorage_columnar::distributed::{
-    ClusterFabric, LocalShardEndpoint, ShardEndpoint,
-};
+use spacestorage_columnar::distributed::{ClusterFabric, LocalShardEndpoint, ShardEndpoint};
 use spacestorage_columnar::engine::{ColumnarEngine, ColumnarEngineConfig};
 use spacestorage_columnar::part_transfer::{
     LocalPartEndpoint, PartIdentity, PartTransferEndpoint, PartTransferFabric,
@@ -71,6 +69,8 @@ impl ClusterLab {
                 &names[0],
                 cluster_uuid,
                 "lab",
+                std::sync::Arc::new(Vec::new()),
+                "inproc://local",
             )
             .await
             .unwrap(),
@@ -91,9 +91,10 @@ impl ClusterLab {
         let mut nodes = Vec::with_capacity(shards);
         for (index, (id, name)) in ids.iter().zip(&names).enumerate() {
             let dir = tempfile::tempdir().unwrap();
-            let engine = ColumnarEngine::open(dir.path().to_path_buf(), ColumnarEngineConfig::default())
-                .await
-                .unwrap();
+            let engine =
+                ColumnarEngine::open(dir.path().to_path_buf(), ColumnarEngineConfig::default())
+                    .await
+                    .unwrap();
             // One shared topology source and one shared fabric, exactly as a
             // production node would hold the cluster handle and the transport.
             engine.set_topology(topology.clone());
@@ -107,10 +108,7 @@ impl ClusterLab {
             ));
             let endpoint_dyn: Arc<dyn ShardEndpoint> = endpoint.clone();
             fabric.attach(*id, endpoint_dyn);
-            let part_endpoint = Arc::new(LocalPartEndpoint::new(
-                Arc::clone(&engine),
-                "default",
-            ));
+            let part_endpoint = Arc::new(LocalPartEndpoint::new(Arc::clone(&engine), "default"));
             let part_endpoint_dyn: Arc<dyn PartTransferEndpoint> = part_endpoint.clone();
             part_fabric.attach(*id, part_endpoint_dyn);
 
@@ -190,9 +188,8 @@ impl ClusterLab {
     /// A session with an explicit principal and namespace.
     pub fn session_as(&self, index: usize, principal: &str, namespace: &str) -> SessionState {
         let ops: SharedColumnarOps = self.nodes[index].engine.clone();
-        let mut session =
-            SessionState::demo_http(Arc::new(RwLock::new(ContainerCatalog::new())))
-                .with_columnar(ops);
+        let mut session = SessionState::demo_http(Arc::new(RwLock::new(ContainerCatalog::new())))
+            .with_columnar(ops);
         session.namespace = namespace.into();
         session.principal = Some(principal.into());
         session
@@ -206,7 +203,10 @@ impl ClusterLab {
 
     /// Total requests that reached any shard's execution step.
     pub fn total_executions(&self) -> u64 {
-        self.nodes.iter().map(|node| node.endpoint.executions()).sum()
+        self.nodes
+            .iter()
+            .map(|node| node.endpoint.executions())
+            .sum()
     }
 
     /// Replace the `cluster` topology with explicit shard → node membership.
@@ -267,10 +267,7 @@ impl ClusterLab {
             "default",
             node.name.clone(),
         ));
-        let part_endpoint = Arc::new(LocalPartEndpoint::new(
-            Arc::clone(&engine),
-            "default",
-        ));
+        let part_endpoint = Arc::new(LocalPartEndpoint::new(Arc::clone(&engine), "default"));
         self.fabric.detach(node.id);
         self.part_fabric.detach(node.id);
         let endpoint_dyn: Arc<dyn ShardEndpoint> = endpoint.clone();
@@ -355,11 +352,9 @@ fn spacestorage_conformance_support_result_rows(
     let mut columns: Vec<Vec<LiteralValue>> = Vec::new();
     for batch in &result.batches {
         for (position, column) in batch.columns.iter().enumerate() {
-            let values = spacestorage_columnar::format::decode_batch_column(
-                column,
-                batch.rows as usize,
-            )
-            .unwrap();
+            let values =
+                spacestorage_columnar::format::decode_batch_column(column, batch.rows as usize)
+                    .unwrap();
             match columns.get_mut(position) {
                 Some(existing) => existing.extend(values),
                 None => columns.push(values),

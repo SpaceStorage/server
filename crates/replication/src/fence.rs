@@ -14,7 +14,10 @@ pub enum FenceError {
     EpochFenced,
 }
 
-pub fn ordinary_promote_allowed(caught_up: bool, old_source_unavailable: bool) -> Result<(), FenceError> {
+pub fn ordinary_promote_allowed(
+    caught_up: bool,
+    old_source_unavailable: bool,
+) -> Result<(), FenceError> {
     if caught_up || old_source_unavailable {
         Ok(())
     } else {

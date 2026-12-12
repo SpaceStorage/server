@@ -1,6 +1,6 @@
 //! `08` Raft leader-election series (FR-016 / T067).
 
-use spacestorage_observability::{help_for, LabelSet, Metrics, DURATION_BUCKETS};
+use spacestorage_observability::{DURATION_BUCKETS, LabelSet, Metrics, help_for};
 use std::time::Duration;
 
 /// Emit election success / error / duration with `node` and `raft_group` labels.

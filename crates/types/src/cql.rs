@@ -213,8 +213,7 @@ impl CqlType {
 
     /// Types for which a `PRIMARY KEY` column is allowed.
     pub fn is_primary_key_eligible(&self) -> bool {
-        !self.is_collection()
-            && !matches!(self, CqlType::Counter | CqlType::Duration)
+        !self.is_collection() && !matches!(self, CqlType::Counter | CqlType::Duration)
     }
 
     /// Types that `CREATE INDEX` can index.
@@ -267,9 +266,27 @@ impl CqlType {
 }
 
 const SCALARS: &[&str] = &[
-    "ascii", "bigint", "blob", "boolean", "counter", "date", "decimal", "double", "duration",
-    "float", "inet", "int", "smallint", "text", "time", "timestamp", "timeuuid", "tinyint", "uuid",
-    "varchar", "varint",
+    "ascii",
+    "bigint",
+    "blob",
+    "boolean",
+    "counter",
+    "date",
+    "decimal",
+    "double",
+    "duration",
+    "float",
+    "inet",
+    "int",
+    "smallint",
+    "text",
+    "time",
+    "timestamp",
+    "timeuuid",
+    "tinyint",
+    "uuid",
+    "varchar",
+    "varint",
 ];
 
 fn normalized_type_name(name: &str) -> String {
@@ -315,7 +332,9 @@ impl<'a> TypeParser<'a> {
             self.i += 1;
             Ok(())
         } else {
-            Err(CqlTypeError::Malformed(String::from_utf8_lossy(self.s).into()))
+            Err(CqlTypeError::Malformed(
+                String::from_utf8_lossy(self.s).into(),
+            ))
         }
     }
 
@@ -512,11 +531,7 @@ impl Ord for BigInt {
             _ => {}
         }
         let mag = cmp_magnitude(&self.magnitude, &other.magnitude);
-        if self.negative {
-            mag.reverse()
-        } else {
-            mag
-        }
+        if self.negative { mag.reverse() } else { mag }
     }
 }
 
@@ -759,10 +774,12 @@ impl CqlDecimal {
         let t = s.trim();
         let (mantissa, exp) = match t.find(['e', 'E']) {
             Some(idx) => {
-                let e: i32 = t[idx + 1..].parse().map_err(|_| CqlValueError::InvalidLiteral {
-                    ty: "decimal".into(),
-                    literal: s.into(),
-                })?;
+                let e: i32 = t[idx + 1..]
+                    .parse()
+                    .map_err(|_| CqlValueError::InvalidLiteral {
+                        ty: "decimal".into(),
+                        literal: s.into(),
+                    })?;
                 (&t[..idx], e)
             }
             None => (t, 0),
@@ -817,11 +834,7 @@ impl CqlDecimal {
         if self.scale < 0 {
             body.push_str(&"0".repeat((-self.scale) as usize));
         }
-        if neg {
-            format!("-{body}")
-        } else {
-            body
-        }
+        if neg { format!("-{body}") } else { body }
     }
 
     fn cmp_value(&self, other: &Self) -> Ordering {
@@ -995,9 +1008,7 @@ impl CqlValue {
     fn encode_into(&self, ty: &CqlType, out: &mut Vec<u8>) -> Result<(), CqlValueError> {
         match (ty, self) {
             (CqlType::Ascii, CqlValue::Ascii(s)) => out.extend_from_slice(s.as_bytes()),
-            (CqlType::Text, CqlValue::Text(s)) => {
-                out.extend_from_slice(s.as_bytes())
-            }
+            (CqlType::Text, CqlValue::Text(s)) => out.extend_from_slice(s.as_bytes()),
             (CqlType::Blob, CqlValue::Blob(b)) => out.extend_from_slice(b),
             (CqlType::Boolean, CqlValue::Boolean(b)) => out.push(u8::from(*b)),
             (CqlType::Tinyint, CqlValue::Tinyint(v)) => out.push(*v as u8),
@@ -1006,13 +1017,13 @@ impl CqlValue {
             (CqlType::Bigint, CqlValue::Bigint(v)) | (CqlType::Counter, CqlValue::Counter(v)) => {
                 out.extend_from_slice(&v.to_be_bytes())
             }
-            (CqlType::Float, CqlValue::Float(v)) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
+            (CqlType::Float, CqlValue::Float(v)) => {
+                out.extend_from_slice(&v.to_bits().to_be_bytes())
+            }
             (CqlType::Double, CqlValue::Double(v)) => {
                 out.extend_from_slice(&v.to_bits().to_be_bytes())
             }
-            (CqlType::Timestamp, CqlValue::Timestamp(v)) => {
-                out.extend_from_slice(&v.to_be_bytes())
-            }
+            (CqlType::Timestamp, CqlValue::Timestamp(v)) => out.extend_from_slice(&v.to_be_bytes()),
             (CqlType::Time, CqlValue::Time(v)) => out.extend_from_slice(&v.to_be_bytes()),
             (CqlType::Date, CqlValue::Date(v)) => out.extend_from_slice(&v.to_be_bytes()),
             (CqlType::Uuid, CqlValue::Uuid(v)) | (CqlType::Timeuuid, CqlValue::Timeuuid(v)) => {
@@ -1034,7 +1045,10 @@ impl CqlValue {
                 write_vint(out, d.days as i64);
                 write_vint(out, d.nanos);
             }
-            (CqlType::List(elem) | CqlType::Set(elem), CqlValue::List(items) | CqlValue::Set(items)) => {
+            (
+                CqlType::List(elem) | CqlType::Set(elem),
+                CqlValue::List(items) | CqlValue::Set(items),
+            ) => {
                 out.extend_from_slice(&(items.len() as i32).to_be_bytes());
                 for item in items {
                     let mut buf = Vec::new();
@@ -1071,7 +1085,10 @@ impl CqlValue {
             }
             (CqlType::Udt { fields, .. }, CqlValue::Udt(items)) => {
                 for (name, t) in fields {
-                    let value = items.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.clone());
+                    let value = items
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .and_then(|(_, v)| v.clone());
                     match value {
                         Some(v) => {
                             let mut buf = Vec::new();
@@ -1100,18 +1117,18 @@ impl CqlValue {
         };
         let ty = ty.unfrozen();
         let v = match ty {
-            CqlType::Ascii => CqlValue::Ascii(
-                String::from_utf8(bytes.to_vec()).map_err(|_| CqlValueError::Decode {
+            CqlType::Ascii => CqlValue::Ascii(String::from_utf8(bytes.to_vec()).map_err(|_| {
+                CqlValueError::Decode {
                     ty: "ascii".into(),
                     reason: "not UTF-8".into(),
-                })?,
-            ),
-            CqlType::Text => CqlValue::Text(
-                String::from_utf8(bytes.to_vec()).map_err(|_| CqlValueError::Decode {
+                }
+            })?),
+            CqlType::Text => CqlValue::Text(String::from_utf8(bytes.to_vec()).map_err(|_| {
+                CqlValueError::Decode {
                     ty: "text".into(),
                     reason: "not UTF-8".into(),
-                })?,
-            ),
+                }
+            })?),
             CqlType::Blob => CqlValue::Blob(bytes.to_vec()),
             CqlType::Boolean => CqlValue::Boolean(bytes.first().copied().unwrap_or(0) != 0),
             CqlType::Tinyint => CqlValue::Tinyint(bytes.first().copied().unwrap_or(0) as i8),
@@ -1119,15 +1136,13 @@ impl CqlValue {
             CqlType::Int => CqlValue::Int(i32::from_be_bytes(fixed::<4>(ty, bytes)?)),
             CqlType::Bigint => CqlValue::Bigint(i64::from_be_bytes(fixed::<8>(ty, bytes)?)),
             CqlType::Counter => CqlValue::Counter(i64::from_be_bytes(fixed::<8>(ty, bytes)?)),
-            CqlType::Float => CqlValue::Float(f32::from_bits(u32::from_be_bytes(fixed::<4>(
-                ty, bytes,
-            )?))),
-            CqlType::Double => CqlValue::Double(f64::from_bits(u64::from_be_bytes(fixed::<8>(
-                ty, bytes,
-            )?))),
-            CqlType::Timestamp => {
-                CqlValue::Timestamp(i64::from_be_bytes(fixed::<8>(ty, bytes)?))
+            CqlType::Float => {
+                CqlValue::Float(f32::from_bits(u32::from_be_bytes(fixed::<4>(ty, bytes)?)))
             }
+            CqlType::Double => {
+                CqlValue::Double(f64::from_bits(u64::from_be_bytes(fixed::<8>(ty, bytes)?)))
+            }
+            CqlType::Timestamp => CqlValue::Timestamp(i64::from_be_bytes(fixed::<8>(ty, bytes)?)),
             CqlType::Time => CqlValue::Time(i64::from_be_bytes(fixed::<8>(ty, bytes)?)),
             CqlType::Date => CqlValue::Date(u32::from_be_bytes(fixed::<4>(ty, bytes)?)),
             CqlType::Uuid => CqlValue::Uuid(u128::from_be_bytes(fixed::<16>(ty, bytes)?)),
@@ -1179,12 +1194,8 @@ impl CqlValue {
                     nanos,
                 })
             }
-            CqlType::List(elem) => {
-                CqlValue::List(decode_collection(bytes, elem, ty, false)?)
-            }
-            CqlType::Set(elem) => {
-                CqlValue::Set(decode_collection(bytes, elem, ty, true)?)
-            }
+            CqlType::List(elem) => CqlValue::List(decode_collection(bytes, elem, ty, false)?),
+            CqlType::Set(elem) => CqlValue::Set(decode_collection(bytes, elem, ty, true)?),
             CqlType::Map(kt, vt) => {
                 let mut entries = Vec::new();
                 let (count, mut rest) = read_i32_prefix(ty, bytes)?;
@@ -1260,8 +1271,9 @@ impl CqlValue {
             },
             (CqlValue::Varint(a), CqlValue::Varint(b)) => a.cmp(b),
             (CqlValue::Decimal(a), CqlValue::Decimal(b)) => a.cmp_value(b),
-            (CqlValue::Duration(a), CqlValue::Duration(b)) => (a.months, a.days, a.nanos)
-                .cmp(&(b.months, b.days, b.nanos)),
+            (CqlValue::Duration(a), CqlValue::Duration(b)) => {
+                (a.months, a.days, a.nanos).cmp(&(b.months, b.days, b.nanos))
+            }
             (CqlValue::List(a), CqlValue::List(b)) | (CqlValue::Set(a), CqlValue::Set(b)) => {
                 cmp_seq(a, b)
             }
@@ -1372,18 +1384,22 @@ impl CqlValue {
                 };
                 CqlValue::Date(v)
             }
-            CqlType::Uuid => CqlValue::Uuid(parse_uuid(&unquote(t).unwrap_or_else(|| t.into())).ok_or_else(bad)?),
-            CqlType::Timeuuid => {
-                CqlValue::Timeuuid(parse_uuid(&unquote(t).unwrap_or_else(|| t.into())).ok_or_else(bad)?)
+            CqlType::Uuid => {
+                CqlValue::Uuid(parse_uuid(&unquote(t).unwrap_or_else(|| t.into())).ok_or_else(bad)?)
             }
+            CqlType::Timeuuid => CqlValue::Timeuuid(
+                parse_uuid(&unquote(t).unwrap_or_else(|| t.into())).ok_or_else(bad)?,
+            ),
             CqlType::Inet => {
                 let s = unquote(t).unwrap_or_else(|| t.to_string());
                 CqlValue::Inet(s.parse::<IpAddr>().map_err(|_| bad())?)
             }
-            CqlType::Varint => CqlValue::Varint(
-                BigInt::parse_decimal(&unquote(t).unwrap_or_else(|| t.to_string()))?,
-            ),
-            CqlType::Decimal => CqlValue::Decimal(CqlDecimal::parse(&unquote(t).unwrap_or_else(|| t.to_string()))?),
+            CqlType::Varint => CqlValue::Varint(BigInt::parse_decimal(
+                &unquote(t).unwrap_or_else(|| t.to_string()),
+            )?),
+            CqlType::Decimal => CqlValue::Decimal(CqlDecimal::parse(
+                &unquote(t).unwrap_or_else(|| t.to_string()),
+            )?),
             CqlType::Duration => CqlValue::Duration(parse_duration(t).ok_or_else(bad)?),
             CqlType::List(elem) => {
                 let inner = strip_delims(t, '[', ']').ok_or_else(bad)?;
@@ -1440,10 +1456,8 @@ impl CqlValue {
             }
             CqlType::Udt { fields, .. } => {
                 let inner = strip_delims(t, '{', '}').ok_or_else(bad)?;
-                let mut items: Vec<(String, Option<CqlValue>)> = fields
-                    .iter()
-                    .map(|(n, _)| (n.clone(), None))
-                    .collect();
+                let mut items: Vec<(String, Option<CqlValue>)> =
+                    fields.iter().map(|(n, _)| (n.clone(), None)).collect();
                 for part in split_top_level(inner, ',') {
                     if part.trim().is_empty() {
                         continue;
@@ -1517,11 +1531,7 @@ impl CqlValue {
                 "{{{}}}",
                 entries
                     .iter()
-                    .map(|(k, v)| format!(
-                        "{}: {}",
-                        k.to_cql_literal(),
-                        v.to_cql_literal()
-                    ))
+                    .map(|(k, v)| format!("{}: {}", k.to_cql_literal(), v.to_cql_literal()))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -1620,17 +1630,17 @@ fn fixed<const N: usize>(ty: &CqlType, bytes: &[u8]) -> Result<[u8; N], CqlValue
     })
 }
 
-fn read_i32_prefix<'a>(
-    ty: &CqlType,
-    bytes: &'a [u8],
-) -> Result<(i32, &'a [u8]), CqlValueError> {
+fn read_i32_prefix<'a>(ty: &CqlType, bytes: &'a [u8]) -> Result<(i32, &'a [u8]), CqlValueError> {
     if bytes.len() < 4 {
         return Err(CqlValueError::Decode {
             ty: ty.cql_name(),
             reason: "missing element count".into(),
         });
     }
-    Ok((i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), &bytes[4..]))
+    Ok((
+        i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        &bytes[4..],
+    ))
 }
 
 fn take_bytes<'a>(
@@ -2082,7 +2092,9 @@ mod tests {
         let b = CqlDecimal::parse("1.50").unwrap();
         assert_eq!(a.cmp_value(&b), Ordering::Equal);
         assert_eq!(
-            CqlDecimal::parse("-2.25").unwrap().cmp_value(&CqlDecimal::parse("-2.5").unwrap()),
+            CqlDecimal::parse("-2.25")
+                .unwrap()
+                .cmp_value(&CqlDecimal::parse("-2.5").unwrap()),
             Ordering::Greater
         );
         assert_eq!(CqlDecimal::parse("1e3").unwrap().to_string(), "1000");
@@ -2094,10 +2106,7 @@ mod tests {
             (CqlType::Int, CqlValue::Int(-42)),
             (CqlType::Bigint, CqlValue::Bigint(i64::MIN)),
             (CqlType::Text, CqlValue::Text("héllo".into())),
-            (
-                CqlType::Timestamp,
-                CqlValue::Timestamp(1_700_000_000_000),
-            ),
+            (CqlType::Timestamp, CqlValue::Timestamp(1_700_000_000_000)),
             (
                 CqlType::Uuid,
                 CqlValue::Uuid(0x0123456789abcdef0123456789abcdef),
@@ -2145,28 +2154,31 @@ mod tests {
         let ty = CqlType::parse("set<int>").unwrap();
         let mut v = CqlValue::parse_literal(&ty, "{3, 1, 2, 1}").unwrap();
         v.validate(&ty).unwrap();
-        let CqlValue::Set(items) = v else {
-            panic!()
-        };
+        let CqlValue::Set(items) = v else { panic!() };
         assert_eq!(
             items,
-            vec![
-                CqlValue::Int(1),
-                CqlValue::Int(2),
-                CqlValue::Int(3)
-            ]
+            vec![CqlValue::Int(1), CqlValue::Int(2), CqlValue::Int(3)]
         );
     }
 
     #[test]
     fn date_and_timestamp_literals() {
-        assert_eq!(format_date_days(parse_date_days("1970-01-01").unwrap()), "1970-01-01");
-        assert_eq!(format_date_days(parse_date_days("2024-02-29").unwrap()), "2024-02-29");
+        assert_eq!(
+            format_date_days(parse_date_days("1970-01-01").unwrap()),
+            "1970-01-01"
+        );
+        assert_eq!(
+            format_date_days(parse_date_days("2024-02-29").unwrap()),
+            "2024-02-29"
+        );
         assert_eq!(
             parse_iso8601_millis("1970-01-01T00:00:01.500Z"),
             Some(1_500)
         );
-        assert_eq!(parse_time_nanos("23:59:59.000000001"), Some(86_399_000_000_001));
+        assert_eq!(
+            parse_time_nanos("23:59:59.000000001"),
+            Some(86_399_000_000_001)
+        );
         assert_eq!(parse_date_days("2023-02-30"), None);
     }
 

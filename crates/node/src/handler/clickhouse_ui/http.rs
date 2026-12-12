@@ -101,12 +101,14 @@ fn failure(error: ChUiError) -> Response {
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, ChUiError> {
-    serde_json::from_slice(body).map_err(|error| {
-        ChUiError::Invalid(format!("the request body is not valid JSON: {error}"))
-    })
+    serde_json::from_slice(body)
+        .map_err(|error| ChUiError::Invalid(format!("the request body is not valid JSON: {error}")))
 }
 
-fn databases_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn databases_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -119,7 +121,10 @@ where
                     Ok(principal) => principal,
                     Err(response) => return response,
                 };
-                match service.catalog_databases(&principal, &scope_of(&query)).await {
+                match service
+                    .catalog_databases(&principal, &scope_of(&query))
+                    .await
+                {
                     Ok(rows) => json_ok(rows),
                     Err(error) => failure(error),
                 }
@@ -128,7 +133,10 @@ where
     )
 }
 
-fn tables_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn tables_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -156,7 +164,10 @@ where
     )
 }
 
-fn table_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn table_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -187,7 +198,10 @@ where
     )
 }
 
-fn completion_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn completion_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -217,14 +231,15 @@ where
     )
 }
 
-fn query_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn query_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     post(
-        move |headers: HeaderMap,
-              Query(query): Query<HashMap<String, String>>,
-              body: Bytes| {
+        move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>, body: Bytes| {
             let service = service.clone();
             let auth = Arc::clone(&auth);
             async move {
@@ -248,14 +263,15 @@ where
     )
 }
 
-fn explain_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn explain_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     post(
-        move |headers: HeaderMap,
-              Query(query): Query<HashMap<String, String>>,
-              body: Bytes| {
+        move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>, body: Bytes| {
             let service = service.clone();
             let auth = Arc::clone(&auth);
             async move {
@@ -279,7 +295,10 @@ where
     )
 }
 
-fn history_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn history_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -298,13 +317,10 @@ where
                     Some(Err(_)) => {
                         return failure(ChUiError::Invalid(
                             "limit must be a positive integer".into(),
-                        ))
+                        ));
                     }
                 };
-                match service
-                    .history(&principal, &scope_of(&query), limit)
-                    .await
-                {
+                match service.history(&principal, &scope_of(&query), limit).await {
                     Ok(rows) => json_ok(rows),
                     Err(error) => failure(error),
                 }
@@ -313,7 +329,10 @@ where
     )
 }
 
-fn history_entry_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn history_entry_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -340,14 +359,15 @@ where
     )
 }
 
-fn browse_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn browse_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     post(
-        move |headers: HeaderMap,
-              Query(query): Query<HashMap<String, String>>,
-              body: Bytes| {
+        move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>, body: Bytes| {
             let service = service.clone();
             let auth = Arc::clone(&auth);
             async move {
@@ -371,70 +391,75 @@ where
     )
 }
 
-fn insert_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn insert_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    post(
-        move |headers: HeaderMap, body: Bytes| {
-            let service = service.clone();
-            let auth = Arc::clone(&auth);
-            async move {
-                let principal = match auth.authenticate(&headers).await {
-                    Ok(principal) => principal,
-                    Err(response) => return response,
-                };
-                let request: InsertRequest = match parse_body(&body) {
-                    Ok(request) => request,
-                    Err(error) => return failure(error),
-                };
-                match service.insert(&principal, &request).await {
-                    Ok(outcome) => json_ok(outcome),
-                    Err(error) => failure(error),
-                }
+    post(move |headers: HeaderMap, body: Bytes| {
+        let service = service.clone();
+        let auth = Arc::clone(&auth);
+        async move {
+            let principal = match auth.authenticate(&headers).await {
+                Ok(principal) => principal,
+                Err(response) => return response,
+            };
+            let request: InsertRequest = match parse_body(&body) {
+                Ok(request) => request,
+                Err(error) => return failure(error),
+            };
+            match service.insert(&principal, &request).await {
+                Ok(outcome) => json_ok(outcome),
+                Err(error) => failure(error),
             }
-        },
-    )
+        }
+    })
 }
 
-fn export_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn export_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    post(
-        move |headers: HeaderMap, body: Bytes| {
-            let service = service.clone();
-            let auth = Arc::clone(&auth);
-            async move {
-                let principal = match auth.authenticate(&headers).await {
-                    Ok(principal) => principal,
-                    Err(response) => return response,
-                };
-                let request: ExportRequest = match parse_body(&body) {
-                    Ok(request) => request,
-                    Err(error) => return failure(error),
-                };
-                match service.export(&principal, &request).await {
-                    Ok(body) => (
-                        StatusCode::OK,
-                        [
-                            (header::CONTENT_TYPE, body.content_type),
-                            (
-                                header::CONTENT_DISPOSITION,
-                                format!("attachment; filename=\"{}\"", body.filename),
-                            ),
-                        ],
-                        body.bytes,
-                    )
-                        .into_response(),
-                    Err(error) => failure(error),
-                }
+    post(move |headers: HeaderMap, body: Bytes| {
+        let service = service.clone();
+        let auth = Arc::clone(&auth);
+        async move {
+            let principal = match auth.authenticate(&headers).await {
+                Ok(principal) => principal,
+                Err(response) => return response,
+            };
+            let request: ExportRequest = match parse_body(&body) {
+                Ok(request) => request,
+                Err(error) => return failure(error),
+            };
+            match service.export(&principal, &request).await {
+                Ok(body) => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, body.content_type),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            format!("attachment; filename=\"{}\"", body.filename),
+                        ),
+                    ],
+                    body.bytes,
+                )
+                    .into_response(),
+                Err(error) => failure(error),
             }
-        },
-    )
+        }
+    })
 }
 
-fn parts_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn parts_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -461,30 +486,31 @@ where
     )
 }
 
-fn part_action_route<S>(service: ChUiService, auth: Arc<dyn ChUiAuthenticator>) -> axum::routing::MethodRouter<S>
+fn part_action_route<S>(
+    service: ChUiService,
+    auth: Arc<dyn ChUiAuthenticator>,
+) -> axum::routing::MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    post(
-        move |headers: HeaderMap, body: Bytes| {
-            let service = service.clone();
-            let auth = Arc::clone(&auth);
-            async move {
-                let principal = match auth.authenticate(&headers).await {
-                    Ok(principal) => principal,
-                    Err(response) => return response,
-                };
-                let request: PartActionRequest = match parse_body(&body) {
-                    Ok(request) => request,
-                    Err(error) => return failure(error),
-                };
-                match service.part_action(&principal, &request).await {
-                    Ok(value) => json_ok(value),
-                    Err(error) => failure(error),
-                }
+    post(move |headers: HeaderMap, body: Bytes| {
+        let service = service.clone();
+        let auth = Arc::clone(&auth);
+        async move {
+            let principal = match auth.authenticate(&headers).await {
+                Ok(principal) => principal,
+                Err(response) => return response,
+            };
+            let request: PartActionRequest = match parse_body(&body) {
+                Ok(request) => request,
+                Err(error) => return failure(error),
+            };
+            match service.part_action(&principal, &request).await {
+                Ok(value) => json_ok(value),
+                Err(error) => failure(error),
             }
-        },
-    )
+        }
+    })
 }
 
 /// The console's JSON router. A node merges this into its admin router only
@@ -527,7 +553,9 @@ where
             ("POST", "/v1/ch/objects/action") => {
                 object_action_route(service.clone(), Arc::clone(&auth))
             }
-            ("GET", "/v1/ch/operations/cluster") => cluster_route(service.clone(), Arc::clone(&auth)),
+            ("GET", "/v1/ch/operations/cluster") => {
+                cluster_route(service.clone(), Arc::clone(&auth))
+            }
             ("GET", "/v1/ch/operations/activity") => {
                 activity_route(service.clone(), Arc::clone(&auth))
             }
@@ -535,9 +563,7 @@ where
                 cancel_route(service.clone(), Arc::clone(&auth))
             }
             ("GET", "/v1/ch/system") => system_route(service.clone(), Arc::clone(&auth)),
-            ("GET", "/v1/ch/permissions") => {
-                permissions_route(service.clone(), Arc::clone(&auth))
-            }
+            ("GET", "/v1/ch/permissions") => permissions_route(service.clone(), Arc::clone(&auth)),
             (method, path) => panic!("{method} {path} is declared in CH_UI_PATHS with no handler"),
         };
         router = router.route(path, route);
@@ -545,10 +571,7 @@ where
     router
 }
 
-fn parse_limit(
-    query: &HashMap<String, String>,
-    what: &str,
-) -> Result<Option<usize>, ChUiError> {
+fn parse_limit(query: &HashMap<String, String>, what: &str) -> Result<Option<usize>, ChUiError> {
     match query.get("limit").map(|raw| raw.parse::<usize>()) {
         None => Ok(None),
         Some(Ok(limit)) => Ok(Some(limit)),
@@ -616,9 +639,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     post(
-        move |headers: HeaderMap,
-              Query(query): Query<HashMap<String, String>>,
-              body: Bytes| {
+        move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>, body: Bytes| {
             let service = service.clone();
             let auth = Arc::clone(&auth);
             async move {
@@ -687,10 +708,7 @@ where
                     Ok(limit) => limit,
                     Err(error) => return failure(error),
                 };
-                match service
-                    .activity(&principal, &scope_of(&query), limit)
-                    .await
-                {
+                match service.activity(&principal, &scope_of(&query), limit).await {
                     Ok(value) => json_ok(value),
                     Err(error) => failure(error),
                 }
@@ -707,9 +725,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     post(
-        move |headers: HeaderMap,
-              Query(query): Query<HashMap<String, String>>,
-              body: Bytes| {
+        move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>, body: Bytes| {
             let service = service.clone();
             let auth = Arc::clone(&auth);
             async move {

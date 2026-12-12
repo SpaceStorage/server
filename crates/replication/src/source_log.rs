@@ -66,7 +66,10 @@ impl SourceLog {
     }
 
     /// Append + durable fsync on blocking pool; returns position after durability.
-    pub async fn append_durable(&mut self, payload: Vec<u8>) -> Result<SourceLogPosition, SourceLogError> {
+    pub async fn append_durable(
+        &mut self,
+        payload: Vec<u8>,
+    ) -> Result<SourceLogPosition, SourceLogError> {
         let pos = self.next_pos;
         let rec = LogRecord {
             position: pos,
@@ -83,7 +86,8 @@ impl SourceLog {
                 .open(&path)
                 .map_err(|e| SourceLogError::Io(e.to_string()))?;
             writeln!(f, "{line}").map_err(|e| SourceLogError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| SourceLogError::Io(e.to_string()))?;
+            f.sync_all()
+                .map_err(|e| SourceLogError::Io(e.to_string()))?;
             Ok::<(), SourceLogError>(())
         })
         .await

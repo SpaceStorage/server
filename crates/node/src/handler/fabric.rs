@@ -118,7 +118,7 @@ async fn serve_framed(
                             }
                             if let Some(accept) = durable.as_ref() {
                                 // T071: durable:true only after SourceLog::append_durable (spawn_blocking fsync).
-                                match accept.ack_after_durable(frame.payload.clone()).await {
+                                match accept.accept_payload(frame.payload.clone()).await {
                                     Ok(ack) => {
                                         let _ = stream.write_all(&encode_frame(registry::MSG_ACK, &ack)).await;
                                     }

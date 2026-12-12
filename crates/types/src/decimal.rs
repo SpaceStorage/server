@@ -96,15 +96,21 @@ impl DecimalValue {
             digits.push('0');
         }
         let magnitude = Uint256::from_decimal_str(if digits.is_empty() { "0" } else { &digits })
-            .ok_or_else(|| TypeError::Msg(format!("Decimal({precision}, {scale}) overflows on {text}")))?;
+            .ok_or_else(|| {
+                TypeError::Msg(format!("Decimal({precision}, {scale}) overflows on {text}"))
+            })?;
         let coefficient = if negative {
             if magnitude > Int256::MIN.unsigned_abs() {
-                return Err(TypeError::Msg(format!("Decimal({precision}, {scale}) underflows on {text}")));
+                return Err(TypeError::Msg(format!(
+                    "Decimal({precision}, {scale}) underflows on {text}"
+                )));
             }
             Int256::from_le_bytes(magnitude.wrapping_neg().to_le_bytes())
         } else {
             if magnitude > Int256::MAX.unsigned_abs() {
-                return Err(TypeError::Msg(format!("Decimal({precision}, {scale}) overflows on {text}")));
+                return Err(TypeError::Msg(format!(
+                    "Decimal({precision}, {scale}) overflows on {text}"
+                )));
             }
             Int256::from_le_bytes(magnitude.to_le_bytes())
         };
@@ -145,20 +151,17 @@ impl DecimalValue {
             return Ok(*self);
         }
         let coefficient = if scale > self.scale {
-            let factor = Int256::from_le_bytes(
-                pow10_u256(scale as u32 - self.scale as u32)?
-                    .to_le_bytes(),
-            );
-            self.coefficient.checked_mul(factor).ok_or_else(|| {
-                TypeError::Msg(format!("Decimal rescale to {scale} overflows"))
-            })?
+            let factor =
+                Int256::from_le_bytes(pow10_u256(scale as u32 - self.scale as u32)?.to_le_bytes());
+            self.coefficient
+                .checked_mul(factor)
+                .ok_or_else(|| TypeError::Msg(format!("Decimal rescale to {scale} overflows")))?
         } else {
-            let divisor = Int256::from_le_bytes(
-                pow10_u256(self.scale as u32 - scale as u32)?.to_le_bytes(),
-            );
-            self.coefficient.checked_div(divisor).ok_or_else(|| {
-                TypeError::Msg(format!("Decimal rescale to {scale} failed"))
-            })?
+            let divisor =
+                Int256::from_le_bytes(pow10_u256(self.scale as u32 - scale as u32)?.to_le_bytes());
+            self.coefficient
+                .checked_div(divisor)
+                .ok_or_else(|| TypeError::Msg(format!("Decimal rescale to {scale} failed")))?
         };
         Self::new(self.precision, scale, coefficient)
     }
@@ -190,7 +193,9 @@ impl DecimalValue {
     pub fn checked_mul(self, rhs: Self) -> Result<Self, TypeError> {
         let scale = self.scale as u16 + rhs.scale as u16;
         if scale > u8::MAX as u16 {
-            return Err(TypeError::Msg("Decimal multiplication scale overflow".into()));
+            return Err(TypeError::Msg(
+                "Decimal multiplication scale overflow".into(),
+            ));
         }
         let precision = self.precision as u16 + rhs.precision as u16;
         let precision = precision.min(MAX_DECIMAL_PRECISION as u16) as u8;
@@ -226,7 +231,11 @@ impl DecimalValue {
         let left_negative = self.coefficient.is_negative();
         let right_negative = rhs.coefficient.is_negative();
         if left_negative != right_negative {
-            return if left_negative { Ordering::Less } else { Ordering::Greater };
+            return if left_negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
         }
         let left = self.to_text();
         let right = rhs.to_text();
@@ -242,8 +251,7 @@ fn limit(precision: u8) -> Result<Uint256, TypeError> {
 }
 
 fn pow10_u256(exponent: u32) -> Result<Uint256, TypeError> {
-    Uint256::pow10(exponent)
-        .ok_or_else(|| TypeError::Msg("Decimal power-of-ten overflow".into()))
+    Uint256::pow10(exponent).ok_or_else(|| TypeError::Msg("Decimal power-of-ten overflow".into()))
 }
 
 /// Compare two fixed-scale decimal strings exactly (sign, integer part, fraction).
@@ -258,7 +266,11 @@ pub fn compare_decimal_text(left: &str, right: &str) -> std::cmp::Ordering {
         None => (false, right),
     };
     if left_negative != right_negative {
-        return if left_negative { Ordering::Less } else { Ordering::Greater };
+        return if left_negative {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
     }
     let split = |text: &str| -> (String, String) {
         let (integer, fraction) = match text.split_once('.') {
@@ -336,14 +348,19 @@ mod tests {
         assert_eq!((m.precision, m.scale), (20, 3));
         assert_eq!(m.to_text(), "2.760");
         assert_eq!(
-            DecimalValue::parse("2.00", 10, 2).unwrap().checked_div(
-                DecimalValue::parse("3.0", 10, 1).unwrap()
-            ).unwrap().to_text(),
+            DecimalValue::parse("2.00", 10, 2)
+                .unwrap()
+                .checked_div(DecimalValue::parse("3.0", 10, 1).unwrap())
+                .unwrap()
+                .to_text(),
             "0.66"
         );
-        assert!(DecimalValue::parse("1", 9, 0).unwrap().checked_div(
-            DecimalValue::parse("0", 9, 0).unwrap()
-        ).is_err());
+        assert!(
+            DecimalValue::parse("1", 9, 0)
+                .unwrap()
+                .checked_div(DecimalValue::parse("0", 9, 0).unwrap())
+                .is_err()
+        );
         let max = DecimalValue::parse(&format!("{}", "9".repeat(38)), 38, 0).unwrap();
         assert!(max.checked_mul(max).is_err() || max.checked_mul(max).unwrap().precision <= 76);
     }
@@ -355,6 +372,9 @@ mod tests {
         assert_eq!(a.compare(&b), std::cmp::Ordering::Equal);
         let c = DecimalValue::parse("-1.50", 10, 2).unwrap();
         assert_eq!(c.compare(&a), std::cmp::Ordering::Less);
-        assert_eq!(a.compare(&DecimalValue::parse("1.49", 10, 2).unwrap()), std::cmp::Ordering::Greater);
+        assert_eq!(
+            a.compare(&DecimalValue::parse("1.49", 10, 2).unwrap()),
+            std::cmp::Ordering::Greater
+        );
     }
 }

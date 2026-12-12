@@ -1,6 +1,6 @@
 //! Session CSRF mint + stability (018 T009).
 
-use spacestorage_authz::{csrf_tokens_equal, SessionTokenStore};
+use spacestorage_authz::{SessionTokenStore, csrf_tokens_equal};
 use std::time::Duration;
 use uuid::Uuid;
 

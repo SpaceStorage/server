@@ -17,7 +17,6 @@ pub use record::{
 };
 pub use replay::replay_segment;
 
-
 use crate::AckKind;
 use crate::error::StorageError;
 use crate::metrics::WalMetrics;
