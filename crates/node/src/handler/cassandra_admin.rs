@@ -19,7 +19,9 @@ use spacestorage_handler_cassandra::exec::{value_to_serde_json, ExecResult, Sele
 use spacestorage_handler_cassandra::schema::{Keyspace, Table};
 use spacestorage_types::cql::CqlValue;
 
-use super::admin_http::{require_ui_session, with_ui_json};
+use super::admin_http::{require_ui_session, with_ui_json, with_ui_json_for_grant};
+use super::effective_grant::ui_session_grant;
+use spacestorage_admin_ui::refusal::isolation_forbidden_section;
 
 const SECTION_PATH: &str = "/ui/cassandra";
 
@@ -219,12 +221,18 @@ async fn session_for(
     mutation: bool,
 ) -> Result<spacestorage_admin_ui::UiPrincipal, Response> {
     let principal = require_ui_session(node, headers, SECTION_PATH).await?;
-    if mutation && !principal.cluster_admin {
-        return Err(with_ui_json(
-            node,
-            forbidden("the Cassandra admin surface requires a cluster-scoped session"),
-        ));
+    if !principal.cluster_admin {
+        let refusal = (
+            StatusCode::FORBIDDEN,
+            Json(isolation_forbidden_section()),
+        )
+            .into_response();
+        if let Some((_, grant)) = ui_session_grant(node, headers).await {
+            return Err(with_ui_json_for_grant(node, Some(&grant), refusal));
+        }
+        return Err(with_ui_json(node, refusal));
     }
+    let _ = mutation;
     Ok(principal)
 }
 

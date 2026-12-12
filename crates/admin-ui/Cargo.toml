@@ -19,6 +19,7 @@ ui = []
 ch-ui = ["ui"]
 
 [dependencies]
+spacestorage-admin-proto = { path = "../admin-proto" }
 tokio = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }

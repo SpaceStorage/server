@@ -97,6 +97,7 @@ pub(crate) async fn cluster(
     principal: &UiPrincipal,
     scope: &ChUiScope,
 ) -> Result<Value, ChUiError> {
+    service.refuse_cluster_panel(principal)?;
     let mut session = service.session(principal, scope)?;
     let limit = CH_UI_DEFAULT_SYSTEM_ROWS;
     let clusters = service
@@ -181,6 +182,7 @@ pub(crate) async fn activity(
     scope: &ChUiScope,
     limit: Option<usize>,
 ) -> Result<Value, ChUiError> {
+    service.refuse_cluster_panel(principal)?;
     let limit = activity_limit(limit)?;
     let login = service.login_for(principal)?;
     let mut session = service.session(principal, scope)?;
@@ -271,6 +273,7 @@ pub(crate) async fn cancel(
     scope: &ChUiScope,
     request: &CancelQueryRequest,
 ) -> Result<Value, ChUiError> {
+    service.refuse_cluster_panel(principal)?;
     let query_id = request.query_id.trim();
     if query_id.is_empty() {
         return Err(ChUiError::Invalid("a query id is required".into()));
@@ -326,6 +329,7 @@ pub(crate) async fn system_table(
     table: &str,
     limit: Option<usize>,
 ) -> Result<Value, ChUiError> {
+    service.refuse_cluster_panel(principal)?;
     let table = table.trim();
     if table.is_empty() {
         return Err(ChUiError::Invalid("a system table name is required".into()));

@@ -24,7 +24,7 @@ use spacestorage_query::capability::SharedColumnarOps;
 
 use super::http::{ChUiAuthenticator, ChUiState, ch_ui_router};
 use super::{ChUiConfig, ChUiService};
-use crate::handler::admin_http::require_ui_session;
+use crate::handler::admin_http::require_ch_api_session;
 use crate::Node;
 
 /// Resolve a console request through the node's `014` session store.
@@ -35,7 +35,7 @@ struct SessionUiAuth {
 #[async_trait]
 impl ChUiAuthenticator for SessionUiAuth {
     async fn authenticate(&self, headers: &HeaderMap) -> Result<UiPrincipal, Response> {
-        require_ui_session(&self.node, headers, "/ui/ch").await
+        require_ch_api_session(&self.node, headers).await
     }
 }
 

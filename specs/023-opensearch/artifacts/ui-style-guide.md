@@ -253,13 +253,13 @@ dashboard, snapshot, security and settings pages shipped their renderers.
 | `ui.css` | 14400 |
 | `shell.css` | 2429 |
 | `console.css` | 256 |
-| `shell.js` | 45557 |
+| `shell.js` | 45430 |
 | `keyed.js` | 11943 |
 | `search-ui.js` | 150815 |
 | `search-ui.css` | 5631 |
 | `cluster-map.js` | 5647 |
 | `console.js` | 3582 |
-| **total** | **240260** |
+| **total** | **240133** |
 
 ## 5. States
 

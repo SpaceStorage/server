@@ -16,6 +16,7 @@ pub mod namespaces;
 pub mod nodes;
 pub mod overview;
 pub mod pages;
+pub mod refusal;
 pub mod search_index;
 pub mod security;
 pub mod shards;
@@ -45,7 +46,9 @@ pub use namespaces::{
 };
 pub use nodes::{compose_node_detail, compose_nodes_list, NodeDetailView, NodeListRow};
 pub use overview::{
-    compose_overview, filter_overview_for_namespaces, LagLine, MemberLine, OverviewComposeInput,
+    compose_namespace_overview, compose_overview, filter_overview_for_namespaces, LagLine,
+    NamespaceOverviewInput,
+    MemberLine, OverviewComposeInput,
 };
 pub use audit::merge_audit_page;
 pub use jobs_view::{compose_job_detail, compose_jobs_list, JobRow};
@@ -268,8 +271,6 @@ impl UiPrincipal {
     pub fn map_authz(&self) -> MapAuthz {
         if self.cluster_admin || self.metrics_read_cluster {
             MapAuthz::Cluster
-        } else if !self.namespace_admin.is_empty() {
-            MapAuthz::Namespace(self.namespace_admin.clone())
         } else {
             MapAuthz::Forbidden
         }
@@ -283,6 +284,7 @@ impl UiPrincipal {
             write_containers: self.write_containers.clone(),
             read_containers: self.read_containers.clone(),
             create_namespaces: self.create_namespaces.clone(),
+            verb_bits: 0,
         }
     }
 }

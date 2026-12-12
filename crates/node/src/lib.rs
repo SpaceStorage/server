@@ -91,6 +91,8 @@ pub struct Node {
     pub admin_ui: Arc<std::sync::RwLock<spacestorage_admin_ui::AdminUiState>>,
     /// `014` SessionToken store for admin/UI bearer sessions.
     pub sessions: Arc<std::sync::RwLock<spacestorage_authz::SessionTokenStore>>,
+    /// Shared `014` principal credentials (admin-http password login).
+    pub principals: spacestorage_authz::PrincipalStore,
     /// In-process audit log for `audit_list` (018); cluster-log apply deferred.
     pub audit: Arc<spacestorage_authz::SharedAuditLog>,
     /// Kafka / syslog ingest (009 slice 11).
@@ -222,6 +224,7 @@ impl Node {
         let sessions = Arc::new(std::sync::RwLock::new(
             spacestorage_authz::SessionTokenStore::new(),
         ));
+        let principals = spacestorage_authz::PrincipalStore::new();
         let audit = Arc::new(spacestorage_authz::SharedAuditLog::new());
         let sessions_for_ui = Arc::clone(&sessions);
         // The node is the complete product (`CLIENT_RELEASE`), so its single
@@ -306,6 +309,7 @@ impl Node {
             cassandra_data_dir,
             admin_ui,
             sessions,
+            principals,
             audit,
             ingest,
             later: LaterSurfaces::new(),

@@ -53,6 +53,63 @@ pub struct OverviewComposeInput {
     pub jobs_recently_completed: u32,
 }
 
+/// Inputs for namespace overview (`027`); filled from `007` on the node.
+#[derive(Debug, Clone, Default)]
+pub struct NamespaceOverviewInput {
+    pub namespace: String,
+    /// False when the grant lacks `READ`, `NAMESPACE_ADMIN`, and `METRICS_READ`.
+    pub panels_available: bool,
+    pub logical_bytes: Option<u64>,
+    pub objects: Option<u64>,
+    pub quota_bytes: Option<u64>,
+    pub container_count: u32,
+    pub container_count_complete: bool,
+    pub health: &'static str,
+}
+
+/// Namespace overview (`027`); no cluster membership or topology fields.
+pub fn compose_namespace_overview(input: &NamespaceOverviewInput) -> serde_json::Value {
+    let usage = if !input.panels_available {
+        serde_json::json!({ "status": "unavailable", "reason": "usage unavailable" })
+    } else if let (Some(logical_bytes), Some(objects)) = (input.logical_bytes, input.objects) {
+        serde_json::json!({
+            "status": "ok",
+            "logical_bytes": logical_bytes,
+            "objects": objects,
+        })
+    } else {
+        serde_json::json!({ "status": "unavailable", "reason": "usage unavailable" })
+    };
+    let quota = if !input.panels_available {
+        serde_json::Value::Null
+    } else if let Some(bytes) = input.quota_bytes {
+        serde_json::json!({ "status": "ok", "bytes": bytes })
+    } else {
+        serde_json::Value::Null
+    };
+    let containers = if !input.panels_available {
+        serde_json::json!({
+            "status": "unavailable",
+            "reason": "usage unavailable",
+        })
+    } else {
+        serde_json::json!({
+            "status": "ok",
+            "count": input.container_count,
+            "container_count_complete": input.container_count_complete,
+        })
+    };
+    serde_json::json!({
+        "generated_at": rfc3339_now(),
+        "scope": "namespace",
+        "namespace": input.namespace,
+        "health": { "status": "ok", "value": input.health },
+        "usage": usage,
+        "quota": quota,
+        "containers": containers,
+    })
+}
+
 pub fn compose_overview(input: &OverviewComposeInput) -> serde_json::Value {
     let (degraded, degraded_omitted) = cap_lines(&input.degraded, DEGRADED_CAP);
     let (named, named_omitted) = cap_lag(&input.lagging_named, REPLICA_NAMED_CAP);

@@ -3,6 +3,7 @@
 
 pub mod access_key;
 pub mod affordances;
+pub mod grant;
 pub mod audit;
 pub mod bootstrap;
 pub mod error;
@@ -17,8 +18,11 @@ pub use permission::{role_put_custom, Authorizer, CustomRole, Resource, Verb};
 pub use principal::{
     BasicVerifier, DigestHa1ByRealm, LoginName, PrincipalId, PrincipalRecord, PrincipalStore,
 };
-pub use affordances::{affordances_for_session, Affordances};
-pub use audit::{AuditEntry, AuditListParams, AuditLog, SharedAuditLog};
+pub use affordances::{affordances_for_grant, affordances_for_session, Affordances};
+pub use grant::{
+    compute_effective_grant, BindingView, EffectiveGrant, GrantInputs,
+};
+pub use audit::{AuditEntry, AuditListError, AuditListParams, AuditLog, SharedAuditLog};
 pub use session::{csrf_tokens_equal, Session, SessionToken, SessionTokenStore};
 
 pub const SCRAM_ITERATIONS_DEFAULT: u32 = 16384;

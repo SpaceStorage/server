@@ -49,11 +49,19 @@ async fn login_cookie(port: u16) -> (String, String) {
     (host, cookie)
 }
 
-fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
-    use uuid::Uuid;
+fn mint_namespace_session_with_principal(
+    node: &std::sync::Arc<spacestorage_node::Node>,
+    principal_id: uuid::Uuid,
+    _namespace: &str,
+) -> String {
     let mut store = node.sessions.write().unwrap();
-    let (hex, rec) = store.issue(Uuid::new_v4(), "ns-admin", false, 0, Duration::from_secs(3600));
-    store.set_namespace_scopes(&rec.token_hash, scopes);
+    let (hex, _rec) = store.issue(
+        principal_id,
+        "ns-admin",
+        false,
+        0,
+        Duration::from_secs(3600),
+    );
     format!("ss_session={hex}")
 }
 
@@ -109,21 +117,17 @@ async fn namespace_admin_nodes_subset_of_replica_hosts() {
         .iter()
         .filter_map(|n| n.get("node_name").and_then(|v| v.as_str()))
         .collect();
-    let cookie = mint_namespace_session(&lab.node, vec!["acme".into()]);
+    let principal_id = uuid::Uuid::new_v4();
+    spacestorage_conformance::seed_namespace_binding(&lab.node, principal_id, "acme", "tenant")
+        .await;
+    let cookie = mint_namespace_session_with_principal(&lab.node, principal_id, "acme");
     let (st2, scoped) = http_get(port, &host, &cookie, "/v1/ui/nodes").await;
-    assert_eq!(st2, 200);
-    let subset: Vec<_> = scoped["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|n| n.get("node_name").and_then(|v| v.as_str()))
-        .collect();
-    assert!(!subset.is_empty());
-    for n in &subset {
-        assert!(all.contains(n), "scoped node {n} must be in cluster roster");
-    }
-    assert!(subset.contains(&host_name.as_str()));
-    assert!(subset.len() <= all.len());
+    assert_eq!(st2, 403);
+    assert_eq!(scoped.get("code").and_then(|v| v.as_str()), Some("forbidden"));
+    assert!(scoped.get("node_name").is_none());
+    assert!(scoped.get("details").and_then(|v| v.as_object()).is_some_and(|d| d.is_empty()));
+    let _ = all;
+    let _ = host_name;
     lab.shutdown().await;
 }
 

@@ -64,6 +64,7 @@ use spacestorage_tenancy::{NamespaceControl, Tenancy};
 use spacestorage_types::ContainerCatalog;
 
 use spacestorage_admin_ui::UiPrincipal;
+use spacestorage_admin_ui::refusal::{MSG_NAMESPACE, MSG_SECTION};
 
 /// Largest page the data browser may request (`FR-CH-225`). A larger page is
 /// refused **by name**, never silently clamped.
@@ -357,6 +358,22 @@ impl ChUiService {
         self.inner.auth.is_some()
     }
 
+    /// Bound tenancy namespace for a namespace-scoped console principal.
+    pub(crate) fn tenant_bound_namespace(principal: &UiPrincipal) -> Option<&str> {
+        if principal.cluster_admin {
+            None
+        } else {
+            principal.namespace_admin.first().map(|s| s.as_str())
+        }
+    }
+
+    pub(crate) fn refuse_cluster_panel(principal: &UiPrincipal) -> Result<(), ChUiError> {
+        if Self::tenant_bound_namespace(principal).is_some() {
+            return Err(ChUiError::Forbidden(MSG_SECTION.into()));
+        }
+        Ok(())
+    }
+
     /// Build the `SessionState` one panel request runs on: the same shape the
     /// HTTP transport builds, bound to the console principal.
     fn session(
@@ -365,18 +382,28 @@ impl ChUiService {
         scope: &ChUiScope,
     ) -> Result<SessionState, ChUiError> {
         let login = self.login_for(principal)?;
-        // A cluster-scoped console may address any registered tenant; a tenant
-        // principal is pinned to its binding by `bind_product_principal`. With
-        // no presented database a cluster console starts in the first
-        // registered namespace (real registry state), else the configured
-        // default, so the first catalog call is never a refused guess.
-        let presented = scope.database.as_deref();
-        let target = match presented {
-            Some(database) => database.to_string(),
-            None if principal.cluster_admin => self
-                .first_registered_namespace()
-                .unwrap_or_else(|| self.inner.config.default_database.clone()),
-            None => self.inner.config.default_database.clone(),
+        let presented = scope
+            .database
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let target = if let Some(bound) = Self::tenant_bound_namespace(principal) {
+            if let Some(database) = presented {
+                if database != bound {
+                    return Err(ChUiError::Forbidden(MSG_NAMESPACE.into()));
+                }
+                database.to_string()
+            } else {
+                bound.to_string()
+            }
+        } else {
+            match presented {
+                Some(database) => database.to_string(),
+                None if principal.cluster_admin => self
+                    .first_registered_namespace()
+                    .unwrap_or_else(|| self.inner.config.default_database.clone()),
+                None => self.inner.config.default_database.clone(),
+            }
         };
         let mut session = SessionState::demo_http(Arc::clone(&self.inner.catalog));
         session.protocol = ProtocolId::ClickHouseHttp;

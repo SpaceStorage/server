@@ -4,7 +4,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use spacestorage_admin_proto::ErrorBody;
-use spacestorage_authz::{csrf_tokens_equal, affordances_for_session, SessionToken, SessionTokenStore};
+use spacestorage_authz::{
+    affordances_for_grant, csrf_tokens_equal, EffectiveGrant, SessionToken, SessionTokenStore,
+};
 use std::sync::{Arc, RwLock};
 
 pub const SESSION_COOKIE: &str = "ss_session";
@@ -187,15 +189,31 @@ fn csrf_err() -> Result<AuthCaller, ErrorBody> {
     })
 }
 
-pub fn session_view_json(rec: &SessionToken, ttl_secs: u64) -> serde_json::Value {
-    let aff = affordances_for_session(rec);
+pub fn session_view_json(rec: &SessionToken, grant: &EffectiveGrant, ttl_secs: u64) -> serde_json::Value {
+    let aff = affordances_for_grant(grant);
+    let scope = if grant.cluster_admin {
+        "cluster"
+    } else if grant.namespace_id.is_some() {
+        "namespace"
+    } else {
+        "namespace"
+    };
+    let namespaces = if grant.cluster_admin {
+        Vec::<String>::new()
+    } else {
+        grant
+            .namespace_name
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     serde_json::json!({
         "expires_in": ttl_secs,
         "expires_at": serde_json::Value::Null,
         "principal": rec.login,
         "principal_id": rec.principal_id,
-        "scope": if rec.cluster_admin { "cluster" } else { "namespace" },
-        "namespaces": rec.namespace_scopes,
+        "scope": scope,
+        "namespaces": namespaces,
         "csrf_token": rec.csrf_token,
         "affordances": aff,
     })
@@ -224,21 +242,32 @@ pub fn caller_cluster_admin(caller: &AuthCaller) -> bool {
     }
 }
 
-/// Namespace-scoped session (not cluster admin, has tenant scopes).
+/// Namespace-scoped grant (bound namespace id present).
+pub fn caller_namespace_scoped_grant(grant: &EffectiveGrant) -> bool {
+    grant.namespace_scoped()
+}
+
+/// Legacy: use [`caller_namespace_scoped_grant`] with a live grant.
 pub fn caller_namespace_scoped(caller: &AuthCaller) -> bool {
     match caller {
         AuthCaller::AdminToken => false,
-        AuthCaller::Session(s) => !s.cluster_admin && !s.namespace_scopes.is_empty(),
+        AuthCaller::Session(s) => !s.cluster_admin,
     }
+}
+
+pub fn caller_audit_read_grant(grant: &EffectiveGrant) -> bool {
+    grant.cluster_admin || grant.has_verb(spacestorage_authz::Verb::AUDIT_READ)
 }
 
 pub fn caller_audit_read(caller: &AuthCaller) -> bool {
     match caller {
         AuthCaller::AdminToken => true,
-        AuthCaller::Session(s) => {
-            s.cluster_admin || spacestorage_authz::affordances_for_session(s).audit_read
-        }
+        AuthCaller::Session(s) => s.cluster_admin,
     }
+}
+
+pub fn caller_metrics_read_grant(grant: &EffectiveGrant) -> bool {
+    grant.cluster_admin || grant.has_verb(spacestorage_authz::Verb::METRICS_READ)
 }
 
 pub fn csrf_forbidden_response(err: ErrorBody) -> axum::response::Response {

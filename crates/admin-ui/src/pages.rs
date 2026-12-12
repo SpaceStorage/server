@@ -178,43 +178,82 @@ pub fn cluster_map_html(interval_secs: u32) -> String {
     markup.into_string()
 }
 
-fn shell_nav(active: ShellSection, clickhouse: bool) -> Markup {
+fn shell_section_href(sec: ShellSection, default_href: &str, opts: &ShellOptions) -> String {
+    if sec == ShellSection::Monitoring {
+        opts.bound_namespace
+            .as_ref()
+            .map(|ns| format!("/ui/monitoring/namespaces/{ns}"))
+            .unwrap_or_else(|| "/ui/monitoring".to_string())
+    } else {
+        default_href.to_string()
+    }
+}
+
+fn shell_nav(active: ShellSection, opts: &ShellOptions) -> Markup {
     let mut links: Vec<(ShellSection, &'static str, Option<&'static str>)> = vec![
         (ShellSection::Overview, "/ui/overview", None),
         (ShellSection::Namespaces, "/ui/namespaces", None),
         (ShellSection::Nodes, "/ui/nodes", None),
-        (ShellSection::Monitoring, "/ui/monitoring", Some("metrics_read")),
+        (ShellSection::Monitoring, "", Some("metrics_read")),
         (ShellSection::Jobs, "/ui/jobs", None),
         (ShellSection::Audit, "/ui/audit", Some("audit_read")),
         (ShellSection::Map, "/ui/map", Some("map")),
         (ShellSection::Browse, "/ui/browse", Some("browse")),
         (ShellSection::Cassandra, "/ui/cassandra", None),
     ];
-    // The ClickHouse section is listed only when the node has an engine to
-    // serve it (`FR-CH-233`: absent, not fake).
-    if clickhouse {
+    if opts.clickhouse {
         links.push((ShellSection::ClickHouse, "/ui/ch", None));
     }
     html! {
         nav class="shell-nav" aria-label="Console sections" hidden {
             @for (sec, href, aff) in links {
-                @if let Some(key) = aff {
-                    a href=(href) class=(if sec == active { "active" } else { "" }) data-aff=(key) { (sec.label()) }
-                } @else {
-                    a href=(href) class=(if sec == active { "active" } else { "" }) { (sec.label()) }
+                @if crate::shell::section_allowed_for_scope_with_aff(sec, opts.scope, Some(&opts.nav_aff)) {
+                    @if let Some(key) = aff {
+                        a href=(shell_section_href(sec, href, opts)) class=(if sec == active { "active" } else { "" }) data-aff=(key) { (sec.label()) }
+                    } @else {
+                        a href=(shell_section_href(sec, href, opts)) class=(if sec == active { "active" } else { "" }) { (sec.label()) }
+                    }
                 }
             }
-            span class="ss-nav-group-label" aria-hidden="true" { "Search console" }
-            @for page in crate::shell::SEARCH_PAGES.iter().filter(|p| p.section.is_search_console()) {
-                a href=(page.section.href())
-                    class=(if page.section == active { "active" } else { "" })
-                    data-os-section=(page.section.id())
-                    aria-current=(if page.section == active { "page" } else { "false" }) {
-                    (page.section.label())
+            @if opts.scope == "cluster" {
+                span class="ss-nav-group-label" aria-hidden="true" { "Search console" }
+                @for page in crate::shell::SEARCH_PAGES.iter().filter(|p| p.section.is_search_console()) {
+                    a href=(page.section.href())
+                        class=(if page.section == active { "active" } else { "" })
+                        data-os-section=(page.section.id())
+                        aria-current=(if page.section == active { "page" } else { "false" }) {
+                        (page.section.label())
+                    }
                 }
             }
         }
     }
+}
+
+/// **403** HTML for a namespace session on a cluster-only section (`027`).
+pub fn shell_refusal_html(message: &str, opts: &ShellOptions) -> String {
+    let markup: Markup = html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { "Not available — SpaceStorage" }
+                link rel="stylesheet" href="/ui/assets/shell.css";
+                link rel="stylesheet" href="/ui/assets/ui.css";
+            }
+            body {
+                header class="app" role="banner" {
+                    span class="brand" { "SpaceStorage" }
+                }
+                (shell_nav(ShellSection::Overview, opts))
+                main role="main" id="main" {
+                    p class="panel err" { (message) }
+                }
+            }
+        }
+    };
+    markup.into_string()
 }
 
 /// Breadcrumbs for the current path (`FR-OS-1614`).
@@ -327,10 +366,30 @@ fn search_console_assets() -> Markup {
 }
 
 /// Options that depend on what the running node actually mounts.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
 pub struct ShellOptions {
     /// Whether the node has a ClickHouse engine and serves `/ui/ch`.
     pub clickhouse: bool,
+    /// `cluster` or `namespace` (`027`).
+    pub scope: &'static str,
+    pub nav_aff: crate::shell::NavAffordances,
+    /// Bound tenant name when `scope == "namespace"` (monitoring nav href).
+    pub bound_namespace: Option<String>,
+}
+
+impl Default for ShellOptions {
+    fn default() -> Self {
+        Self {
+            clickhouse: false,
+            scope: "cluster",
+            nav_aff: crate::shell::NavAffordances {
+                metrics_read: true,
+                audit_read: true,
+                browse: true,
+            },
+            bound_namespace: None,
+        }
+    }
 }
 
 #[cfg(feature = "ch-ui")]
@@ -358,8 +417,8 @@ pub fn shell_html(data_path: &str, section: ShellSection) -> String {
 pub fn shell_html_with(data_path: &str, section: ShellSection, opts: &ShellOptions) -> String {
     // Every page that hosts search panels counts as a view of the console;
     // Overview and Nodes are shell pages that mount search panels.
-    let hosts_search_panels =
-        section.is_search_console() || matches!(section, ShellSection::Overview | ShellSection::Nodes);
+    let hosts_search_panels = opts.scope == "cluster"
+        && (section.is_search_console() || matches!(section, ShellSection::Overview | ShellSection::Nodes));
     if hosts_search_panels {
         crate::search_ui_metrics().record_page_view(section.id());
     }
@@ -387,7 +446,7 @@ pub fn shell_html_with(data_path: &str, section: ShellSection, opts: &ShellOptio
                     button id="config-reload" type="button" class="secondary" hidden { "Reload config" }
                     button id="logout" type="button" class="secondary" { "Sign out" }
                 }
-                (shell_nav(section, opts.clickhouse))
+                (shell_nav(section, opts))
                 main role="main" id="main" data-os-section=(section.id()) {
                     noscript {
                         p { "This console has limited interactivity without JavaScript. Sign-in and navigation require the shell script." }
@@ -415,10 +474,14 @@ pub fn shell_html_with(data_path: &str, section: ShellSection, opts: &ShellOptio
                         @if section == ShellSection::Overview {
                             div class="row" {
                                 button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }
-                                button id="os-overview-refresh" type="button" class="secondary" { "Refresh now" }
+                                @if opts.scope == "cluster" {
+                                    button id="os-overview-refresh" type="button" class="secondary" { "Refresh now" }
+                                }
                             }
                             div id="overview-panel" {}
-                            (crate::overview::search_overview_panel())
+                            @if opts.scope == "cluster" {
+                                (crate::overview::search_overview_panel())
+                            }
                         } @else if section == ShellSection::Map {
                             div class="row" {
                                 button id="poll-pause" type="button" class="secondary" aria-pressed="false" { "Pause refresh" }

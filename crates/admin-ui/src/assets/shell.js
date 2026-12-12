@@ -72,9 +72,6 @@
       if (key && aff[key] === false) a.hidden = true;
     });
     if (scope === 'namespace') {
-      document.querySelectorAll('nav.shell-nav a[href="/ui/audit"]').forEach(function (a) {
-        a.hidden = true;
-      });
       var ns = (sessionView && sessionView.namespaces && sessionView.namespaces[0]) || '';
       document.querySelectorAll('nav.shell-nav a[href="/ui/monitoring"]').forEach(function (a) {
         if (ns) a.setAttribute('href', '/ui/monitoring/namespaces/' + encodeURIComponent(ns));

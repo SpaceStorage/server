@@ -161,8 +161,13 @@ async fn audit_list(
         limit: limit as usize,
         cursor,
         namespace,
+        namespace_id: None,
+        namespace_display: None,
     };
-    let (entries, next_cursor) = node.audit.list(params);
+    let (entries, next_cursor) = node
+        .audit
+        .list(params)
+        .unwrap_or((Vec::new(), None));
     Ok(serde_json::json!({
         "generated_at": "1970-01-01T00:00:00Z",
         "limit": limit,

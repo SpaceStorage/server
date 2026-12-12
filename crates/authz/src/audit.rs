@@ -18,11 +18,20 @@ pub struct AuditEntry {
     pub time_hlc: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditListError {
+    InvalidCursor,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditListParams {
     pub limit: usize,
     pub cursor: Option<String>,
     pub namespace: Option<String>,
+    /// When set, only entries with this namespace id are returned (`027`).
+    pub namespace_id: Option<Uuid>,
+    /// Bound namespace name printed on each row when scoped (`027`).
+    pub namespace_display: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -39,23 +48,39 @@ impl AuditLog {
         self.entries.push(entry);
     }
 
-    pub fn list(&self, params: &AuditListParams) -> (Vec<serde_json::Value>, Option<String>) {
-        let mut rows: Vec<_> = self.entries.iter().collect();
-        rows.sort_by(|a, b| b.id.cmp(&a.id));
-        let start = params
-            .cursor
-            .as_ref()
-            .and_then(|c| Uuid::parse_str(c).ok())
-            .map(|id| {
-                rows.iter()
-                    .position(|e| e.id == id)
-                    .map(|i| i + 1)
-                    .unwrap_or(0)
+    pub fn list(
+        &self,
+        params: &AuditListParams,
+    ) -> Result<(Vec<serde_json::Value>, Option<String>), AuditListError> {
+        let mut rows: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| match params.namespace_id {
+                Some(ns) => e.namespace_id == Some(ns),
+                None => true,
             })
-            .unwrap_or(0);
+            .collect();
+        rows.sort_by(|a, b| b.id.cmp(&a.id));
+        let start = if let Some(cursor_id) =
+            params.cursor.as_ref().and_then(|c| Uuid::parse_str(c).ok())
+        {
+            match rows.iter().position(|e| e.id == cursor_id) {
+                Some(i) => i + 1,
+                None => return Err(AuditListError::InvalidCursor),
+            }
+        } else if params.cursor.is_some() {
+            return Err(AuditListError::InvalidCursor);
+        } else {
+            0
+        };
         let slice = rows.into_iter().skip(start).take(params.limit);
         let mut out = Vec::new();
         let mut last_id = None;
+        let ns_field = params
+            .namespace_display
+            .as_ref()
+            .map(|n| serde_json::json!(n))
+            .unwrap_or(serde_json::Value::Null);
         for e in slice {
             last_id = Some(e.id);
             out.push(serde_json::json!({
@@ -64,7 +89,7 @@ impl AuditLog {
                 "action": e.action,
                 "target": e.target,
                 "time": serde_json::Value::Null,
-                "namespace": serde_json::Value::Null,
+                "namespace": ns_field.clone(),
             }));
         }
         let next = if out.len() == params.limit {
@@ -72,7 +97,7 @@ impl AuditLog {
         } else {
             None
         };
-        (out, next)
+        Ok((out, next))
     }
 }
 
@@ -90,10 +115,60 @@ impl SharedAuditLog {
         }
     }
 
-    pub fn list(&self, params: AuditListParams) -> (Vec<serde_json::Value>, Option<String>) {
+    pub fn list(
+        &self,
+        params: AuditListParams,
+    ) -> Result<(Vec<serde_json::Value>, Option<String>), AuditListError> {
         match self.0.read() {
             Ok(g) => g.list(&params),
-            Err(_) => (Vec::new(), None),
+            Err(_) => Ok((Vec::new(), None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn entry(id: Uuid, ns: Option<Uuid>) -> AuditEntry {
+        AuditEntry {
+            id,
+            principal_id: None,
+            login_at_event: Some("op".into()),
+            action: "test".into(),
+            target: "t".into(),
+            namespace_id: ns,
+            time_hlc: vec![],
+        }
+    }
+
+    #[test]
+    fn namespace_filter_and_invalid_cursor() {
+        let acme = Uuid::new_v4();
+        let beta = Uuid::new_v4();
+        let e_acme = Uuid::new_v4();
+        let e_beta = Uuid::new_v4();
+        let mut log = AuditLog::new();
+        log.append(entry(e_acme, Some(acme)));
+        log.append(entry(e_beta, Some(beta)));
+        let params = AuditListParams {
+            limit: 10,
+            cursor: Some(e_beta.to_string()),
+            namespace: None,
+            namespace_id: Some(acme),
+            namespace_display: Some("acme".into()),
+        };
+        assert_eq!(log.list(&params), Err(AuditListError::InvalidCursor));
+        let params = AuditListParams {
+            limit: 10,
+            cursor: Some(e_acme.to_string()),
+            namespace: None,
+            namespace_id: Some(acme),
+            namespace_display: Some("acme".into()),
+        };
+        let (rows, _) = log.list(&params).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(rows.len(), 0);
     }
 }

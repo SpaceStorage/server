@@ -450,6 +450,68 @@ pub async fn reboot_lab(lab: LabNode) -> LabNode {
 
 pub const LAB_ADMIN_TOKEN: &str = "lab-admin-token";
 
+/// Register a namespace-scoped custom role on the cluster log (`027` conformance).
+pub async fn seed_namespace_role(node: &Arc<Node>, role_name: &str, verbs: u16) {
+    use spacestorage_tenancy::ops::TenancyOp;
+    use spacestorage_tenancy::roles::{Role, ScopeKind};
+    let cp = node
+        .controlplane
+        .read()
+        .await
+        .clone()
+        .expect("controlplane for role seed");
+    cp.append_tenancy(TenancyOp::RolePut {
+        role: Role {
+            name: role_name.into(),
+            scope_kind: ScopeKind::Namespace,
+            verbs,
+            container_ids: Vec::new(),
+        },
+    })
+    .await
+    .expect("RolePut");
+    let snapshot = cp.cluster_snapshot();
+    *node.tenancy.roles.lock() = snapshot.tenancy_roles.clone();
+}
+
+/// Apply a namespace `RoleBinding` for conformance sessions (`027`).
+pub async fn seed_namespace_binding(
+    node: &Arc<Node>,
+    principal_id: Uuid,
+    namespace_name: &str,
+    role_name: &str,
+) {
+    use spacestorage_tenancy::ops::TenancyOp;
+    use spacestorage_tenancy::roles::RoleBinding;
+    let cp = node
+        .controlplane
+        .read()
+        .await
+        .clone()
+        .expect("controlplane for binding seed");
+    let ns_id = cp
+        .tenancy_namespace_by_name(namespace_name)
+        .expect("namespace record")
+        .id;
+    cp.append_tenancy(TenancyOp::RoleBindingPut {
+        binding: RoleBinding {
+            principal_id,
+            role_name: role_name.into(),
+            namespace_id: Some(ns_id),
+        },
+    })
+    .await
+    .expect("RoleBindingPut");
+    let snapshot = cp.cluster_snapshot();
+    *node.tenancy.roles.lock() = snapshot.tenancy_roles.clone();
+}
+
+/// Resolve a tenancy namespace id by current registry name.
+pub async fn namespace_id(node: &Arc<Node>, name: &str) -> uuid::Uuid {
+    let cp = node.controlplane.read().await.clone().expect("controlplane");
+    cp.tenancy_namespace_by_name(name).expect("namespace").id
+}
+
 /// Admin TCP JSON op (`001` FR-020 parity seam for conformance).
 pub async fn admin_tcp_json(port: u16, token: &str, op: AdminOp) -> serde_json::Value {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

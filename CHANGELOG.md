@@ -1,3 +1,11 @@
+## 2026-12-12 — specs/027-namespace-tenant-admin
+
+- Namespace-scoped tenant administration on the existing admin console: live `EffectiveGrant` from `014` session + `007` `RoleBinding` verbs (not implicit map/browse/metrics from `namespace_scopes`).
+- Namespace principals: Nodes/map/membership/Raft/jobs/billing/cluster routes absent in the shell and **403** on HTTP (including direct API); Namespace Overview without topology; Browse/console verb-gated (`READ` vs WRITE/CREATE/DROP/CONFIGURE on `POST /v1/console/query`); monitoring/usage/`AUDIT_READ` scoped; secondary surfaces named-refused or pinned.
+- Cluster administrators keep the `018` console (Nodes, map, cluster Overview); `018` namespace-admin Nodes path flipped from filtered roster to refusal.
+- Convergence Phases 9–10: async ingest grant (no `block_on` on Tokio workers), cookie/`METRICS_READ` on `/metrics/namespaces/{name}`, omit `X-SpaceStorage-Node` on namespace-scoped responses, server-side monitoring nav href, unscoped `/ui/monitoring` HTML refusal.
+- Gates: `cargo test -p spacestorage-conformance --test ui_namespace_tenant --test ui_nodes --test ui_overview --test ui_monitoring --test ui_jobs --test ui_session_auth --test admin_ui_console` green; `spacestorage-authz` / `spacestorage-admin-ui` shell_scope green. Speckit cycle specify→clarify→plan→tasks→analyze→implement→converge clean (71 tasks, 0 open).
+
 ## 2026-12-12 — WAL kill→reboot client-content expansion
 
 - Shared conformance helper `crates/conformance/tests/support/wal_reboot.rs` (`boot_with_storage` / `reboot_with_storage` over `reboot_lab`).

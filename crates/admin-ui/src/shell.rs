@@ -272,22 +272,50 @@ pub fn check_namespace_path(path: &str, scope: &str, allowed: &[String]) -> Resu
     }
 }
 
+/// Verb-gated nav flags for namespace scope (`027`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NavAffordances {
+    pub metrics_read: bool,
+    pub audit_read: bool,
+    pub browse: bool,
+}
+
 /// Whether a section is meaningful for namespace scope (nav may hide cluster-only affordances).
 pub fn section_allowed_for_scope(section: ShellSection, scope: &str) -> bool {
+    section_allowed_for_scope_with_aff(section, scope, None)
+}
+
+/// Namespace nav gates sections that need a verb (`027` shell-isolation.md).
+pub fn section_allowed_for_scope_with_aff(
+    section: ShellSection,
+    scope: &str,
+    aff: Option<&NavAffordances>,
+) -> bool {
+    let aff = aff.copied().unwrap_or_default();
     if scope == "cluster" {
         return true;
     }
     match section {
-        ShellSection::Overview
-        | ShellSection::Namespaces
-        | ShellSection::Nodes
+        ShellSection::Overview | ShellSection::Namespaces => true,
+        ShellSection::Monitoring => aff.metrics_read,
+        ShellSection::Audit => aff.audit_read,
+        ShellSection::Browse => aff.browse,
+        ShellSection::Nodes
         | ShellSection::Jobs
         | ShellSection::Map
-        | ShellSection::Browse => true,
-        ShellSection::Monitoring | ShellSection::Audit => false,
-        // The search console is cluster state: a namespace-scoped session has
-        // no per-tenant search surface yet.
-        _ => false,
+        | ShellSection::Cassandra
+        | ShellSection::ClickHouse
+        | ShellSection::Indices
+        | ShellSection::Shards
+        | ShellSection::DataStreams
+        | ShellSection::Ingest
+        | ShellSection::SearchWorkbench
+        | ShellSection::Discover
+        | ShellSection::Visualize
+        | ShellSection::Dashboards
+        | ShellSection::Snapshots
+        | ShellSection::Security
+        | ShellSection::Settings => false,
     }
 }
 

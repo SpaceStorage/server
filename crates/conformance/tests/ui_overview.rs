@@ -1,8 +1,10 @@
 //! UI overview JSON (018 T033).
 
 use spacestorage_admin_proto::AdminOp;
+use spacestorage_authz::Verb;
 use spacestorage_conformance::{
-    boot_one_node, boot_tenancy_one_node, boot_three_node, admin_tcp_json, LAB_ADMIN_TOKEN,
+    admin_tcp_json, boot_one_node, boot_tenancy_one_node, boot_three_node, seed_namespace_binding,
+    seed_namespace_role, LAB_ADMIN_TOKEN,
 };
 use spacestorage_node::handler::ui_reads::seed_lagging_replica;
 use spacestorage_types::{ContainerDefinition, StorageModeChoice};
@@ -203,16 +205,23 @@ async fn overview_namespace_admin_scoped_counts() {
         .unwrap();
     }
     seed_lagging_replica(&lab.node, "otherns", "foreign", 900).await;
+    seed_namespace_role(&lab.node, "reader", Verb::READ.bits() | Verb::METRICS_READ.bits()).await;
+    let principal_id = Uuid::new_v4();
+    seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_namespace_session(&lab.node, vec!["acme".into()]);
+    let mut store = lab.node.sessions.write().unwrap();
+    let (hex, _) = store.issue(principal_id, "ns-admin", false, 0, Duration::from_secs(3600));
+    let cookie = format!("ss_session={hex}");
+    drop(store);
     let (st, json) = get_overview(port, &host, &cookie).await;
     assert_eq!(st, 200);
-    assert_eq!(json["counts"]["namespaces"], 1);
-    assert_eq!(json["counts"]["containers"], 1);
-    let named = json["replicas"]["named"].as_array().unwrap();
-    assert!(
-        !named.iter().any(|r| r.get("namespace").and_then(|v| v.as_str()) == Some("otherns"))
-    );
+    assert_eq!(json["scope"], "namespace");
+    assert_eq!(json["namespace"], "acme");
+    assert_eq!(json["containers"]["count"], 1);
+    assert!(json.get("members").is_none());
+    assert!(json.get("replicas").is_none());
+    let body = serde_json::to_string(&json).unwrap();
+    assert!(!body.contains("otherns"));
     lab.shutdown().await;
 }

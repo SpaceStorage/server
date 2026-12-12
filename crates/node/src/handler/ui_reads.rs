@@ -8,7 +8,10 @@ use spacestorage_admin_ui::nodes::{NodeDetailView, NodeListRow};
 use spacestorage_migrate::JobRecord;
 use spacestorage_observability::filter_namespace;
 use spacestorage_observability::sample::SeriesSnapshot;
-use spacestorage_admin_ui::overview::{LagLine, MemberLine, OverviewComposeInput};
+use spacestorage_admin_ui::overview::{
+    LagLine, MemberLine, NamespaceOverviewInput, OverviewComposeInput,
+};
+use spacestorage_authz::{EffectiveGrant, Verb};
 use spacestorage_admin_ui::namespaces::DescriptorScanBudget;
 use spacestorage_admin_ui::UiPrincipal;
 use spacestorage_membership::events::MemberStatus;
@@ -32,6 +35,68 @@ fn quota_json(quotas: &[spacestorage_tenancy::QuotaSpec]) -> Option<serde_json::
         .iter()
         .find(|q| q.unit == QuotaUnit::Bytes)
         .map(|q| serde_json::json!({ "bytes": q.limit }))
+}
+
+fn grant_may_fill_overview_panels(grant: &EffectiveGrant) -> bool {
+    grant.has_verb(Verb::READ)
+        || grant.has_verb(Verb::NAMESPACE_ADMIN)
+        || grant.has_verb(Verb::METRICS_READ)
+}
+
+pub async fn build_namespace_overview_input(
+    node: &Arc<Node>,
+    grant: &EffectiveGrant,
+) -> NamespaceOverviewInput {
+    let namespace = grant.namespace_name.clone().unwrap_or_default();
+    let mut input = NamespaceOverviewInput {
+        namespace: namespace.clone(),
+        panels_available: grant_may_fill_overview_panels(grant),
+        ..Default::default()
+    };
+    if !input.panels_available {
+        input.health = "unavailable";
+        return input;
+    }
+    let Some(ns_id) = grant.namespace_id else {
+        input.health = "unavailable";
+        return input;
+    };
+    let quotas = {
+        let registry = node.tenancy.registry.lock();
+        registry
+            .get_by_name(&namespace)
+            .filter(|r| !r.deleted)
+            .map(|r| r.quotas.clone())
+    };
+    let Some(quotas) = quotas else {
+        input.health = "unavailable";
+        return input;
+    };
+    input.logical_bytes = Some(node.tenancy.usage.get(ns_id, QuotaUnit::Bytes, &None));
+    input.objects = Some(node.tenancy.usage.get(ns_id, QuotaUnit::Objects, &None));
+    input.quota_bytes = quotas
+        .iter()
+        .find(|q| q.unit == QuotaUnit::Bytes)
+        .map(|q| q.limit);
+    let cat = node.catalog.read().unwrap();
+    let mut budget = DescriptorScanBudget::new();
+    let mut health = "ok";
+    for c in cat.list() {
+        if c.namespace.as_str() != namespace.as_str() {
+            continue;
+        }
+        if budget.take(1) == 0 {
+            input.container_count_complete = false;
+            break;
+        }
+        input.container_count += 1;
+    }
+  if node.tenancy.usage.exceeded_labeled().iter().any(|(id, _, _)| *id == ns_id) {
+        health = "degraded";
+    }
+    input.health = health;
+    input.container_count_complete = input.container_count_complete && !budget.at_cap();
+    input
 }
 
 pub async fn build_overview_input(
@@ -434,20 +499,45 @@ pub fn principal_from_ui(p: &UiPrincipal) -> (String, Vec<String>) {
     }
 }
 
-pub fn section_refusal(path: &str, principal: &UiPrincipal) -> Option<&'static str> {
-    let (scope, ns) = if principal.cluster_admin {
-        ("cluster", principal.namespace_admin.as_slice())
+pub fn section_refusal(
+    path: &str,
+    grant: &spacestorage_authz::EffectiveGrant,
+    nav_aff: &spacestorage_admin_ui::shell::NavAffordances,
+) -> Option<&'static str> {
+    use spacestorage_admin_ui::refusal::{MSG_NAMESPACE, MSG_SECTION};
+    let scope = if grant.cluster_admin {
+        "cluster"
     } else {
-        ("namespace", principal.namespace_admin.as_slice())
+        "namespace"
     };
     let section = ShellSection::from_path(path)?;
     let monitoring_ns = spacestorage_admin_ui::shell::monitoring_namespace_from_path(path);
-    if !spacestorage_admin_ui::shell::section_allowed_for_scope(section, scope) {
-        if !(section == ShellSection::Monitoring && monitoring_ns.is_some()) {
-            return Some("This section is not available for your scope.");
+    if scope == "namespace" {
+        let unscoped_monitoring = path.trim_end_matches('/') == "/ui/monitoring";
+        if unscoped_monitoring {
+            return Some(MSG_SECTION);
         }
     }
-    spacestorage_admin_ui::shell::check_namespace_path(path, scope, ns).err()
+    if !spacestorage_admin_ui::shell::section_allowed_for_scope_with_aff(section, scope, Some(nav_aff))
+    {
+        if section == ShellSection::Monitoring && monitoring_ns.is_some() && grant.cluster_admin {
+            // cluster-only unscoped panel
+        } else {
+            return Some(MSG_SECTION);
+        }
+    }
+    if scope == "namespace" {
+        let allowed = grant
+            .namespace_name
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>();
+        spacestorage_admin_ui::shell::check_namespace_path(path, scope, &allowed)
+            .err()
+            .map(|_| MSG_NAMESPACE)
+    } else {
+        None
+    }
 }
 
 /// Test helper: seed lagging replica describe for conformance.

@@ -19,6 +19,8 @@ pub struct ConsoleAuthz {
     pub write_containers: Vec<String>,
     pub read_containers: Vec<String>,
     pub create_namespaces: Vec<String>,
+    /// Closed verb bitmask for namespace grants (`027`); ignored when `cluster_admin`.
+    pub verb_bits: u16,
 }
 
 #[derive(Debug, Error)]
@@ -31,6 +33,83 @@ pub enum ConsoleError {
     PayloadTooLarge,
     #[error("{0}")]
     Invalid(String),
+}
+
+fn console_query_gate(authz: &ConsoleAuthz, req: &ConsoleQueryRequest) -> Result<(), ConsoleError> {
+    if authz.cluster_admin {
+        return Ok(());
+    }
+    let ns = req.namespace.as_deref().unwrap_or("");
+    if let Some(bound) = authz.namespace_admin.first() {
+        if !bound.is_empty() && ns != bound {
+            return Err(ConsoleError::Forbidden);
+        }
+    }
+    let sql = req.sql.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let need_write = sql.is_some_and(|s| {
+        let v = s
+            .trim_start()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        matches!(v.as_str(), "INSERT" | "UPDATE" | "DELETE")
+    });
+    let need_create = sql.is_some_and(|s| {
+        s.trim_start()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("CREATE")
+    });
+    let need_drop = sql.is_some_and(|s| {
+        s.trim_start()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("DROP")
+    });
+    let need_configure = sql.is_some_and(|s| {
+        s.trim_start()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("ALTER")
+    });
+    if need_write && !verb_bit(authz, 1 << 3) {
+        return Err(ConsoleError::Forbidden);
+    }
+    if need_create && !verb_bit(authz, 1 << 4) {
+        return Err(ConsoleError::Forbidden);
+    }
+    if need_drop && !verb_bit(authz, 1 << 5) {
+        return Err(ConsoleError::Forbidden);
+    }
+    if need_configure && !verb_bit(authz, 1 << 6) {
+        return Err(ConsoleError::Forbidden);
+    }
+    let is_mutating = need_write || need_create || need_drop || need_configure;
+    let need_read = if is_mutating {
+        false
+    } else if let Some(s) = sql {
+        let verb = s
+            .trim_start()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        matches!(verb.as_str(), "SELECT" | "SHOW") || verb.is_empty()
+    } else {
+        true
+    };
+    if need_read && !verb_bit(authz, 1 << 2) {
+        return Err(ConsoleError::Forbidden);
+    }
+    Ok(())
+}
+
+fn verb_bit(authz: &ConsoleAuthz, mask: u16) -> bool {
+    authz.cluster_admin || (authz.verb_bits & mask) != 0
 }
 
 impl ConsoleError {
@@ -133,6 +212,7 @@ impl ConsoleService {
         }
         let req: ConsoleQueryRequest =
             serde_json::from_slice(body).map_err(|e| ConsoleError::Invalid(e.to_string()))?;
+        console_query_gate(authz, &req)?;
         let ns = req.namespace.as_deref().unwrap_or("");
         let container = req.container.as_deref().unwrap_or("");
         let key = format!("{ns}/{container}");
@@ -206,8 +286,13 @@ impl ConsoleService {
                     .namespace
                     .as_deref()
                     .ok_or_else(|| ConsoleError::Invalid("namespace required".into()))?;
-                if !authz.cluster_admin && !authz.namespace_admin.iter().any(|n| n == ns) {
-                    return Err(ConsoleError::Forbidden);
+                if !authz.cluster_admin {
+                    if authz.namespace_admin.first().is_some_and(|b| b != ns) {
+                        return Err(ConsoleError::Forbidden);
+                    }
+                    if !verb_bit(authz, 1 << 6) && !verb_bit(authz, 1 << 1) {
+                        return Err(ConsoleError::Forbidden);
+                    }
                 }
             }
             _ => return Err(ConsoleError::Invalid("scope must be cluster|namespace".into())),
@@ -242,11 +327,8 @@ impl ConsoleService {
         let req: ConsoleCreateContainer =
             serde_json::from_slice(body).map_err(|e| ConsoleError::Invalid(e.to_string()))?;
         let may_create = authz.cluster_admin
-            || (authz.namespace_admin.iter().any(|n| n == &req.namespace)
-                && authz
-                    .create_namespaces
-                    .iter()
-                    .any(|n| n == &req.namespace));
+            || (authz.namespace_admin.first().is_some_and(|n| n == &req.namespace)
+                && verb_bit(authz, 1 << 4));
         if !may_create {
             return Err(ConsoleError::Forbidden);
         }

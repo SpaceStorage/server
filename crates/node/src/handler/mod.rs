@@ -96,6 +96,7 @@ pub mod fabric;
 pub mod live_map;
 pub mod postgresql;
 pub mod redis;
+pub mod effective_grant;
 pub mod session_auth;
 pub mod stub_cluster;
 pub mod ui_reads;

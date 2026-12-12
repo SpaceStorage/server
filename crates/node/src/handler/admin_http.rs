@@ -18,18 +18,27 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tracing::debug;
 
+use super::effective_grant::{
+    effective_grant_for_caller, grant_namespace_scoped, load_session_grant, ui_principal_from_grant,
+    ui_session_grant,
+};
 use super::session_auth::{
-    self, auth_mutate, auth_read, caller_audit_read, caller_cluster_admin, caller_namespace_scoped,
-    clear_session_cookie, session_view_json, set_session_cookie, AuthCaller,
+    self, auth_mutate, auth_read, caller_audit_read_grant, caller_cluster_admin,
+    caller_namespace_scoped_grant, clear_session_cookie, session_view_json, set_session_cookie,
+    AuthCaller,
+};
+use spacestorage_admin_ui::refusal::{
+    isolation_forbidden_namespace, isolation_forbidden_section, MSG_SECTION,
 };
 use super::ui_reads::{
     build_job_rows, build_monitoring_panel, build_namespace_detail, build_namespace_list_rows,
-    build_node_detail, build_node_list_rows, build_overview_input, find_job_row, section_refusal,
+    build_namespace_overview_input, build_node_detail, build_node_list_rows, build_overview_input,
+    find_job_row, section_refusal,
 };
 use spacestorage_admin_ui::shell::{parse_limit, LimitError, PageParams};
 use spacestorage_admin_ui::{
     compose_job_detail, compose_jobs_list, compose_monitoring_panel, compose_namespace_detail,
-    compose_namespace_list, compose_node_detail, compose_nodes_list, merge_audit_page,
+    compose_namespace_list, compose_node_detail, compose_nodes_list,
 };
 use super::Handler;
 use crate::handler::cassandra_admin;
@@ -224,16 +233,21 @@ fn tenant_isolation_forbidden() -> ErrorBody {
     }
 }
 
-fn session_may_read_namespace(caller: &AuthCaller, name: &str) -> bool {
-    match caller {
-        AuthCaller::AdminToken => true,
-        AuthCaller::Session(s) if s.cluster_admin => true,
-        AuthCaller::Session(s) => s.namespace_scopes.iter().any(|n| n == name),
+fn grant_may_read_namespace(grant: &spacestorage_authz::EffectiveGrant, name: &str) -> bool {
+    if grant.cluster_admin {
+        return true;
     }
+    grant
+        .namespace_name
+        .as_deref()
+        .is_some_and(|bound| bound == name)
 }
 
-fn authorize_admin_op(caller: &AuthCaller, op: &AdminOp) -> Result<(), ErrorBody> {
-    if caller_namespace_scoped(caller) && admin_op_requires_cluster_admin(op) {
+fn authorize_admin_op(
+    grant: &spacestorage_authz::EffectiveGrant,
+    op: &AdminOp,
+) -> Result<(), ErrorBody> {
+    if grant_namespace_scoped(grant) && admin_op_requires_cluster_admin(op) {
         return Err(ErrorBody {
             code: "forbidden".into(),
             message: "operation requires CLUSTER_ADMIN".into(),
@@ -241,20 +255,18 @@ fn authorize_admin_op(caller: &AuthCaller, op: &AdminOp) -> Result<(), ErrorBody
         });
     }
     match op {
-        AdminOp::Leases { .. } if caller_namespace_scoped(caller) => {
+        AdminOp::Leases { .. } if grant_namespace_scoped(grant) => {
             Err(tenant_isolation_forbidden())
         }
         AdminOp::NamespaceDescribe { name }
-            if caller_namespace_scoped(caller) && !session_may_read_namespace(caller, name) =>
+            if grant_namespace_scoped(grant) && !grant_may_read_namespace(grant, name) =>
         {
-            Err(tenant_isolation_forbidden())
+            Err(isolation_forbidden_namespace())
         }
-        AdminOp::AuditList { .. } if !caller_audit_read(caller) => Err(ErrorBody {
-            code: "forbidden".into(),
-            message: "audit_list requires AUDIT_READ or CLUSTER_ADMIN".into(),
-            details: serde_json::json!({}),
-        }),
-        AdminOp::Drain { .. } | AdminOp::Undrain { .. } if !caller_cluster_admin(caller) => {
+        AdminOp::AuditList { .. } if !caller_audit_read_grant(grant) => {
+            Err(isolation_forbidden_namespace())
+        }
+        AdminOp::Drain { .. } | AdminOp::Undrain { .. } if !grant.cluster_admin => {
             Err(ErrorBody {
                 code: "forbidden".into(),
                 message: "drain requires CLUSTER_ADMIN".into(),
@@ -287,8 +299,20 @@ fn record_ui_api_request(node: &Node, status: StatusCode) {
 }
 
 pub(super) fn with_ui_json(node: &Node, resp: axum::response::Response) -> axum::response::Response {
+    with_ui_json_for_grant(node, None, resp)
+}
+
+pub(super) fn with_ui_json_for_grant(
+    node: &Node,
+    grant: Option<&spacestorage_authz::EffectiveGrant>,
+    resp: axum::response::Response,
+) -> axum::response::Response {
     record_ui_api_request(node, resp.status());
-    let mut r = with_headers(node, resp);
+    let mut r = if grant.is_some_and(|g| grant_namespace_scoped(g)) {
+        resp
+    } else {
+        with_headers(node, resp)
+    };
     spacestorage_admin_ui::apply_shell_security_headers(&mut r);
     r
 }
@@ -317,13 +341,112 @@ async fn admin_op(
                 .into_response();
         }
     };
-    if let Err(error) = authorize_admin_op(&caller, &op) {
+    let Some(grant) = effective_grant_for_caller(&node, &caller).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                code: "session_invalid".into(),
+                message: "session expired or unknown".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    };
+    if let Err(error) = authorize_admin_op(&grant, &op) {
         return (StatusCode::FORBIDDEN, Json(error)).into_response();
     }
+    if let AdminOp::AuditList {
+        cursor,
+        limit,
+        namespace,
+    } = &op
+    {
+        return match audit_list_for_grant(&node, &grant, *limit, cursor.clone(), namespace.clone())
+        {
+            Ok(body) => with_ui_json_for_grant(&node, Some(&grant), Json(body).into_response()),
+            Err(r) => with_ui_json_for_grant(&node, Some(&grant), r),
+        };
+    }
     match AdminService::execute(&node, op).await {
-        Ok(value) => with_headers(&node, Json(value).into_response()),
+        Ok(value) => with_ui_json_for_grant(&node, Some(&grant), Json(value).into_response()),
         Err(error) => (StatusCode::BAD_REQUEST, Json(error)).into_response(),
     }
+}
+
+fn audit_list_for_grant(
+    node: &Node,
+    grant: &spacestorage_authz::EffectiveGrant,
+    limit: Option<u32>,
+    cursor: Option<String>,
+    namespace_q: Option<String>,
+) -> Result<serde_json::Value, axum::response::Response> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "limit_exceeded".into(),
+                message: "limit must be 1..=100".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response());
+    }
+    if let Some(ref c) = cursor {
+        if uuid::Uuid::parse_str(c).is_err() {
+            return Err(invalid_audit_cursor(limit));
+        }
+    }
+    if grant_namespace_scoped(grant) {
+        if let Some(ref q) = namespace_q {
+            if grant.namespace_name.as_deref() != Some(q.as_str()) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(isolation_forbidden_namespace()),
+                )
+                    .into_response());
+            }
+        }
+    }
+    let (namespace_id, namespace_display) = if grant_namespace_scoped(grant) {
+        (
+            grant.namespace_id,
+            grant.namespace_name.clone(),
+        )
+    } else {
+        (None, None)
+    };
+    let list_params = spacestorage_authz::AuditListParams {
+        limit: limit as usize,
+        cursor,
+        namespace: namespace_q,
+        namespace_id,
+        namespace_display,
+    };
+    match node.audit.list(list_params) {
+        Ok((entries, next_cursor)) => Ok(serde_json::json!({
+            "generated_at": spacestorage_admin_ui::ui_time::rfc3339_now(),
+            "limit": limit,
+            "next_cursor": next_cursor,
+            "entries": entries,
+        })),
+        Err(spacestorage_authz::AuditListError::InvalidCursor) => Err(invalid_audit_cursor(limit)),
+    }
+}
+
+fn invalid_audit_cursor(limit: u32) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "code": "invalid_cursor",
+            "message": "unrecognized cursor",
+            "generated_at": spacestorage_admin_ui::ui_time::rfc3339_now(),
+            "limit": limit,
+            "next_cursor": serde_json::Value::Null,
+            "entries": [],
+        })),
+    )
+        .into_response()
 }
 
 async fn get_ui_overview(
@@ -339,7 +462,7 @@ async fn get_ui_overview(
             (StatusCode::UNAUTHORIZED, Json(e)).into_response(),
         );
     }
-    let Some(principal) = ui_principal(&node, &headers) else {
+    let Some((principal, grant)) = ui_principal(&node, &headers).await else {
         return with_ui_json(
             &node,
             (
@@ -353,10 +476,12 @@ async fn get_ui_overview(
                 .into_response(),
         );
     };
-  let path = "/ui/overview";
-    if let Some(msg) = section_refusal(path, &principal) {
-        return with_ui_json(
+    let path = "/ui/overview";
+    let nav_aff = super::effective_grant::nav_affordances(&grant);
+    if let Some(msg) = section_refusal(path, &grant, &nav_aff) {
+        return with_ui_json_for_grant(
             &node,
+            Some(&grant),
             (
                 StatusCode::FORBIDDEN,
                 Json(ErrorBody {
@@ -368,22 +493,25 @@ async fn get_ui_overview(
                 .into_response(),
         );
     }
-    let ns_filter = if principal.cluster_admin {
-        None
+    let body = if grant_namespace_scoped(&grant) {
+        let input = build_namespace_overview_input(&node, &grant).await;
+        Json(spacestorage_admin_ui::compose_namespace_overview(&input)).into_response()
     } else {
-        Some(principal.namespace_admin.as_slice())
+        let ns_filter = if principal.cluster_admin {
+            None
+        } else {
+            Some(principal.namespace_admin.as_slice())
+        };
+        let mut input = build_overview_input(&node, ns_filter).await;
+        if !principal.cluster_admin {
+            spacestorage_admin_ui::filter_overview_for_namespaces(
+                &mut input,
+                &principal.namespace_admin,
+            );
+        }
+        Json(spacestorage_admin_ui::compose_overview(&input)).into_response()
     };
-    let mut input = build_overview_input(&node, ns_filter).await;
-    if !principal.cluster_admin {
-        spacestorage_admin_ui::filter_overview_for_namespaces(
-            &mut input,
-            &principal.namespace_admin,
-        );
-    }
-    with_ui_json(
-        &node,
-        Json(spacestorage_admin_ui::compose_overview(&input)).into_response(),
-    )
+    with_ui_json_for_grant(&node, Some(&grant), body)
 }
 
 fn ui_limit_bad_request() -> axum::response::Response {
@@ -421,7 +549,7 @@ pub(super) async fn require_ui_session(
     if let Err(e) = auth(headers, node).await {
         return Err(with_ui_json(node, (StatusCode::UNAUTHORIZED, Json(e)).into_response()));
     }
-    let Some(principal) = ui_principal(node, headers) else {
+    let Some((principal, grant)) = ui_principal(node, headers).await else {
         return Err(with_ui_json(
             node,
             (
@@ -435,16 +563,63 @@ pub(super) async fn require_ui_session(
                 .into_response(),
         ));
     };
-    if let Some(msg) = section_refusal(path, &principal) {
+    let nav_aff = super::effective_grant::nav_affordances(&grant);
+    if section_refusal(path, &grant, &nav_aff).is_some() {
+        return Err(with_ui_json_for_grant(
+            node,
+            Some(&grant),
+            (
+                StatusCode::FORBIDDEN,
+                Json(isolation_forbidden_section()),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(principal)
+}
+
+/// ClickHouse data routes (`/v1/ch/catalog/*`, query, browse, …) for namespace tenants with data verbs.
+pub(super) async fn require_ch_api_session(
+    node: &Arc<Node>,
+    headers: &HeaderMap,
+) -> Result<spacestorage_admin_ui::UiPrincipal, axum::response::Response> {
+    if !node.admin_ui.read().unwrap().slice11_enabled {
+        return Err(slice11_required());
+    }
+    if let Err(e) = auth(headers, node).await {
+        return Err(with_ui_json(node, (StatusCode::UNAUTHORIZED, Json(e)).into_response()));
+    }
+    let Some((principal, grant)) = ui_principal(node, headers).await else {
         return Err(with_ui_json(
             node,
             (
-                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
                 Json(ErrorBody {
-                    code: "forbidden".into(),
-                    message: msg.into(),
+                    code: "session_invalid".into(),
+                    message: "session expired or unknown".into(),
                     details: serde_json::json!({}),
                 }),
+            )
+                .into_response(),
+        ));
+    };
+    if grant.cluster_admin {
+        return Ok(principal);
+    }
+    if grant_namespace_scoped(&grant) {
+        use spacestorage_authz::Verb;
+        if grant.has_verb(Verb::READ)
+            || grant.has_verb(Verb::NAMESPACE_ADMIN)
+            || grant.has_verb(Verb::METRICS_READ)
+        {
+            return Ok(principal);
+        }
+        return Err(with_ui_json_for_grant(
+            node,
+            Some(&grant),
+            (
+                StatusCode::FORBIDDEN,
+                Json(isolation_forbidden_section()),
             )
                 .into_response(),
         ));
@@ -478,8 +653,23 @@ async fn get_ui_namespaces(
     };
     let filter_q = q.get("q").map(|s| s.as_str());
     let (rows, _) = build_namespace_list_rows(&node, ns_filter, filter_q).await;
-    with_ui_json(
+    let Some((_, grant)) = ui_principal(&node, &headers).await else {
+        return with_ui_json(
+            &node,
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "session_invalid".into(),
+                    message: "session expired or unknown".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response(),
+        );
+    };
+    with_ui_json_for_grant(
         &node,
+        Some(&grant),
         Json(compose_namespace_list(&params, rows)).into_response(),
     )
 }
@@ -491,22 +681,47 @@ async fn get_ui_namespace_detail(
     headers: HeaderMap,
 ) -> axum::response::Response {
     let path = format!("/ui/namespaces/{name}");
-    let principal = match require_ui_session(&node, &headers, &path).await {
+    let _principal = match require_ui_session(&node, &headers, &path).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if !principal.cluster_admin && !principal.namespace_admin.iter().any(|n| n == &name) {
-        return with_ui_json(&node, ui_forbidden());
+    let Some((_, grant)) = ui_principal(&node, &headers).await else {
+        return with_ui_json(
+            &node,
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "session_invalid".into(),
+                    message: "session expired or unknown".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response(),
+        );
+    };
+    if grant_namespace_scoped(&grant)
+        && grant.namespace_name.as_deref() != Some(name.as_str())
+    {
+        return with_ui_json_for_grant(
+            &node,
+            Some(&grant),
+            (
+                StatusCode::FORBIDDEN,
+                Json(isolation_forbidden_namespace()),
+            )
+                .into_response(),
+        );
     }
     let params = match page_params(&q) {
         Ok(p) => p,
         Err(LimitError::Exceeded) => return ui_limit_bad_request(),
     };
     let Some((summary, record, containers)) = build_namespace_detail(&node, &name).await else {
-        return with_ui_json(&node, ui_forbidden());
+        return with_ui_json_for_grant(&node, Some(&grant), ui_forbidden());
     };
-    with_ui_json(
+    with_ui_json_for_grant(
         &node,
+        Some(&grant),
         Json(compose_namespace_detail(&summary, &record, &params, containers)).into_response(),
     )
 }
@@ -549,8 +764,30 @@ async fn get_ui_monitoring(
         Ok(p) => p,
         Err(r) => return r,
     };
-    if !principal.cluster_admin {
-        return with_ui_json(&node, ui_forbidden());
+    let Some((_, grant)) = ui_principal(&node, &headers).await else {
+        return with_ui_json(
+            &node,
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "session_invalid".into(),
+                    message: "session expired or unknown".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response(),
+        );
+    };
+    if grant_namespace_scoped(&grant) {
+        return with_ui_json_for_grant(
+            &node,
+            Some(&grant),
+            (
+                StatusCode::FORBIDDEN,
+                Json(isolation_forbidden_section()),
+            )
+                .into_response(),
+        );
     }
     let (scope, ns, series, want) = build_monitoring_panel(&node, None);
     let body = compose_monitoring_panel(scope, ns.as_deref(), &series, &want);
@@ -563,16 +800,40 @@ async fn get_ui_monitoring_ns(
     headers: HeaderMap,
 ) -> axum::response::Response {
     let path = format!("/ui/monitoring/namespaces/{name}");
-    let principal = match require_ui_session(&node, &headers, &path).await {
+    let _principal = match require_ui_session(&node, &headers, &path).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if !principal.cluster_admin && !principal.namespace_admin.iter().any(|n| n == &name) {
-        return with_ui_json(&node, ui_forbidden());
+    let Some((_, grant)) = ui_principal(&node, &headers).await else {
+        return with_ui_json(
+            &node,
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "session_invalid".into(),
+                    message: "session expired or unknown".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response(),
+        );
+    };
+    if grant_namespace_scoped(&grant)
+        && grant.namespace_name.as_deref() != Some(name.as_str())
+    {
+        return with_ui_json_for_grant(
+            &node,
+            Some(&grant),
+            (
+                StatusCode::FORBIDDEN,
+                Json(isolation_forbidden_namespace()),
+            )
+                .into_response(),
+        );
     }
     let (scope, ns, series, want) = build_monitoring_panel(&node, Some(&name));
     let body = compose_monitoring_panel(scope, ns.as_deref(), &series, &want);
-    with_ui_json(&node, Json(body).into_response())
+    with_ui_json_for_grant(&node, Some(&grant), Json(body).into_response())
 }
 
 async fn get_ui_jobs(
@@ -637,14 +898,30 @@ async fn get_ui_audit(
         Ok(p) => p,
         Err(LimitError::Exceeded) => return ui_limit_bad_request(),
     };
-    let list_params = spacestorage_authz::AuditListParams {
-        limit: params.limit as usize,
-        cursor: params.cursor.clone(),
-        namespace: q.get("namespace").cloned(),
+    let Some((_, grant)) = ui_principal(&node, &headers).await else {
+        return with_ui_json(
+            &node,
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "session_invalid".into(),
+                    message: "session expired or unknown".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response(),
+        );
     };
-    let (entries, next_cursor) = node.audit.list(list_params);
-    let body = merge_audit_page(&params, params.limit, next_cursor, entries);
-    with_ui_json(&node, Json(body).into_response())
+    match audit_list_for_grant(
+        &node,
+        &grant,
+        Some(params.limit),
+        params.cursor.clone(),
+        q.get("namespace").cloned(),
+    ) {
+        Ok(v) => with_ui_json_for_grant(&node, Some(&grant), Json(v).into_response()),
+        Err(r) => with_ui_json_for_grant(&node, Some(&grant), r),
+    }
 }
 
 async fn get_ui_nodes(
@@ -744,9 +1021,45 @@ fn with_headers(node: &Node, mut resp: axum::response::Response) -> axum::respon
     resp
 }
 
+async fn deny_namespace_cluster_read(
+    node: &Node,
+    headers: &HeaderMap,
+) -> Result<(), axum::response::Response> {
+    refuse_namespace_cluster_read(node, headers)
+        .await
+        .map(|_| ())
+}
+
+async fn refuse_namespace_cluster_read(
+    node: &Node,
+    headers: &HeaderMap,
+) -> Result<spacestorage_authz::EffectiveGrant, axum::response::Response> {
+    let tok = admin_token_file_trim(node);
+    let caller = auth_read(headers, &node.sessions, &tok)
+        .await
+        .map_err(|e| (StatusCode::UNAUTHORIZED, Json(e)).into_response())?;
+    let grant = effective_grant_for_caller(node, &caller)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "session_invalid".into(),
+                    message: "session expired or unknown".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response()
+        })?;
+    if grant_namespace_scoped(&grant) {
+        return Err((StatusCode::FORBIDDEN, Json(isolation_forbidden_section())).into_response());
+    }
+    Ok(grant)
+}
+
 async fn status(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
-    if let Err(e) = auth(&headers, &node).await {
-        return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
+    if let Err(r) = refuse_namespace_cluster_read(&node, &headers).await {
+        return r;
     }
     match AdminService::execute(&node, AdminOp::Status).await {
         Ok(v) => with_headers(&node, Json(v).into_response()),
@@ -755,8 +1068,8 @@ async fn status(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::resp
 }
 
 async fn config(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
-    if let Err(e) = auth(&headers, &node).await {
-        return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
+    if let Err(r) = refuse_namespace_cluster_read(&node, &headers).await {
+        return r;
     }
     match AdminService::execute(&node, AdminOp::Config).await {
         Ok(v) => with_headers(&node, Json(v).into_response()),
@@ -765,8 +1078,8 @@ async fn config(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::resp
 }
 
 async fn threads(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
-    if let Err(e) = auth(&headers, &node).await {
-        return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
+    if let Err(r) = refuse_namespace_cluster_read(&node, &headers).await {
+        return r;
     }
     match AdminService::execute(&node, AdminOp::Threads).await {
         Ok(v) => with_headers(&node, Json(v).into_response()),
@@ -775,8 +1088,8 @@ async fn threads(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::res
 }
 
 async fn buffers(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
-    if let Err(e) = auth(&headers, &node).await {
-        return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
+    if let Err(r) = refuse_namespace_cluster_read(&node, &headers).await {
+        return r;
     }
     match AdminService::execute(&node, AdminOp::Buffers).await {
         Ok(v) => with_headers(&node, Json(v).into_response()),
@@ -1035,7 +1348,22 @@ fn mongodb_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
     series
 }
 
-async fn metrics(State(node): State<Arc<Node>>) -> impl IntoResponse {
+async fn metrics(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let tok = admin_token_file_trim(&node);
+    if let Ok(caller) = auth_read(&headers, &node.sessions, &tok).await {
+        if let Some(grant) = effective_grant_for_caller(&node, &caller).await {
+            if grant_namespace_scoped(&grant) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(isolation_forbidden_section()),
+                )
+                    .into_response();
+            }
+        }
+    }
     // 008 scrape plus 015 process-local MUST NOT counters (absolute; not re-incremented).
     let mut extra = compat_must_not_series();
     extra.extend(tenancy_usage_series(&node));
@@ -1052,14 +1380,35 @@ async fn metrics(State(node): State<Arc<Node>>) -> impl IntoResponse {
         )],
         body,
     )
+        .into_response()
 }
 
 async fn metrics_namespace(
     State(node): State<Arc<Node>>,
     Path(name): Path<String>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
-    // Slice 9 tenant scrape: require enable bit; first-binary keeps route but 404s when disabled.
-    if !node.metrics.tenant_scrape_enabled(&name) {
+    let mut namespace_cookie_ok = false;
+    let tok = admin_token_file_trim(&node);
+    if let Ok(caller) = auth_read(&headers, &node.sessions, &tok).await {
+        if let Some(grant) = effective_grant_for_caller(&node, &caller).await {
+            if grant_namespace_scoped(&grant) {
+                use spacestorage_authz::Verb;
+                if grant.namespace_name.as_deref() != Some(name.as_str())
+                    || !grant.has_verb(Verb::METRICS_READ)
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(isolation_forbidden_section()),
+                    )
+                        .into_response();
+                }
+                namespace_cookie_ok = true;
+            }
+        }
+    }
+    // 008 tenant scrape enable bit applies only when no namespace session cookie is present.
+    if !namespace_cookie_ok && !node.metrics.tenant_scrape_enabled(&name) {
         return spacestorage_observability::metrics_disabled();
     }
     let snap = node.metrics.registry().snapshot();
@@ -1089,8 +1438,8 @@ fn migrate_err_response(e: spacestorage_migrate::MigrateError) -> axum::response
 }
 
 async fn jobs_list(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
-    if let Err(e) = auth(&headers, &node).await {
-        return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
+    if let Err(r) = refuse_namespace_cluster_read(&node, &headers).await {
+        return r;
     }
     let jobs = node.jobs.list();
     with_headers(
@@ -1104,6 +1453,9 @@ async fn jobs_create(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth_post(&headers, &node).await {
         return session_auth::csrf_forbidden_response(e);
     }
@@ -1251,6 +1603,9 @@ async fn kind_alias(
     body: Bytes,
     kind: spacestorage_migrate::JobKind,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -1357,6 +1712,9 @@ async fn snapshots_stub(
     State(node): State<Arc<Node>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -1377,38 +1735,11 @@ fn slice11_required() -> axum::response::Response {
         .into_response()
 }
 
-fn ui_principal(node: &Node, headers: &HeaderMap) -> Option<spacestorage_admin_ui::UiPrincipal> {
-    if let Ok(store) = node.sessions.read() {
-        if let Some(rec) = session_auth::resolve_session(&store, headers) {
-            return Some(if rec.cluster_admin {
-                spacestorage_admin_ui::UiPrincipal::cluster_admin(rec.login)
-            } else if !rec.namespace_scopes.is_empty() {
-                let mut p = spacestorage_admin_ui::UiPrincipal::unprivileged(rec.login);
-                p.namespace_admin = rec.namespace_scopes.clone();
-                p.create_namespaces = rec.namespace_scopes.clone();
-                p
-            } else {
-                spacestorage_admin_ui::UiPrincipal::unprivileged(rec.login)
-            });
-        }
-    }
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .strip_prefix("Bearer ")
-        .unwrap_or("");
-    if node
-        .sessions
-        .read()
-        .ok()
-        .and_then(|s| s.resolve(token))
-        .is_some()
-    {
-        return None;
-    }
-    let ui = node.admin_ui.read().ok()?;
-    (ui.resolve_principal)(token)
+async fn ui_principal(
+    node: &Node,
+    headers: &HeaderMap,
+) -> Option<(spacestorage_admin_ui::UiPrincipal, spacestorage_authz::EffectiveGrant)> {
+    ui_session_grant(node, headers).await
 }
 
 /// `014` AuthLogin: exchange static admin token (or password) for a SessionToken bearer.
@@ -1441,7 +1772,39 @@ async fn auth_login(
         Some(p) => std::fs::read_to_string(p).unwrap_or_default(),
         None => String::new(),
     };
-    if !check_bearer(presented, expected.trim()) {
+    let json_body: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Object(Default::default()));
+    if check_bearer(presented, expected.trim()) {
+        let (tok, rec) = {
+            let mut store = node.sessions.write().unwrap();
+            store.issue(
+                uuid::Uuid::now_v7(),
+                "admin",
+                true,
+                1,
+                std::time::Duration::from_secs(12 * 3600),
+            )
+        };
+        let grant = spacestorage_authz::EffectiveGrant {
+            principal_id: rec.principal_id,
+            login: rec.login.clone(),
+            cluster_admin: true,
+            namespace_id: None,
+            namespace_name: None,
+            verbs: spacestorage_authz::Verb::ALL.bits(),
+            generation: rec.generation,
+        };
+        let body = session_view_json(&rec, &grant, 12 * 3600);
+        let mut resp = with_ui_json(&node, Json(body).into_response());
+        set_session_cookie(resp.headers_mut(), &tok, 12 * 3600);
+        return resp;
+    }
+    let login = json_body
+        .get("login")
+        .or_else(|| json_body.get("username"))
+        .and_then(|v| v.as_str());
+    let password = json_body.get("password").and_then(|v| v.as_str());
+    let Some(login) = login else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -1451,19 +1814,69 @@ async fn auth_login(
             }),
         )
             .into_response();
-    }
+    };
+    let Some(password) = password else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                code: "unauthorized".into(),
+                message: "invalid credentials".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    };
+    let Some(record) = node.principals.authenticate(login, password) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                code: "unauthorized".into(),
+                message: "invalid credentials".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    };
+    let grant = match super::effective_grant::load_session_grant(
+        &node,
+        &spacestorage_authz::SessionToken {
+            token_hash: [0; 32],
+            principal_id: record.id,
+            generation: record.credential_generation,
+            login: record.login.as_str().to_string(),
+            cluster_admin: false,
+            csrf_token: String::new(),
+            namespace_scopes: Vec::new(),
+            expires_at: std::time::Instant::now(),
+        },
+    )
+    .await
+    {
+        Some(g) => g,
+        None => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    code: "forbidden".into(),
+                    message: "principal may not use the admin console".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
     let (tok, rec) = {
         let mut store = node.sessions.write().unwrap();
         store.issue(
-            uuid::Uuid::now_v7(),
-            "admin",
-            true,
-            1,
+            record.id,
+            record.login.as_str(),
+            grant.cluster_admin,
+            record.credential_generation,
             std::time::Duration::from_secs(12 * 3600),
         )
     };
-    let body = session_view_json(&rec, 12 * 3600);
-    let mut resp = with_ui_json(&node, Json(body).into_response());
+    let body = session_view_json(&rec, &grant, 12 * 3600);
+    let mut resp = with_ui_json_for_grant(&node, Some(&grant), Json(body).into_response());
     set_session_cookie(resp.headers_mut(), &tok, 12 * 3600);
     resp
 }
@@ -1472,9 +1885,22 @@ async fn auth_session(
     State(node): State<Arc<Node>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let store = match node.sessions.read() {
-        Ok(s) => s,
-        Err(_) => {
+    let rec = {
+        let store = match node.sessions.read() {
+            Ok(s) => s,
+            Err(_) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorBody {
+                        code: "session_invalid".into(),
+                        message: "session expired or unknown".into(),
+                        details: serde_json::json!({}),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+        let Some(rec) = session_auth::resolve_session(&store, &headers) else {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorBody {
@@ -1484,9 +1910,12 @@ async fn auth_session(
                 }),
             )
                 .into_response();
-        }
+        };
+        rec
     };
-    let Some(rec) = session_auth::resolve_session(&store, &headers) else {
+    let grant =
+        effective_grant_for_caller(&node, &AuthCaller::Session(rec.clone())).await;
+    let Some(grant) = grant else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -1499,7 +1928,7 @@ async fn auth_session(
     };
     with_ui_json(
         &node,
-        Json(session_view_json(&rec, 12 * 3600)).into_response(),
+        Json(session_view_json(&rec, &grant, 12 * 3600)).into_response(),
     )
 }
 
@@ -1533,7 +1962,7 @@ async fn cluster_map(
             return slice11_required();
         }
     }
-    let Some(principal) = ui_principal(&node, &headers) else {
+    let Some((principal, grant)) = ui_principal(&node, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -1544,10 +1973,14 @@ async fn cluster_map(
         )
             .into_response();
     };
-    let authz = principal.map_authz();
-    if matches!(authz, spacestorage_admin_ui::MapAuthz::Forbidden) {
-        return StatusCode::FORBIDDEN.into_response();
+    if grant_namespace_scoped(&grant) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(isolation_forbidden_section()),
+        )
+            .into_response();
     }
+    let authz = principal.map_authz();
     // Live compose from 011 membership, catalog, 010 jobs (004 replica ids when present).
     let snap = crate::handler::live_map::build_topology_snapshot(&node).await;
     {
@@ -1574,7 +2007,7 @@ async fn console_query(
     if let Err(e) = auth_post(&headers, &node).await {
         return session_auth::csrf_forbidden_response(e);
     }
-    let Some(principal) = ui_principal(&node, &headers) else {
+    let Some((principal, grant)) = ui_principal(&node, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -1585,19 +2018,24 @@ async fn console_query(
         )
             .into_response();
     };
-    match ui.console.query(&principal.console_authz(), &body) {
-        Ok(v) => with_headers(&node, Json(v).into_response()),
+    let authz = super::effective_grant::console_authz_from_grant(&grant);
+    match ui.console.query(&authz, &body) {
+        Ok(v) => with_ui_json_for_grant(&node, Some(&grant), Json(v).into_response()),
         Err(e) => {
             let status = match e.code() {
                 "forbidden" => StatusCode::FORBIDDEN,
                 "payload_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::UNPROCESSABLE_ENTITY,
             };
-            (
-                status,
-                Json(serde_json::json!({ "code": e.code(), "message": e.to_string() })),
+            with_ui_json_for_grant(
+                &node,
+                Some(&grant),
+                (
+                    status,
+                    Json(serde_json::json!({ "code": e.code(), "message": e.to_string() })),
+                )
+                    .into_response(),
             )
-                .into_response()
         }
     }
 }
@@ -1614,7 +2052,7 @@ async fn console_config(
     if let Err(e) = auth_post(&headers, &node).await {
         return session_auth::csrf_forbidden_response(e);
     }
-    let Some(principal) = ui_principal(&node, &headers) else {
+    let Some((principal, grant)) = ui_principal(&node, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -1625,8 +2063,9 @@ async fn console_config(
         )
             .into_response();
     };
-    match ui.console.config(&principal.console_authz(), &body) {
-        Ok(v) => with_headers(&node, Json(v).into_response()),
+    let authz = super::effective_grant::console_authz_from_grant(&grant);
+    match ui.console.config(&authz, &body) {
+        Ok(v) => with_ui_json_for_grant(&node, Some(&grant), Json(v).into_response()),
         Err(e) => {
             let status = if e.code() == "forbidden" {
                 StatusCode::FORBIDDEN
@@ -1654,7 +2093,7 @@ async fn console_containers(
     if let Err(e) = auth_post(&headers, &node).await {
         return session_auth::csrf_forbidden_response(e);
     }
-    let Some(principal) = ui_principal(&node, &headers) else {
+    let Some((principal, grant)) = ui_principal(&node, &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -1665,13 +2104,11 @@ async fn console_containers(
         )
             .into_response();
     };
-    match ui
-        .console
-        .create_container(&principal.console_authz(), &body)
-    {
+    let authz = super::effective_grant::console_authz_from_grant(&grant);
+    match ui.console.create_container(&authz, &body) {
         Ok(v) => (
             StatusCode::CREATED,
-            with_headers(&node, Json(v).into_response()),
+            with_ui_json_for_grant(&node, Some(&grant), Json(v).into_response()),
         )
             .into_response(),
         Err(e) => {
@@ -1700,12 +2137,63 @@ fn shell_page_response(html: String) -> axum::response::Response {
     resp
 }
 
+fn shell_refusal_response(html: String) -> axum::response::Response {
+    let mut resp = (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response();
+    spacestorage_admin_ui::apply_shell_security_headers(&mut resp);
+    resp
+}
+
+async fn shell_opts_for_session(
+    node: &Arc<Node>,
+    headers: &HeaderMap,
+) -> spacestorage_admin_ui::pages::ShellOptions {
+    let mut opts = shell_options(node);
+    if let Some((_, grant)) = ui_principal(node, headers).await {
+        opts.scope = if grant.cluster_admin {
+            "cluster"
+        } else {
+            "namespace"
+        };
+        opts.nav_aff = super::effective_grant::nav_affordances(&grant);
+        if !grant.cluster_admin {
+            opts.bound_namespace = grant.namespace_name.clone();
+        }
+    }
+    opts
+}
+
+async fn serve_ui_shell(
+    node: &Arc<Node>,
+    headers: &HeaderMap,
+    path: &str,
+    section: spacestorage_admin_ui::shell::ShellSection,
+) -> axum::response::Response {
+    let opts = shell_opts_for_session(node, headers).await;
+    if opts.scope == "namespace" {
+        if let Some((_, grant)) = ui_principal(node, headers).await {
+            let nav_aff = super::effective_grant::nav_affordances(&grant);
+            if let Some(msg) = section_refusal(path, &grant, &nav_aff) {
+                return shell_refusal_response(spacestorage_admin_ui::pages::shell_refusal_html(
+                    msg, &opts,
+                ));
+            }
+        }
+    }
+    shell_page_response(spacestorage_admin_ui::pages::shell_html_with(path, section, &opts))
+}
+
 /// What the shell should advertise for this node right now.
 fn shell_options(node: &Arc<Node>) -> spacestorage_admin_ui::pages::ShellOptions {
     #[cfg(feature = "ch-ui")]
     {
         return spacestorage_admin_ui::pages::ShellOptions {
             clickhouse: super::clickhouse_ui::mounted(node),
+            ..Default::default()
         };
     }
     #[cfg(not(feature = "ch-ui"))]
@@ -1722,19 +2210,25 @@ async fn ui_root(State(node): State<Arc<Node>>) -> axum::response::Response {
     axum::response::Redirect::permanent("/ui/overview").into_response()
 }
 
-async fn ui_overview(State(node): State<Arc<Node>>) -> axum::response::Response {
+async fn ui_overview(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
     if !node.admin_ui.read().unwrap().slice11_enabled {
         return slice11_required();
     }
-    shell_page_response(spacestorage_admin_ui::pages::shell_html_with(
+    serve_ui_shell(
+        &node,
+        &headers,
         "/ui/overview",
         spacestorage_admin_ui::shell::ShellSection::Overview,
-        &shell_options(&node),
-    ))
+    )
+    .await
 }
 
 async fn ui_shell_page(
     State(node): State<Arc<Node>>,
+    headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> axum::response::Response {
     if !node.admin_ui.read().unwrap().slice11_enabled {
@@ -1745,11 +2239,7 @@ async fn ui_shell_page(
         spacestorage_admin_ui::shell::ShellSection::from_path(path).unwrap_or(
             spacestorage_admin_ui::shell::ShellSection::Overview,
         );
-    shell_page_response(spacestorage_admin_ui::pages::shell_html_with(
-        path,
-        section,
-        &shell_options(&node),
-    ))
+    serve_ui_shell(&node, &headers, path, section).await
 }
 
 /// Search-console bridge (`023` T207–T213). The browser reads OpenSearch state
@@ -1763,27 +2253,32 @@ async fn ui_os_bridge(
 ) -> axum::response::Response {
     let path = uri.path().to_string();
     if !super::ui_os::bridge_allowed(method.as_str(), &path) {
-        return with_ui_json(&node, super::ui_os::refused(method.as_str(), &path));
+        let refusal = super::ui_os::refused(method.as_str(), &path);
+        if let Some((_, grant)) = ui_principal(&node, &headers).await {
+            return with_ui_json_for_grant(&node, Some(&grant), refusal);
+        }
+        return with_ui_json(&node, refusal);
     }
     let principal = match require_ui_session(&node, &headers, "/ui/overview").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
     if !principal.cluster_admin {
-        return with_ui_json(
-            &node,
-            (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": {
-                        "type": "security_exception",
-                        "reason": "the search console reads cluster state and requires a cluster-scoped session",
-                    },
-                    "status": 403,
-                })),
-            )
-                .into_response(),
-        );
+        let refusal = (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "security_exception",
+                    "reason": "the search console reads cluster state and requires a cluster-scoped session",
+                },
+                "status": 403,
+            })),
+        )
+            .into_response();
+        if let Some((_, grant)) = ui_principal(&node, &headers).await {
+            return with_ui_json_for_grant(&node, Some(&grant), refusal);
+        }
+        return with_ui_json(&node, refusal);
     }
     let started = std::time::Instant::now();
     let response = super::ui_os::bridge(
@@ -1803,24 +2298,36 @@ async fn ui_os_bridge(
     with_ui_json(&node, response)
 }
 
-async fn ui_map_page(State(node): State<Arc<Node>>) -> axum::response::Response {
+async fn ui_map_page(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
     if !node.admin_ui.read().unwrap().slice11_enabled {
         return slice11_required();
     }
-    shell_page_response(spacestorage_admin_ui::pages::shell_html(
+    serve_ui_shell(
+        &node,
+        &headers,
         "/ui/map",
         spacestorage_admin_ui::shell::ShellSection::Map,
-    ))
+    )
+    .await
 }
 
-async fn ui_browse_page(State(node): State<Arc<Node>>) -> axum::response::Response {
+async fn ui_browse_page(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
     if !node.admin_ui.read().unwrap().slice11_enabled {
         return slice11_required();
     }
-    shell_page_response(spacestorage_admin_ui::pages::shell_html(
+    serve_ui_shell(
+        &node,
+        &headers,
         "/ui/browse",
         spacestorage_admin_ui::shell::ShellSection::Browse,
-    ))
+    )
+    .await
 }
 
 async fn ui_cluster_redirect(
@@ -1948,11 +2455,11 @@ fn ingest_err(e: spacestorage_ingest::IngestError) -> axum::response::Response {
         .into_response()
 }
 
-fn ingest_authz(
+async fn ingest_authz(
     node: &Node,
     headers: &HeaderMap,
 ) -> Result<spacestorage_ingest::IngestAuthz, ErrorBody> {
-    if let Some(p) = ui_principal(node, headers) {
+    if let Some((p, _)) = ui_session_grant(node, headers).await {
         return Ok(spacestorage_ingest::IngestAuthz::from_principal(
             p.cluster_admin,
             &p.namespace_admin,
@@ -1986,7 +2493,10 @@ async fn ingest_kafka_list(
     State(node): State<Arc<Node>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let authz = match ingest_authz(&node, &headers) {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
+    let authz = match ingest_authz(&node, &headers).await {
         Ok(a) => a,
         Err(e) => return (StatusCode::UNAUTHORIZED, Json(e)).into_response(),
     };
@@ -2004,7 +2514,10 @@ async fn ingest_kafka_add(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
-    let authz = match ingest_authz(&node, &headers) {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
+    let authz = match ingest_authz(&node, &headers).await {
         Ok(a) => a,
         Err(e) => return (StatusCode::UNAUTHORIZED, Json(e)).into_response(),
     };
@@ -2040,7 +2553,10 @@ async fn ingest_kafka_delete(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    let authz = match ingest_authz(&node, &headers) {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
+    let authz = match ingest_authz(&node, &headers).await {
         Ok(a) => a,
         Err(e) => return (StatusCode::UNAUTHORIZED, Json(e)).into_response(),
     };
@@ -2062,6 +2578,9 @@ async fn ingest_kafka_delete(
 }
 
 async fn l0_list(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2077,6 +2596,9 @@ async fn l0_create(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2123,6 +2645,9 @@ async fn l0_get(
     headers: HeaderMap,
     Path((namespace, name)): Path<(String, String)>,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2145,6 +2670,9 @@ async fn legal_hold_place(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2187,6 +2715,9 @@ async fn legal_hold_release(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2220,6 +2751,9 @@ async fn legal_erase(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2270,6 +2804,9 @@ async fn cdc_create(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2322,6 +2859,9 @@ async fn composition_create(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
@@ -2373,8 +2913,8 @@ async fn billing_estimate(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
-    if let Err(e) = auth(&headers, &node).await {
-        return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
+    if let Err(r) = refuse_namespace_cluster_read(&node, &headers).await {
+        return r;
     }
     let req: crate::later_surfaces::BillingEstimateBody = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -2395,6 +2935,9 @@ async fn billing_estimate(
 }
 
 async fn kms_status(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
+    if let Err(r) = deny_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
     if let Err(e) = auth(&headers, &node).await {
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }

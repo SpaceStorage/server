@@ -9,6 +9,7 @@ fn namespace_admin_create_insert_browse() {
         namespace_admin: vec!["acme".into()],
         create_namespaces: vec!["acme".into()],
         read_containers: vec!["acme/events".into()],
+        verb_bits: (1 << 2) | (1 << 3) | (1 << 4),
         ..Default::default()
     };
     let created = svc
@@ -36,6 +37,7 @@ fn namespace_admin_cluster_config_forbidden() {
     let svc = ConsoleService::new(true);
     let authz = ConsoleAuthz {
         namespace_admin: vec!["acme".into()],
+        verb_bits: 1 << 2,
         ..Default::default()
     };
     let err = svc
