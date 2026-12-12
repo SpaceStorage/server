@@ -104,7 +104,7 @@ Slice ledger [`docs/milestones/007-complete-product`](docs/milestones/007-comple
 - Invoicing / billing export
 - Multi-process `spacestoraged` orchestration beyond the in-process and live-TCP harnesses
 - Further `/ui/*` polish past `014` session login
-- WAL kill→reboot client-content cases past the existing Redis gate
+- WAL kill→reboot true `SIGKILL` mid-fsync / multi-drive edges (client-content re-read beyond Redis is gated)
 - Auto-bootstrap of `ControlPlane` on every membership start
 
 Openraft `Raft::new` / 0.10, multi-node peer RPC, the PostgreSQL Document Store blob gate, and `/ui/*` `014` session login are **done**. Later-not-first surfaces are recorded in [`docs/milestones/008-later-not-first`](docs/milestones/008-later-not-first.md).

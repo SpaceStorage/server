@@ -1,5 +1,8 @@
 pub mod s3_live;
 
+/// Shared boot/reboot helpers for WAL kill→reboot client-content gates.
+pub mod wal_reboot;
+
 /// `026` T005: live loopback MongoDB entrypoint over a shared catalog, SCRAM
 /// principal with namespace binding, and OP_MSG request helpers.
 pub mod mongodb_live;

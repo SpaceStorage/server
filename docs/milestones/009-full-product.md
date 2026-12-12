@@ -473,7 +473,7 @@ Honest product non-goals — **not** `still_owed` slices:
 - Invoicing / billing export pipelines (intent 16 money formula only)
 - Full multi-process `spacestoraged` orchestration beyond in-process / live-TCP harnesses
 - UI `/ui/*` polish beyond `014` SessionToken login (residual hardening)
-- WAL kill→reboot client-content edge cases beyond existing Redis gate
+- WAL kill→reboot **true `SIGKILL` mid-fsync / multi-drive snapshot** edges (client-content re-read beyond Redis is closed: PG Document Store, Cassandra, S3, WebDAV, MongoDB + Redis memory/multi-key edges via `wal_kill_reboot*` — clean shutdown + disk reopen, matching the Redis residual pattern; CH/OS/vector/ts keep their dedicated durability suites)
 - Inventing new slice DoD debt
 - Per-node `ControlPlane` auto-bootstrap on every membership start (mount helper + TCP proofs shipped; operator wiring may follow)
 
@@ -488,6 +488,7 @@ cargo run -p spacestorage-search --bin os-capability-matrix -- --check
 
 ## Changelog
 
+- **2026-12-12**: WAL kill→reboot client-content gates beyond Redis — `wal_kill_reboot{,_pg,_cassandra,_s3,_webdav,_mongodb}` plus Redis memory-mode non-survival and multi-key acked survival; shared `support/wal_reboot` helper. Residual narrowed to SIGKILL mid-fsync / multi-drive.
 - **2026-09-27 Track 1**: live TCP openraft peer RPC default mount + conformance proofs
 - **2026-09-27 Track 2**: production mounts for all seven later-not-first surfaces
 - **2026-09-27 Track 3**: full-v1 quickstart + this tip milestone

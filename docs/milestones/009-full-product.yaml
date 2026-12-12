@@ -8,7 +8,7 @@ deferred_nongoals:
   - invoicing
   - multi-process-operator-orchestration-beyond-harness
   - ui-session-polish-residuals
-  - wal-kill-reboot-edge-beyond-redis-gate
+  - wal-kill-reboot-sigkill-mid-fsync-and-multidrive
   - new-slice-dod-debt
   - auto-bootstrap-controlplane-on-every-membership-start
 changelog_ref: docs/milestones/009-full-product.md

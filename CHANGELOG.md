@@ -1,3 +1,11 @@
+## 2026-12-12 — WAL kill→reboot client-content expansion
+
+- Shared conformance helper `crates/conformance/tests/support/wal_reboot.rs` (`boot_with_storage` / `reboot_with_storage` over `reboot_lab`).
+- Protocol-visible kill→reboot re-read gates: Redis (baseline), PostgreSQL Document Store, Cassandra, S3, WebDAV, MongoDB (`wal_kill_reboot*.rs`).
+- Edge cases: Redis memory-mode content does not survive reboot; durable-acked multi-key writes survive (Redis + Cassandra).
+- Tip ledger `009-full-product` Deferred narrowed: Redis-beyond client-content re-read closed; remaining honesty is true `SIGKILL` mid-fsync / multi-drive snapshot edges (CH/OS/vector/ts keep existing suites).
+- Gates: `cargo test -p spacestorage-conformance --test wal_kill_reboot --test wal_kill_reboot_pg --test wal_kill_reboot_cassandra --test wal_kill_reboot_s3 --test wal_kill_reboot_webdav --test wal_kill_reboot_mongodb` — 9 passed / 0 failed.
+
 ## 2026-12-11 — specs/026-mongodb-protocol
 
 - New complete-product MongoDB wire dialect on its own entrypoint: OP_MSG framing (kind-0/kind-1 sequences), standalone `hello`/`isMaster`/`buildInfo`/`ping`, SCRAM-SHA-256 with an RFC 5802 `v=` server-final, namespace-bound principals, and named refusals for legacy opcodes, compression, transactions, topology/JS/admin surfaces and `local.oplog.rs`.
