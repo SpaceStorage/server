@@ -61,7 +61,7 @@ jobs:
           path: |
             .cargo-home
             target
-          key: packages-${{ matrix.distro }}-${{ hashFiles('Cargo.lock') }}
+          key: packages-${{ matrix.distro }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             packages-${{ matrix.distro }}-
 

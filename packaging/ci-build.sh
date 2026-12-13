@@ -45,19 +45,17 @@ install_rustup() {
   fi
   # shellcheck disable=SC1091
   . "$CARGO_HOME/env"
-  rustup toolchain install stable --profile minimal
-  rustup default stable
+  # rust-toolchain.toml selects the compiler; install that channel, not "stable".
   rustup show
-  local ver
+  local ver min
   ver="$(rustc --version | awk '{print $2}')"
-  case "$ver" in
-    1.8[8-9].*|1.9*|1.[1-9][0-9]*|[2-9].*) ;;
-    *)
-      echo "rustc $ver is too old (need >= 1.88); PATH=$(command -v rustc)" >&2
-      rustc --version --verbose >&2
-      exit 1
-      ;;
-  esac
+  min="$(awk '/^rust-version/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+  min="${min:-1.88.0}"
+  if [ "$(printf '%s\n%s\n' "$min" "$ver" | sort -V | head -n1)" != "$min" ]; then
+    echo "rustc $ver is too old (need >= $min); rustc=$(command -v rustc) cargo=$(command -v cargo)" >&2
+    rustc --version --verbose >&2
+    exit 1
+  fi
 }
 
 install_nfpm() {
