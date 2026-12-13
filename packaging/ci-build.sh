@@ -50,7 +50,7 @@ install_rustup() {
   local ver min
   ver="$(rustc --version | awk '{print $2}')"
   min="$(awk '/^rust-version/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
-  min="${min:-1.88.0}"
+  min="${min:-1.98.0}"
   if [ "$(printf '%s\n%s\n' "$min" "$ver" | sort -V | head -n1)" != "$min" ]; then
     echo "rustc $ver is too old (need >= $min); rustc=$(command -v rustc) cargo=$(command -v cargo)" >&2
     rustc --version --verbose >&2
