@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod logging;
 pub mod namespace_catalog;
 pub mod quorum;
+pub mod replica_plan;
 pub mod reload;
 pub mod runtime;
 pub mod stats;

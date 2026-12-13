@@ -628,6 +628,7 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
         *cp.is_member.lock() = false;
     }
     *node.controlplane.write().await = Some(Arc::new(cp));
+    crate::replica_plan::spawn_supervisor(Arc::clone(&node));
     info!("controlplane: RaftClusterStore selected");
     Ok(())
 }

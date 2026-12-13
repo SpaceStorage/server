@@ -86,6 +86,20 @@ pub fn propose_replica_set_change(
     }
 }
 
+/// Accept a replica-set removal when every dropped member is drain-complete.
+pub fn propose_replica_set_removal<T: Ord + Clone>(
+    current: &BTreeSet<T>,
+    proposed: &BTreeSet<T>,
+    completed: &BTreeSet<T>,
+) -> Result<(), PlacementError> {
+    let removed: BTreeSet<_> = current.difference(proposed).cloned().collect();
+    if removed.is_subset(completed) {
+        Ok(())
+    } else {
+        Err(PlacementError::ReplicaDrainRequired)
+    }
+}
+
 /// One described replica row (node, health, lag; optional existing id only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplicaDescribe {
@@ -204,6 +218,29 @@ mod tests {
 
     fn names(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn propose_replica_set_removal_ok_when_removed_completed() {
+        let current = names(&["a", "b", "c"]);
+        let proposed = names(&["a", "b"]);
+        let completed = names(&["c"]);
+        propose_replica_set_removal(&current, &proposed, &completed).unwrap();
+    }
+
+    #[test]
+    fn propose_replica_set_removal_requires_drain_complete() {
+        let current = names(&["a", "b", "c"]);
+        let proposed = names(&["a", "b"]);
+        let err = propose_replica_set_removal(&current, &proposed, &BTreeSet::new()).unwrap_err();
+        assert_eq!(err, PlacementError::ReplicaDrainRequired);
+    }
+
+    #[test]
+    fn propose_replica_set_removal_superset_with_empty_completed_ok() {
+        let current = names(&["a", "b"]);
+        let grown = names(&["a", "b", "c"]);
+        propose_replica_set_removal(&current, &grown, &BTreeSet::new()).unwrap();
     }
 
     #[test]

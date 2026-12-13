@@ -97,6 +97,8 @@ pub struct ReadReport {
     /// Winner record resent to stale replicas. `None` when every reply missed.
     pub winner_op_id: Option<Uuid>,
     pub winner_hlc: Option<HlcStamp>,
+    /// Put/Delete frame for the quorum winner (same payload used for repair dials).
+    pub winner_frame: Option<ReplicationFrame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +115,8 @@ pub enum QuorumError {
         attempts: u32,
     },
     Conflict,
+    /// Pinned placement generation no longer matches the applied cluster row.
+    GenerationChanged,
     Failed(String),
 }
 
@@ -134,6 +138,7 @@ impl std::fmt::Display for QuorumError {
                 "quorum_miss required={required} durable_acks={durable_acks} attempts={attempts}"
             ),
             Self::Conflict => write!(f, "op_id_conflict"),
+            Self::GenerationChanged => write!(f, "placement_generation_changed"),
             Self::Failed(msg) => write!(f, "{msg}"),
         }
     }
@@ -190,6 +195,44 @@ pub fn eligible_replicas<'a>(
 }
 
 /// Write quorum. `local_apply` / `dial` are invoked at most twice with the same frame.
+/// Re-read the applied generation before dialing and before returning success.
+pub async fn coordinate_write_pinned<G, L, LF, D, DF>(
+    timeout: Duration,
+    frame: &ReplicationFrame,
+    replicas: &[ReplicaTarget],
+    level: QuorumLevel,
+    source_domain: &str,
+    pinned_generation: u64,
+    mut read_applied_generation: G,
+    local_apply: L,
+    dial: D,
+) -> Result<WriteReport, QuorumError>
+where
+    G: FnMut() -> u64,
+    L: Fn(ReplicationFrame) -> LF,
+    LF: Future<Output = Result<ReplicaAck, String>>,
+    D: Fn(ReplicaTarget, ReplicationFrame) -> DF,
+    DF: Future<Output = Result<ReplicaAck, String>>,
+{
+    if read_applied_generation() != pinned_generation {
+        return Err(QuorumError::GenerationChanged);
+    }
+    let report = coordinate_write(
+        timeout,
+        frame,
+        replicas,
+        level,
+        source_domain,
+        local_apply,
+        dial,
+    )
+    .await?;
+    if read_applied_generation() != pinned_generation {
+        return Err(QuorumError::GenerationChanged);
+    }
+    Ok(report)
+}
+
 pub async fn coordinate_write<L, LF, D, DF>(
     timeout: Duration,
     frame: &ReplicationFrame,
@@ -339,6 +382,37 @@ where
 /// Read ONE contacts one replica. Read QUORUM waits for a majority and keeps the
 /// greatest version. Stale contacted replicas are repaired with that version's
 /// `op_id` and HLC — no new tick.
+pub async fn coordinate_read_pinned<G, L, LF, D, DF>(
+    timeout: Duration,
+    frame: &ReplicationFrame,
+    replicas: &[ReplicaTarget],
+    level: QuorumLevel,
+    source_domain: &str,
+    pinned_generation: u64,
+    mut read_applied_generation: G,
+    local_apply: L,
+    dial: D,
+) -> Result<ReadReport, QuorumError>
+where
+    G: FnMut() -> u64,
+    L: Fn(ReplicationFrame) -> LF,
+    LF: Future<Output = Result<ReplicaAck, String>>,
+    D: Fn(ReplicaTarget, ReplicationFrame) -> DF,
+    DF: Future<Output = Result<ReplicaAck, String>>,
+{
+    if read_applied_generation() != pinned_generation {
+        return Err(QuorumError::GenerationChanged);
+    }
+    let report = coordinate_read(
+        timeout, frame, replicas, level, source_domain, local_apply, dial,
+    )
+    .await?;
+    if read_applied_generation() != pinned_generation {
+        return Err(QuorumError::GenerationChanged);
+    }
+    Ok(report)
+}
+
 pub async fn coordinate_read<L, LF, D, DF>(
     timeout: Duration,
     frame: &ReplicationFrame,
@@ -456,6 +530,7 @@ where
             repairs: 0,
             winner_op_id: None,
             winner_hlc: None,
+            winner_frame: None,
         });
     };
     if !win.found {
@@ -468,6 +543,7 @@ where
             repairs: 0,
             winner_op_id: None,
             winner_hlc: None,
+            winner_frame: None,
         });
     }
     let repair_frame = winner_frame(win);
@@ -508,6 +584,7 @@ where
         repairs,
         winner_op_id: win.op_id,
         winner_hlc: win.hlc.clone(),
+        winner_frame: repair_frame,
     })
 }
 
@@ -577,6 +654,35 @@ pub async fn dial_replica(
         return Err(format!("ack msg {msg}"));
     }
     serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
+
+/// Same transport as [`dial_replica`], returning the raw ACK JSON body.
+pub async fn dial_replica_raw(
+    addr: &str,
+    secret: &[u8],
+    frame: &ReplicationFrame,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.starts_with("inproc://") {
+        return Err(format!("not a tcp replication addr: {addr}"));
+    }
+    let payload = serde_json::to_vec(frame).map_err(|e| e.to_string())?;
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("connect_timeout:{addr}"))?
+        .map_err(|e| e.to_string())?;
+    write_framed(&mut stream, 0, secret, timeout).await?;
+    let auth = read_framed(&mut stream, timeout).await?;
+    if auth.0 != registry::MSG_ACK {
+        return Err(format!("auth msg {}", auth.0));
+    }
+    write_framed(&mut stream, registry::MSG_FANOUT_WRITE, &payload, timeout).await?;
+    let (msg, body) = read_framed(&mut stream, timeout).await?;
+    if msg != registry::MSG_ACK {
+        return Err(format!("ack msg {msg}"));
+    }
+    Ok(body)
 }
 
 async fn write_framed(
@@ -1088,5 +1194,66 @@ mod tests {
         .unwrap();
         assert_eq!(report.required, 1);
         assert_eq!(dials.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn generation_changed_display() {
+        assert_eq!(
+            QuorumError::GenerationChanged.to_string(),
+            "placement_generation_changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinate_write_pinned_rereads_generation() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        let store = Store::default();
+        let generation = Arc::new(AtomicU64::new(3));
+        let gen_before = Arc::clone(&generation);
+        let gen_after = Arc::clone(&generation);
+        let store_l = Arc::clone(&store);
+        let report = coordinate_write_pinned(
+            Duration::from_millis(50),
+            &put(1, 10, b"v"),
+            &[target("local", true, true)],
+            QuorumLevel::One,
+            "lab",
+            3,
+            move || gen_before.load(AtomicOrdering::SeqCst),
+            move |frame| {
+                let store = Arc::clone(&store_l);
+                async move {
+                    let record = frame.record().unwrap();
+                    Ok(apply_store(&store, "local", &record, true))
+                }
+            },
+            move |_t, _f| async { Err("no dial".into()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.durable_acks, 1);
+        gen_after.store(4, AtomicOrdering::SeqCst);
+        let gen_check = Arc::clone(&generation);
+        let store_l = Arc::clone(&store);
+        let err = coordinate_write_pinned(
+            Duration::from_millis(50),
+            &put(2, 11, b"v2"),
+            &[target("local", true, true)],
+            QuorumLevel::One,
+            "lab",
+            3,
+            move || gen_check.load(AtomicOrdering::SeqCst),
+            move |frame| {
+                let store = Arc::clone(&store_l);
+                async move {
+                    let record = frame.record().unwrap();
+                    Ok(apply_store(&store, "local", &record, true))
+                }
+            },
+            move |_t, _f| async { Err("no dial".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, QuorumError::GenerationChanged);
     }
 }

@@ -22,7 +22,7 @@ pub use planner::{
 pub use quorum::{QuorumLevel, product_defaults};
 pub use replica::{
     DescribeSnapshot, Replica, ReplicaDescribe, ReplicaHealth, ReplicaLag, ReplicaSet,
-    propose_replica_set_change,
+    propose_replica_set_change, propose_replica_set_removal,
 };
 pub use stamp::VersionStamp;
 pub use topology::{TopologyLadder, TopologyView};

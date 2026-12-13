@@ -10,13 +10,14 @@ use async_trait::async_trait;
 use spacestorage_clocks::HlcStamp;
 use spacestorage_clocks::stamp::wall_micros;
 use spacestorage_handler_redis::{PersistentMutation, PersistentRead, ReadDecision, WriteQuorum};
-use spacestorage_membership::MemberStatus;
 use spacestorage_placement::QuorumLevel;
+use spacestorage_controlplane::{ClusterOp, ContainerPlacement};
 use spacestorage_replication::{
-    ApplyError, ApplyOutcome, DurableAccept, ReplicaAck, ReplicaTarget, ReplicationApply,
-    ReplicationFrame, VersionedValue, apply_record, coordinate_read, coordinate_write,
-    dial_replica,
+    ApplyError, ApplyOutcome, DurableAccept, QuorumError, ReplicaAck, ReplicaTarget,
+    ReplicationApply, ReplicationFrame, VersionedValue, apply_record, coordinate_read_pinned,
+    coordinate_write_pinned, dial_replica,
 };
+use spacestorage_types::container_id_for;
 use spacestorage_storage::StoredVersion;
 use spacestorage_types::StorageModeChoice;
 use uuid::Uuid;
@@ -54,7 +55,8 @@ impl WriteQuorum for RedisWriteQuorum {
         if node.storage.read().await.is_none() {
             return Ok(());
         }
-        let (replicas, domain, generation, node_id) = pin_replicas(&node).await;
+        let (replicas, domain, generation, node_id) =
+            pin_replicas(&node, write.container_id).await?;
         // RF >= 3 writes TWO (2 durable acks), including when Quorum would
         // also be 2 on a three-replica set. ONE stays local on a single node.
         let (level, _) = spacestorage_placement::product_defaults(replicas.len() as u32);
@@ -84,12 +86,19 @@ impl WriteQuorum for RedisWriteQuorum {
         let secret = node.fabric.join_secret_bytes();
         let timeout = Duration::from_secs(2);
         let weak = Arc::downgrade(&node);
-        coordinate_write(
+        let read_gen = {
+            let weak = Arc::downgrade(&node);
+            let container_id = write.container_id;
+            move || applied_placement_generation(&weak, container_id)
+        };
+        coordinate_write_pinned(
             timeout,
             &frame,
             &replicas,
             level,
             &domain,
+            generation,
+            read_gen,
             move |frame| {
                 let weak = weak.clone();
                 async move {
@@ -105,7 +114,7 @@ impl WriteQuorum for RedisWriteQuorum {
         )
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(quorum_err_string)
     }
 
     async fn read_key(&self, read: PersistentRead) -> Result<ReadDecision, String> {
@@ -115,7 +124,8 @@ impl WriteQuorum for RedisWriteQuorum {
         if node.storage.read().await.is_none() {
             return Ok(ReadDecision::Local);
         }
-        let (replicas, domain, generation, _) = pin_replicas(&node).await;
+        let (replicas, domain, generation, _) =
+            pin_replicas(&node, read.container_id).await?;
         if replicas.len() <= 1 {
             return Ok(ReadDecision::Local);
         }
@@ -135,12 +145,19 @@ impl WriteQuorum for RedisWriteQuorum {
         let secret = node.fabric.join_secret_bytes();
         let timeout = Duration::from_secs(2);
         let weak = Arc::downgrade(&node);
-        let report = coordinate_read(
+        let read_gen = {
+            let weak = Arc::downgrade(&node);
+            let container_id = read.container_id;
+            move || applied_placement_generation(&weak, container_id)
+        };
+        let report = coordinate_read_pinned(
             timeout,
             &frame,
             &replicas,
             level,
             &domain,
+            generation,
+            read_gen,
             move |frame| {
                 let weak = weak.clone();
                 async move {
@@ -155,9 +172,32 @@ impl WriteQuorum for RedisWriteQuorum {
             },
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(quorum_err_string)?;
         Ok(ReadDecision::Value(report.value))
     }
+}
+
+/// Apply one replication frame on this node (inventory, put, delete, read).
+pub(crate) async fn local_replication_identity(node: &Arc<Node>) -> (Uuid, String, String) {
+    let cfg = node.config.load();
+    let local_addr = cfg
+        .entrypoints
+        .iter()
+        .find(|ep| ep.handler == "replication")
+        .map(|ep| format!("{}:{}", ep.address, ep.port))
+        .unwrap_or_default();
+    let local_name = cfg.node_name.clone();
+    let mut node_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, local_name.as_bytes());
+    if let Some(svc) = node.membership.read().await.as_ref() {
+        if let Some(id) = svc.node_id() {
+            node_id = id;
+        }
+    }
+    (node_id, local_name, local_addr)
+}
+
+pub async fn apply_replication_frame(node: &Arc<Node>, frame: &ReplicationFrame) -> Result<Vec<u8>, String> {
+    apply_on_node(node, frame, false).await
 }
 
 pub fn install_replication_apply(node: &Arc<Node>, durable: &DurableAccept) {
@@ -166,7 +206,31 @@ pub fn install_replication_apply(node: &Arc<Node>, durable: &DurableAccept) {
     }));
 }
 
-async fn pin_replicas(node: &Node) -> (Vec<ReplicaTarget>, String, u64, Uuid) {
+fn quorum_err_string(err: QuorumError) -> String {
+    err.to_string()
+}
+
+fn applied_placement_generation(node: &std::sync::Weak<Node>, container_id: Uuid) -> u64 {
+    let Some(node) = node.upgrade() else {
+        return 0;
+    };
+    let Ok(cp_guard) = node.controlplane.try_read() else {
+        return 0;
+    };
+    let Some(cp) = cp_guard.as_ref() else {
+        return 0;
+    };
+    cp.cluster_snapshot()
+        .placements
+        .get(&container_id)
+        .map(|p| p.generation)
+        .unwrap_or(0)
+}
+
+async fn pin_replicas(
+    node: &Arc<Node>,
+    container_id: Uuid,
+) -> Result<(Vec<ReplicaTarget>, String, u64, Uuid), String> {
     let cfg = node.config.load();
     let domain = cfg
         .cluster
@@ -180,96 +244,122 @@ async fn pin_replicas(node: &Node) -> (Vec<ReplicaTarget>, String, u64, Uuid) {
         .map(|ep| format!("{}:{}", ep.address, ep.port))
         .unwrap_or_default();
     let local_name = cfg.node_name.clone();
-    let mut generation = 0u64;
     let mut node_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, local_name.as_bytes());
-    let mut replicas = vec![ReplicaTarget {
-        node_id: local_name.clone(),
-        address: local_addr,
-        local: true,
-        admitted: true,
-        domain: domain.clone(),
-        pinned: true,
-        durable_eligible: true,
-    }];
-    let membership = node.membership.read().await;
-    if let Some(svc) = membership.as_ref() {
+    if let Some(svc) = node.membership.read().await.as_ref() {
         if let Some(id) = svc.node_id() {
             node_id = id;
-            replicas[0].node_id = id.to_string();
-        }
-        if let Some(view) = svc.view_snapshot() {
-            generation = view.secret_epoch;
         }
     }
-    // Prefer the Raft-applied control-plane roster: followers fold AdmitMember
-    // into ApplyEngine, so dial addresses are visible without a membership pull.
-    if let Some(cp) = node.controlplane.read().await.as_ref() {
-        let snapshot = cp.cluster_snapshot();
-        for member in snapshot.members.values() {
-            if member.node_name == local_name || member.node_id == node_id {
-                continue;
-            }
-            let admitted = matches!(
-                member.status,
-                spacestorage_controlplane::MemberStatus::Ready
-                    | spacestorage_controlplane::MemberStatus::Draining
-            );
-            let address = member
-                .labels
-                .get("replication_address")
-                .cloned()
-                .unwrap_or_default();
-            let member_domain = member
-                .labels
-                .get("quorum_domain")
-                .cloned()
-                .unwrap_or_else(|| domain.clone());
-            let memory = member
-                .labels
-                .get("storage_mode")
-                .is_some_and(|mode| mode.eq_ignore_ascii_case("memory"));
+
+    let cp = node.controlplane.read().await.clone();
+    let Some(cp) = cp else {
+        return Err("control plane not open".into());
+    };
+
+    let mut snapshot = cp.cluster_snapshot();
+    let mut placement = snapshot.placements.get(&container_id).cloned();
+    if placement.is_none() {
+        let (rf, replicas) = snapshot
+            .initial_replica_list(&domain)
+            .map_err(|e| e.to_string())?;
+        let demo_id = container_id_for("demo", "redis");
+        let (namespace, container) = if container_id == demo_id {
+            ("demo".to_string(), "redis".to_string())
+        } else {
+            (
+                cfg.cluster.starter_namespace.clone().unwrap_or_else(|| "demo".into()),
+                "redis".into(),
+            )
+        };
+        let op = ClusterOp::CommitReplicaList {
+            container_id,
+            namespace,
+            container,
+            quorum_domain: domain.clone(),
+            replication_factor: rf,
+            generation: 1,
+            replicas,
+        };
+        cp.append_cluster_forward(op)
+            .await
+            .map_err(|e| e.to_string())?;
+        snapshot = cp.cluster_snapshot();
+        placement = snapshot.placements.get(&container_id).cloned();
+    }
+
+    let placement = placement.ok_or_else(|| "placement row missing after commit".to_string())?;
+    let targets = replica_targets_for_placement(
+        &snapshot,
+        &placement,
+        node_id,
+        &local_name,
+        &local_addr,
+        &domain,
+    );
+    Ok((
+        targets,
+        placement.quorum_domain.clone(),
+        placement.generation,
+        node_id,
+    ))
+}
+
+pub(crate) fn replica_targets_for_placement(
+    snapshot: &spacestorage_controlplane::ClusterState,
+    placement: &ContainerPlacement,
+    local_id: Uuid,
+    local_name: &str,
+    local_addr: &str,
+    default_domain: &str,
+) -> Vec<ReplicaTarget> {
+    let mut replicas = Vec::new();
+    for member_id in &placement.replicas {
+        if *member_id == local_id {
             replicas.push(ReplicaTarget {
-                node_id: member.node_id.to_string(),
-                address,
-                local: false,
-                admitted,
-                domain: member_domain,
+                node_id: local_id.to_string(),
+                address: local_addr.to_string(),
+                local: true,
+                admitted: true,
+                domain: default_domain.to_string(),
                 pinned: true,
-                durable_eligible: !memory,
+                durable_eligible: true,
             });
+            continue;
         }
-        return (replicas, domain, generation, node_id);
+        let Some(member) = snapshot.members.get(member_id) else {
+            continue;
+        };
+        let admitted = matches!(
+            member.status,
+            spacestorage_controlplane::MemberStatus::Ready
+                | spacestorage_controlplane::MemberStatus::Draining
+        );
+        let address = member
+            .labels
+            .get("replication_address")
+            .cloned()
+            .unwrap_or_default();
+        let member_domain = member
+            .labels
+            .get("quorum_domain")
+            .cloned()
+            .unwrap_or_else(|| default_domain.to_string());
+        let memory = member
+            .labels
+            .get("storage_mode")
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("memory"));
+        replicas.push(ReplicaTarget {
+            node_id: member_id.to_string(),
+            address,
+            local: false,
+            admitted,
+            domain: member_domain,
+            pinned: true,
+            durable_eligible: !memory,
+        });
     }
-    if let Some(svc) = membership.as_ref() {
-        if let Some(view) = svc.view_snapshot() {
-            for member in view.members.values() {
-                if member.node_name == local_name || member.node_id == node_id {
-                    continue;
-                }
-                let admitted =
-                    matches!(member.status, MemberStatus::Ready | MemberStatus::Draining);
-                let address = member
-                    .labels
-                    .get("replication_address")
-                    .cloned()
-                    .unwrap_or_default();
-                let memory = member
-                    .labels
-                    .get("storage_mode")
-                    .is_some_and(|mode| mode.eq_ignore_ascii_case("memory"));
-                replicas.push(ReplicaTarget {
-                    node_id: member.node_id.to_string(),
-                    address,
-                    local: false,
-                    admitted,
-                    domain: member.quorum_domain.clone(),
-                    pinned: true,
-                    durable_eligible: !memory,
-                });
-            }
-        }
-    }
-    (replicas, domain, generation, node_id)
+    let _ = local_name;
+    replicas
 }
 
 async fn tick_hlc(node: &Node, domain: &str, node_id: Uuid) -> HlcStamp {
@@ -331,6 +421,53 @@ async fn apply_on_node(
         };
         let ack = ack_for(outcome_name, durable, version);
         return Ok(serde_json::to_vec(&ack).map_err(|e| e.to_string())?);
+    }
+    if let ReplicationFrame::Inventory {
+        container_id,
+        domain,
+        placement_generation,
+    } = frame
+    {
+        let applied = node
+            .controlplane
+            .read()
+            .await
+            .as_ref()
+            .and_then(|cp| cp.cluster_snapshot().placements.get(container_id).map(|p| p.generation))
+            .unwrap_or(0);
+        if applied != *placement_generation {
+            let resp = spacestorage_replication::InventoryResponse {
+                ok: false,
+                error: Some("placement_generation_changed".into()),
+                rows: Vec::new(),
+            };
+            return serde_json::to_vec(&resp).map_err(|e| e.to_string());
+        }
+        let rows = engine
+            .inventory_for_container(*container_id)
+            .into_iter()
+            .map(|v| spacestorage_replication::InventoryRow {
+                op_id: v.op_id,
+                key: v.key,
+                value: v.value,
+                tombstone: v.tombstone,
+                hlc: spacestorage_clocks::HlcStamp {
+                    domain_id: v.domain_id.clone(),
+                    physical_micros: v.physical_micros,
+                    logical: v.logical,
+                    node_id: v.node_id,
+                },
+                storage_mode: v.storage_mode,
+                domain: v.domain_id,
+                placement_generation: v.placement_generation,
+            })
+            .collect();
+        let resp = spacestorage_replication::InventoryResponse {
+            ok: true,
+            error: None,
+            rows,
+        };
+        return serde_json::to_vec(&resp).map_err(|e| e.to_string());
     }
     let ReplicationFrame::Read {
         container_id,

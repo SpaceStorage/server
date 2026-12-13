@@ -133,13 +133,11 @@ pub async fn auth_mutate(
         if crate::admin::auth::check_bearer(token, admin_token) {
             return Ok(AuthCaller::AdminToken);
         }
-        // Bearer HMAC sessions are non-browser clients; CSRF applies to cookies.
-        if let Some(rec) = sessions.read().ok().and_then(|s| s.resolve(token)) {
-            return Ok(AuthCaller::Session(rec));
-        }
+        // Mutating admin calls accept only the file admin token via Bearer;
+        // browser sessions must use the cookie + CSRF headers.
         return Err(ErrorBody {
-            code: "unauthorized".into(),
-            message: "invalid token".into(),
+            code: "session_invalid".into(),
+            message: "session expired or unknown".into(),
             details: serde_json::json!({}),
         });
     }

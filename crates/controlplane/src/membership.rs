@@ -529,4 +529,52 @@ mod tests {
         assert_eq!(err, PlacementError::ReplicaDrainRequired);
         assert_eq!(err.to_string(), "replica_drain_required");
     }
+
+    #[test]
+    fn set_voters_leaves_container_placement_unchanged() {
+        use crate::cluster::{
+            ClusterOp, ContainerPlacement, ContainerPlan, DrainReplicaPhase, ClusterState,
+        };
+        use crate::group::GroupId;
+        use spacestorage_clocks::HlcStamp;
+
+        let self_id = Uuid::from_u128(1);
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(99);
+        let mut replicas = BTreeSet::new();
+        replicas.insert(Uuid::from_u128(10));
+        st.placements.insert(
+            cid,
+            ContainerPlacement {
+                container_id: cid,
+                namespace: "demo".into(),
+                container: "redis".into(),
+                quorum_domain: "default".into(),
+                replication_factor: 1,
+                generation: 1,
+                replicas: replicas.clone(),
+            },
+        );
+        st.plans.insert(
+            cid,
+            ContainerPlan::Drain {
+                member_id: Uuid::from_u128(10),
+                replica_phase: DrainReplicaPhase::Copying,
+                keys_total: 0,
+                keys_copied: 0,
+            },
+        );
+        let before_placements = st.placements.clone();
+        let before_plans = st.plans.clone();
+        let voter_set = VoterSet::singleton(GroupId::Cluster, self_id).unwrap();
+        let hlc = HlcStamp {
+            domain_id: "cluster".into(),
+            physical_micros: 1,
+            logical: 0,
+            node_id: self_id,
+        };
+        st.apply(ClusterOp::SetVoterSet { voter_set }, hlc);
+        assert_eq!(st.placements, before_placements);
+        assert_eq!(st.plans, before_plans);
+    }
 }

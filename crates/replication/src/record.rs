@@ -59,6 +59,32 @@ pub enum ReplicationFrame {
         domain: String,
         placement_generation: u64,
     },
+    Inventory {
+        container_id: Uuid,
+        domain: String,
+        placement_generation: u64,
+    },
+}
+
+/// `Inventory` response rows (byte-copy contract).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryRow {
+    pub op_id: Uuid,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    pub tombstone: bool,
+    pub hlc: HlcStamp,
+    pub storage_mode: StorageModeChoice,
+    pub domain: String,
+    pub placement_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub rows: Vec<InventoryRow>,
 }
 
 impl ReplicationRecord {
@@ -203,7 +229,7 @@ impl ReplicationFrame {
                 domain: domain.clone(),
                 placement_generation: *placement_generation,
             }),
-            Self::Read { .. } => None,
+            Self::Read { .. } | Self::Inventory { .. } => None,
         }
     }
 }

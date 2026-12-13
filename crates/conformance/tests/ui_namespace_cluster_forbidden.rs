@@ -1,7 +1,11 @@
 //! Namespace-scoped sessions cannot force cluster admin writes (018 T071 / T088).
 
 use spacestorage_admin_proto::AdminOp;
-use spacestorage_conformance::{boot_one_node, boot_tenancy_one_node, admin_tcp_json, LAB_ADMIN_TOKEN};
+use spacestorage_authz::Verb;
+use spacestorage_conformance::{
+    admin_tcp_json, boot_tenancy_one_node, seed_namespace_binding, seed_namespace_role,
+    LAB_ADMIN_TOKEN,
+};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -26,10 +30,9 @@ fn body_json(text: &str) -> serde_json::Value {
     serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap_or_default()
 }
 
-fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
+fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, principal_id: Uuid) -> String {
     let mut store = node.sessions.write().unwrap();
-    let (hex, rec) = store.issue(Uuid::new_v4(), "ns-admin", false, 0, Duration::from_secs(3600));
-    store.set_namespace_scopes(&rec.token_hash, scopes);
+    let (hex, _) = store.issue(principal_id, "ns-admin", false, 0, Duration::from_secs(3600));
     format!("ss_session={hex}")
 }
 
@@ -70,10 +73,13 @@ async fn post_empty(port: u16, host: &str, cookie: &str, csrf: &str, path: &str)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn namespace_session_refuses_cluster_admin_ops() {
     let tmp = tempfile::tempdir().unwrap();
-    let lab = boot_one_node(tmp.path()).await;
+    let lab = boot_tenancy_one_node(tmp.path()).await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_namespace_session(&lab.node, vec!["acme".into()]);
+    seed_namespace_role(&lab.node, "reader", Verb::READ.bits()).await;
+    let principal_id = Uuid::new_v4();
+    seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
+    let cookie = mint_namespace_session(&lab.node, principal_id);
     let sess = session_affordances(port, &host, &cookie).await;
     let aff = sess.get("affordances").unwrap();
     assert_eq!(aff.get("namespace_write").and_then(|v| v.as_bool()), Some(false));
@@ -126,7 +132,10 @@ async fn namespace_session_refuses_foreign_describe_and_leases() {
     .await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_namespace_session(&lab.node, vec!["acme".into()]);
+    seed_namespace_role(&lab.node, "reader", Verb::READ.bits()).await;
+    let principal_id = Uuid::new_v4();
+    seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
+    let cookie = mint_namespace_session(&lab.node, principal_id);
     let sess = session_affordances(port, &host, &cookie).await;
     let csrf = sess
         .get("csrf_token")

@@ -13,7 +13,8 @@ pub use accept::{DurableAccept, ReplicationApply};
 pub use apply::{ApplyError, ApplyOutcome, VersionedValue, apply_record};
 pub use coordinator::{
     QuorumCoordinator, QuorumError, ReadReport, ReplicaAck, ReplicaTarget, WriteReport,
-    coordinate_read, coordinate_write, dial_replica,
+    coordinate_read, coordinate_read_pinned, coordinate_write, coordinate_write_pinned,
+    dial_replica, dial_replica_raw,
 };
-pub use record::{ReplicationFrame, ReplicationRecord};
+pub use record::{InventoryResponse, InventoryRow, ReplicationFrame, ReplicationRecord};
 pub use source_log::{SourceLog, SourceLogError, SourceLogPosition};

@@ -511,6 +511,10 @@ impl MembershipService {
                 if let Some(existing) = view.members.get(&m.node_id) {
                     m.labels = existing.labels.clone();
                 }
+            } else if let Some(existing) = view.members.get(&m.node_id) {
+                for (k, v) in &existing.labels {
+                    m.labels.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             }
             view.members.insert(m.node_id, m);
         }

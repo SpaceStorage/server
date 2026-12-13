@@ -405,6 +405,11 @@ pub const REPLICATION_FAMILIES: &[FamilyMeta] = &[
         Counter,
         "Replication failures."
     ),
+    fam!(
+        "spacestorage_placement_copy_keys_total",
+        Counter,
+        "Replica drain/rebalance copy key forwards."
+    ),
 ];
 
 /// Compatibility ceiling (`015`): process-local counters published on scrape.

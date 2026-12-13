@@ -111,6 +111,10 @@ impl Cluster {
         self.nodes.len()
     }
 
+    pub fn is_alive(&self, index: usize) -> bool {
+        self.nodes[index].child.is_some()
+    }
+
     pub fn admin_token(&self) -> &str {
         ADMIN_TOKEN
     }
@@ -363,6 +367,33 @@ impl Admin {
             .collect()
     }
 
+    pub fn learner_ids(&self) -> Vec<String> {
+        self.raft_status()["learners"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Count admitted roster members with `voter: true` vs `false` (029 FR-011).
+    pub fn membership_voter_counts(&self) -> (usize, usize) {
+        let members = self.membership()["members"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut voters = 0usize;
+        let mut learners = 0usize;
+        for member in members {
+            if member["voter"].as_bool() == Some(true) {
+                voters += 1;
+            } else {
+                learners += 1;
+            }
+        }
+        (voters, learners)
+    }
+
     pub fn commit_index(&self) -> u64 {
         self.raft_status()["commit_index"].as_u64().unwrap_or(0)
     }
@@ -413,6 +444,108 @@ impl Admin {
 
     pub fn set_voters(&self, voters: &[String]) -> Value {
         self.op(&serde_json::json!({"op": "set_voters", "voters": voters}))
+    }
+
+    /// `POST /v1/admin` without asserting HTTP 200 (029 replica ops).
+    pub fn try_op(&self, body: &Value) -> Result<Reply, String> {
+        let raw = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        self.try_post("/v1/admin", &raw, ADMIN_TIMEOUT)
+    }
+
+    pub fn replica_drain_status(&self, namespace: &str, container: &str) -> Result<Value, String> {
+        let reply = self.try_op(&serde_json::json!({
+            "op": "replica_drain_status",
+            "namespace": namespace,
+            "container": container,
+        }))?;
+        if reply.status != 200 {
+            return Err(format!("{} {}", reply.status, reply.text()));
+        }
+        Ok(reply.json())
+    }
+
+    pub fn replica_drain(
+        &self,
+        namespace: &str,
+        container: &str,
+        node_id: &str,
+    ) -> Result<Value, String> {
+        let reply = self.try_op(&serde_json::json!({
+            "op": "replica_drain",
+            "namespace": namespace,
+            "container": container,
+            "node_id": node_id,
+        }))?;
+        if reply.status != 200 {
+            return Err(format!("{} {}", reply.status, reply.text()));
+        }
+        Ok(reply.json())
+    }
+
+    pub fn replica_undrain(
+        &self,
+        namespace: &str,
+        container: &str,
+        node_id: &str,
+    ) -> Result<Value, String> {
+        let reply = self.try_op(&serde_json::json!({
+            "op": "replica_undrain",
+            "namespace": namespace,
+            "container": container,
+            "node_id": node_id,
+        }))?;
+        if reply.status != 200 {
+            return Err(format!("{} {}", reply.status, reply.text()));
+        }
+        Ok(reply.json())
+    }
+
+    pub fn replica_set_change(
+        &self,
+        namespace: &str,
+        container: &str,
+        replicas: &[String],
+    ) -> Result<Value, String> {
+        let reply = self.try_op(&serde_json::json!({
+            "op": "replica_set_change",
+            "namespace": namespace,
+            "container": container,
+            "replicas": replicas,
+        }))?;
+        if reply.status != 200 {
+            return Err(format!("{} {}", reply.status, reply.text()));
+        }
+        Ok(reply.json())
+    }
+
+    pub fn replica_rebalance(
+        &self,
+        namespace: &str,
+        container: &str,
+        target: &[String],
+    ) -> Result<Value, String> {
+        let reply = self.try_op(&serde_json::json!({
+            "op": "replica_rebalance",
+            "namespace": namespace,
+            "container": container,
+            "target": target,
+        }))?;
+        if reply.status != 200 {
+            return Err(format!("{} {}", reply.status, reply.text()));
+        }
+        Ok(reply.json())
+    }
+
+    pub fn replica_rebalance_cancel(&self, namespace: &str, container: &str) -> Result<Value, String> {
+        let reply = self.try_op(&serde_json::json!({
+            "op": "replica_rebalance_cancel",
+            "namespace": namespace,
+            "container": container,
+        }))?;
+        if reply.status != 200 {
+            return Err(format!("{} {}", reply.status, reply.text()));
+        }
+        Ok(reply.json())
     }
 
     /// Exchange the file admin token for an HMAC session bearer (`ss1.…`).
@@ -503,7 +636,7 @@ impl Admin {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    fn try_post(&self, path: &str, body: &[u8], timeout: Duration) -> Result<Reply, String> {
+    pub fn try_post(&self, path: &str, body: &[u8], timeout: Duration) -> Result<Reply, String> {
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
              Authorization: Bearer {}\r\n\

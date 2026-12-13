@@ -1,4 +1,5 @@
 pub mod auth;
+mod replica_ops;
 
 use crate::Node;
 use crate::lifecycle::{self, NodeState};
@@ -155,6 +156,38 @@ impl AdminService {
             } => audit_list(node, cursor, limit, namespace).await,
             AdminOp::Drain { node_id } => membership_drain(node, node_id).await,
             AdminOp::Undrain { node_id } => membership_undrain(node, node_id).await,
+            AdminOp::ReplicaSet { namespace, container } => {
+                replica_ops::replica_set(node, namespace, container).await
+            }
+            AdminOp::ReplicaDrainStatus { namespace, container } => {
+                replica_ops::replica_drain_status(node, namespace, container).await
+            }
+            AdminOp::ReplicaDrain {
+                namespace,
+                container,
+                node_id,
+            } => replica_ops::replica_drain(node, namespace, container, node_id).await,
+            AdminOp::ReplicaDrainMember { node_id } => {
+                replica_ops::replica_drain_member(node, node_id).await
+            }
+            AdminOp::ReplicaUndrain {
+                namespace,
+                container,
+                node_id,
+            } => replica_ops::replica_undrain(node, namespace, container, node_id).await,
+            AdminOp::ReplicaSetChange {
+                namespace,
+                container,
+                replicas,
+            } => replica_ops::replica_set_change(node, namespace, container, replicas).await,
+            AdminOp::ReplicaRebalance {
+                namespace,
+                container,
+                target,
+            } => replica_ops::replica_rebalance(node, namespace, container, target).await,
+            AdminOp::ReplicaRebalanceCancel { namespace, container } => {
+                replica_ops::replica_rebalance_cancel(node, namespace, container).await
+            }
         }
     }
 }
@@ -606,14 +639,25 @@ async fn membership_roster(node: &Node) -> Result<serde_json::Value, ErrorBody> 
             details: serde_json::json!({}),
         });
     };
+    let cp_voter: std::collections::BTreeMap<uuid::Uuid, bool> =
+        if let Some(cp) = node.controlplane.read().await.as_ref() {
+            cp.membership_roster()
+                .into_iter()
+                .map(|m| (m.node_id, m.voter))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
     let members: Vec<serde_json::Value> = view
         .members
         .values()
         .map(|m| {
+            let voter = cp_voter.get(&m.node_id).copied().unwrap_or(m.voter);
             serde_json::json!({
                 "node_id": m.node_id,
                 "node_name": m.node_name,
                 "status": m.status,
+                "voter": voter,
             })
         })
         .collect();

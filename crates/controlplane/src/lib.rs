@@ -30,6 +30,7 @@ use crate::raft_net::{InProcessRaftNet, RaftAppend, RaftRpc, RaftVote};
 use crate::raft_store::{RaftBody, RaftLogRecord, RaftStore};
 use crate::read::ReadIndex;
 use crate::restore::RestorePlan;
+use openraft::ServerState;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use parking_lot::Mutex as SyncMutex;
 use spacestorage_clocks::HlcStamp;
@@ -43,9 +44,10 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub use crate::cluster::{
-    ClusterOp, ClusterReplicaRecord, ClusterShardRecord, ClusterState, ClusterTopologyRecord,
-    DriveInventory, MemberRecord, MemberStatus, MemoryInventory, ReplicationGroupMemberRecord,
-    ReplicationGroupRecord,
+    ClusterOp, ClusterReplicaRecord, ClusterShardRecord, ClusterState,
+    ClusterTopologyRecord, ContainerPlacement, ContainerPlan, DrainReplicaPhase,
+    RebalanceReplicaPhase, ReplicaCommitError, DriveInventory, MemberRecord, MemberStatus,
+    MemoryInventory, ReplicationGroupMemberRecord, ReplicationGroupRecord,
 };
 pub use crate::election_metrics::record_election;
 pub use crate::error::{ControlPlaneError as Error, Result as CpResult};
@@ -113,6 +115,9 @@ impl RaftGroup {
     }
 
     pub fn is_leader(&self) -> bool {
+        if self.raft.metrics().borrow_watched().state == ServerState::Leader {
+            return true;
+        }
         self.role == RaftRole::Leader
     }
 
@@ -654,10 +659,71 @@ impl ControlPlane {
         .await
     }
 
+    fn validate_replica_cluster_op(&self, op: &ClusterOp) -> Result<()> {
+        let snapshot = self.cluster_snapshot();
+        match op {
+            ClusterOp::CommitReplicaList {
+                container_id,
+                generation,
+                replicas,
+                ..
+            } => {
+                if let Some(existing) = snapshot.placements.get(container_id) {
+                    if existing.generation == *generation && existing.replicas == *replicas {
+                        return Ok(());
+                    }
+                    if *generation != existing.generation + 1 {
+                        return Err(ControlPlaneError::Msg(
+                            "placement_generation_changed".into(),
+                        ));
+                    }
+                } else if *generation != 1 {
+                    return Err(ControlPlaneError::Msg(
+                        "placement_generation_changed".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Append a cluster op via the leader path, or `client_write` when this node is not leader
+    /// (used for the first `CommitReplicaList` from any coordinator, Principle VI).
+    pub async fn append_cluster_forward(&self, op: ClusterOp) -> Result<u64> {
+        match self.append_cluster(op.clone()).await {
+            Ok(index) => Ok(index),
+            Err(ControlPlaneError::NotLeader { .. }) => {
+                self.validate_replica_cluster_op(&op)?;
+                let hlc = self.next_hlc();
+                let body = RaftBody::Cluster(
+                    serde_json::to_value(&op).map_err(|e| ControlPlaneError::Msg(e.to_string()))?,
+                );
+                let req = RaftAppRequest {
+                    group: GroupId::Cluster,
+                    body,
+                    hlc: hlc.clone(),
+                };
+                let mut g = self.cluster_group.lock().await;
+                let cg = g
+                    .as_mut()
+                    .ok_or_else(|| ControlPlaneError::Msg("cluster group not started".into()))?;
+                let resp = cg
+                    .raft
+                    .client_write(req)
+                    .await
+                    .map_err(|e| ControlPlaneError::Msg(format!("client_write: {e}")))?;
+                Ok(resp.log_id.index())
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub async fn append_cluster(&self, op: ClusterOp) -> Result<u64> {
         if !*self.is_member.lock() {
             return Err(ControlPlaneError::NotMember);
         }
+        self.validate_replica_cluster_op(&op)?;
         {
             let g = self.cluster_group.lock().await;
             let cg = g
@@ -971,14 +1037,24 @@ impl ControlPlane {
                 let cg = g
                     .as_ref()
                     .ok_or_else(|| ControlPlaneError::Msg("cluster group not started".into()))?;
+                let metrics = cg.raft.metrics();
+                let m = metrics.borrow_watched().clone();
+                let role = match m.state {
+                    ServerState::Leader => "Leader",
+                    ServerState::Candidate => "Candidate",
+                    ServerState::Follower => "Follower",
+                    ServerState::Learner => "Learner",
+                    _ => &format!("{:?}", cg.role),
+                };
+                let voter_set = self.apply.lock().cluster.voter_set.clone();
                 Ok(RaftStatusView {
                     group,
-                    term: cg.store.current_term,
+                    term: m.current_term.max(cg.store.current_term),
                     commit_index: cg.store.commit_index,
-                    role: format!("{:?}", cg.role),
-                    leader: cg.leader,
-                    voters: cg.voter_set.voters.iter().copied().collect(),
-                    learners: cg.voter_set.learners.iter().copied().collect(),
+                    role: role.to_string(),
+                    leader: m.current_leader.or(cg.leader),
+                    voters: voter_set.voters.iter().copied().collect(),
+                    learners: voter_set.learners.iter().copied().collect(),
                 })
             }
             GroupId::Namespace(id) => {

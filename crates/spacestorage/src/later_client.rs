@@ -96,6 +96,115 @@ pub fn set_voters(endpoint: &str, voters: Vec<uuid::Uuid>) -> ExitCode {
     admin_client::run_admin_op(endpoint, AdminOp::SetVoters { voters }, Some("json"))
 }
 
+pub fn replica_set(endpoint: &str, namespace: &str, container: &str) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaSet {
+            namespace: namespace.into(),
+            container: container.into(),
+        },
+        Some("json"),
+    )
+}
+
+pub fn replica_drain_status(endpoint: &str, namespace: &str, container: &str) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaDrainStatus {
+            namespace: namespace.into(),
+            container: container.into(),
+        },
+        Some("json"),
+    )
+}
+
+pub fn replica_drain(
+    endpoint: &str,
+    namespace: &str,
+    container: &str,
+    node_id: uuid::Uuid,
+) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaDrain {
+            namespace: namespace.into(),
+            container: container.into(),
+            node_id,
+        },
+        Some("json"),
+    )
+}
+
+pub fn replica_drain_member(endpoint: &str, node_id: uuid::Uuid) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaDrainMember { node_id },
+        Some("json"),
+    )
+}
+
+pub fn replica_undrain(
+    endpoint: &str,
+    namespace: &str,
+    container: &str,
+    node_id: uuid::Uuid,
+) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaUndrain {
+            namespace: namespace.into(),
+            container: container.into(),
+            node_id,
+        },
+        Some("json"),
+    )
+}
+
+pub fn replica_set_change(
+    endpoint: &str,
+    namespace: &str,
+    container: &str,
+    replicas: Vec<uuid::Uuid>,
+) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaSetChange {
+            namespace: namespace.into(),
+            container: container.into(),
+            replicas,
+        },
+        Some("json"),
+    )
+}
+
+pub fn replica_rebalance(
+    endpoint: &str,
+    namespace: &str,
+    container: &str,
+    target: Vec<uuid::Uuid>,
+) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaRebalance {
+            namespace: namespace.into(),
+            container: container.into(),
+            target,
+        },
+        Some("json"),
+    )
+}
+
+pub fn replica_rebalance_cancel(endpoint: &str, namespace: &str, container: &str) -> ExitCode {
+    admin_client::run_admin_op(
+        endpoint,
+        AdminOp::ReplicaRebalanceCancel {
+            namespace: namespace.into(),
+            container: container.into(),
+        },
+        Some("json"),
+    )
+}
+
 pub fn voter_replace(endpoint: &str, group: String, from: uuid::Uuid, to: uuid::Uuid) -> ExitCode {
     admin_client::run_admin_op(
         endpoint,

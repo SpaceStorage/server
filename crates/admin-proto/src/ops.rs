@@ -91,6 +91,40 @@ pub enum AdminOp {
     Drain { node_id: Uuid },
     /// 018: return member to ready (011).
     Undrain { node_id: Uuid },
+    /// 029: committed replica list + plan status for one container.
+    ReplicaSet {
+        namespace: String,
+        container: String,
+    },
+    ReplicaDrainStatus {
+        namespace: String,
+        container: String,
+    },
+    ReplicaDrain {
+        namespace: String,
+        container: String,
+        node_id: Uuid,
+    },
+    ReplicaDrainMember { node_id: Uuid },
+    ReplicaUndrain {
+        namespace: String,
+        container: String,
+        node_id: Uuid,
+    },
+    ReplicaSetChange {
+        namespace: String,
+        container: String,
+        replicas: Vec<Uuid>,
+    },
+    ReplicaRebalance {
+        namespace: String,
+        container: String,
+        target: Vec<Uuid>,
+    },
+    ReplicaRebalanceCancel {
+        namespace: String,
+        container: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

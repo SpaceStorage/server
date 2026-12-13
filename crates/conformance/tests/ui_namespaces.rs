@@ -1,7 +1,11 @@
 //! UI namespaces lifecycle (018 T041 / quickstart §6).
 
 use spacestorage_admin_proto::AdminOp;
-use spacestorage_conformance::{admin_tcp_json, boot_one_node, boot_tenancy_one_node, LAB_ADMIN_TOKEN};
+use spacestorage_authz::Verb;
+use spacestorage_conformance::{
+    admin_tcp_json, boot_one_node, boot_tenancy_one_node, seed_namespace_binding,
+    seed_namespace_role, LAB_ADMIN_TOKEN,
+};
 use spacestorage_types::{L3Model, StorageModeChoice};
 use std::time::Duration;
 
@@ -90,6 +94,15 @@ fn ns_names(list: &serde_json::Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn mint_namespace_session_with_principal(
+    node: &std::sync::Arc<spacestorage_node::Node>,
+    principal_id: uuid::Uuid,
+) -> String {
+    let mut store = node.sessions.write().unwrap();
+    let (hex, _) = store.issue(principal_id, "ns-admin", false, 0, Duration::from_secs(3600));
+    format!("ss_session={hex}")
 }
 
 fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
@@ -227,7 +240,10 @@ async fn namespace_admin_foreign_detail_forbidden() {
     .await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_namespace_session(&lab.node, vec!["acme".into()]);
+    seed_namespace_role(&lab.node, "reader", Verb::READ.bits()).await;
+    let principal_id = uuid::Uuid::new_v4();
+    seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
+    let cookie = mint_namespace_session_with_principal(&lab.node, principal_id);
     let (st, _) = http_get(port, &host, &cookie, "/v1/ui/namespaces/otherns").await;
     assert_eq!(st, 403);
     let (st2, list) = http_get(port, &host, &cookie, "/v1/ui/namespaces").await;

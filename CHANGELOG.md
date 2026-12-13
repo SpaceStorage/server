@@ -1,3 +1,12 @@
+## 2026-12-13 — specs/029-replica-drain-rebalance
+
+- Per-container committed replica list on `GroupId::Cluster` (not the full admitted roster); `placement_generation_changed` on generation pin mismatch; `propose_replica_set_removal` beside unchanged `propose_replica_set_change` / `028` predicates.
+- Replica drain then remove: leader copy worker inventories and forwards stored `op_id`/HLC frames; undrained drop still `replica_drain_required`; one plan per container (`placement_plan_conflict` on a second operator start).
+- Rebalance as a one-for-one RF swap (`{A,B,C}`→`{A,B,D}`): copy onto enterer, temporary supersets, in-plan retire, `CommitRemoval`; `RaftGroup::is_leader` follows openraft metrics so a survivor resumes after leader `SIGKILL`.
+- Five-process proof: learners until `SetVoters`, live joint 3→5, `SIGKILL` during grow, interleaved `QUORUM` reads; admin/CLI ops; `spacestorage_placement_copy_keys_total`.
+- Convergence Phases 7–8: pin excludes learners/retired hosts; copy passes require durable acks; scrub uses the quorum winner frame (`ReadReport.winner_frame`), not local `stored_version`.
+- Gates: `cargo test -p spacestoraged --test operational_cluster_drain` (4), `--test operational_cluster_five` (7), `--test operational_cluster_raft` / `operational_cluster_data`; `028` membership/placement unit predicates; `cargo test -p spacestorage-conformance`. Speckit cycle clean (T001–T048, 0 open).
+
 ## 2026-12-12 — specs/028-operational-cluster
 
 - Three-process proof of an N-node cluster: Raft metadata over `PeerNetwork` with odd-sized `SetVoters`, admit≠voter, openraft log reload after `SIGKILL`.

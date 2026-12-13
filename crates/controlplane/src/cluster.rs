@@ -41,7 +41,7 @@ use spacestorage_placement::{DescribeSnapshot, PlacementEvent, apply_placement_e
 use spacestorage_query::distributed::{DdlTaskStatus, DistributedDdlTaskView, ReplicatedPart};
 use spacestorage_tenancy::roles::{Role, RoleBinding};
 use spacestorage_tenancy::{NamespaceRecord, TenancyOp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,6 +59,60 @@ pub struct MemberRecord {
     pub node_name: String,
     pub status: MemberStatus,
     pub labels: BTreeMap<String, String>,
+}
+
+/// Committed replica pin for one catalog container (`029`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContainerPlacement {
+    pub container_id: Uuid,
+    pub namespace: String,
+    pub container: String,
+    pub quorum_domain: String,
+    pub replication_factor: u32,
+    pub generation: u64,
+    pub replicas: BTreeSet<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainReplicaPhase {
+    Copying,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RebalanceReplicaPhase {
+    Copying,
+    Joined,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContainerPlan {
+    Drain {
+        member_id: Uuid,
+        replica_phase: DrainReplicaPhase,
+        keys_total: u64,
+        keys_copied: u64,
+    },
+    Rebalance {
+        target: BTreeSet<Uuid>,
+        replica_phase: RebalanceReplicaPhase,
+        #[serde(default)]
+        leaver: Option<Uuid>,
+        keys_total: u64,
+        keys_copied: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplicaCommitError {
+    PlacementPlanConflict,
+    PlacementGenerationChanged,
+    NoPlacement,
+    InvalidTransition,
+    RemovalRefused,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,12 +258,29 @@ pub struct ClusterState {
     /// losing per-shard outcomes.
     #[serde(default)]
     pub distributed_ddl: BTreeMap<Uuid, DistributedDdlTaskView>,
+    /// Per-container committed replica lists (`029`).
+    #[serde(default)]
+    pub placements: BTreeMap<Uuid, ContainerPlacement>,
+    /// At most one active drain/rebalance plan per container (`029`).
+    #[serde(default)]
+    pub plans: BTreeMap<Uuid, ContainerPlan>,
     pub voter_set: VoterSet,
     pub exclusive_data: bool,
     pub hlc: HlcStamp,
 }
 
 impl ClusterState {
+    /// Non-voters admitted in the cluster log are Raft learners in admin views.
+    fn sync_learners_with_members(&mut self) {
+        self.voter_set.learners = self
+            .members
+            .keys()
+            .filter(|id| !self.voter_set.voters.contains(id))
+            .copied()
+            .collect();
+        let _ = self.voter_set.validate();
+    }
+
     pub fn bootstrap(
         cluster_uuid: Uuid,
         cluster_name: impl Into<String>,
@@ -248,6 +319,8 @@ impl ClusterState {
             cluster_topologies: BTreeMap::new(),
             replication_groups: BTreeMap::new(),
             distributed_ddl: BTreeMap::new(),
+            placements: BTreeMap::new(),
+            plans: BTreeMap::new(),
             voter_set,
             exclusive_data: false,
             hlc: HlcStamp {
@@ -263,6 +336,81 @@ impl ClusterState {
         let mut ids: Vec<Uuid> = self.members.keys().copied().collect();
         ids.sort();
         ids
+    }
+
+    /// Sorted eligible durable `Ready` members in one quorum domain (`029`).
+    pub fn eligible_durable_members(&self, quorum_domain: &str) -> Vec<Uuid> {
+        let reserved = self.replicas_reserved_by_plans();
+        let mut eligible: Vec<Uuid> = self
+            .members
+            .iter()
+            .filter_map(|(id, m)| {
+                if reserved.contains(id) {
+                    return None;
+                }
+                if !matches!(m.status, MemberStatus::Ready) {
+                    return None;
+                }
+                let domain = m
+                    .labels
+                    .get("quorum_domain")
+                    .map(|s| s.as_str())
+                    .unwrap_or("default");
+                if domain != quorum_domain {
+                    return None;
+                }
+                if m
+                    .labels
+                    .get("storage_mode")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("memory"))
+                {
+                    return None;
+                }
+                Some((*id, m.node_id))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        eligible.sort_by_key(|id| self.members.get(id).map(|m| m.node_id).unwrap_or(*id));
+        eligible
+    }
+
+    /// Initial RF and replica ids for a first `CommitReplicaList` (`029`).
+    pub fn initial_replica_list(
+        &self,
+        quorum_domain: &str,
+    ) -> Result<(u32, BTreeSet<Uuid>), &'static str> {
+        let eligible = self.eligible_durable_members(quorum_domain);
+        let n = eligible.len();
+        let rf = if n >= 3 {
+            3
+        } else if n == 1 {
+            1
+        } else {
+            return Err("PlacementUnsatisfiable");
+        };
+        let replicas: BTreeSet<Uuid> = eligible.into_iter().take(rf as usize).collect();
+        Ok((rf, replicas))
+    }
+
+    /// Members blocked from other containers' pins while draining (`029` FR-003).
+    pub fn replicas_reserved_by_plans(&self) -> BTreeSet<Uuid> {
+        let mut reserved = BTreeSet::new();
+        for plan in self.plans.values() {
+            match plan {
+                ContainerPlan::Drain { member_id, .. } => {
+                    reserved.insert(*member_id);
+                }
+                ContainerPlan::Rebalance { target, replica_phase, .. } => {
+                    if matches!(
+                        replica_phase,
+                        RebalanceReplicaPhase::Copying | RebalanceReplicaPhase::Joined
+                    ) {
+                        reserved.extend(target.iter().copied());
+                    }
+                }
+            }
+        }
+        reserved
     }
 }
 
@@ -392,6 +540,41 @@ pub enum ClusterOp {
         #[serde(default)]
         query_duration_ms: u64,
     },
+    /// Commit or bump the container replica list (`029`).
+    CommitReplicaList {
+        container_id: Uuid,
+        namespace: String,
+        container: String,
+        quorum_domain: String,
+        replication_factor: u32,
+        generation: u64,
+        replicas: BTreeSet<Uuid>,
+    },
+    UpsertPlan {
+        container_id: Uuid,
+        plan: ContainerPlan,
+    },
+    ClearPlan {
+        container_id: Uuid,
+    },
+    CommitRemoval {
+        container_id: Uuid,
+        generation: u64,
+        proposed: BTreeSet<Uuid>,
+        /// When true, rebalance in-plan retire (phase `joined`, scan finished).
+        #[serde(default)]
+        rebalance_retire: bool,
+    },
+}
+
+fn is_replica_commit_op(op: &ClusterOp) -> bool {
+    matches!(
+        op,
+        ClusterOp::CommitReplicaList { .. }
+            | ClusterOp::UpsertPlan { .. }
+            | ClusterOp::ClearPlan { .. }
+            | ClusterOp::CommitRemoval { .. }
+    )
 }
 
 fn json_record_id(v: &serde_json::Value) -> Option<Uuid> {
@@ -402,10 +585,209 @@ fn json_record_id(v: &serde_json::Value) -> Option<Uuid> {
 }
 
 impl ClusterState {
+    /// Apply with replica-commit validation surfaced (unit tests).
+    pub fn try_apply(&mut self, op: ClusterOp, hlc: HlcStamp) -> Result<(), ReplicaCommitError> {
+        if is_replica_commit_op(&op) {
+            self.apply_replica_commit(&op)?;
+            self.hlc = hlc;
+            return Ok(());
+        }
+        self.apply(op, hlc);
+        Ok(())
+    }
+
+    fn apply_replica_commit(&mut self, op: &ClusterOp) -> Result<(), ReplicaCommitError> {
+        match op {
+            ClusterOp::CommitReplicaList {
+                container_id,
+                namespace,
+                container,
+                quorum_domain,
+                replication_factor,
+                generation,
+                replicas,
+            } => {
+                if let Some(existing) = self.placements.get(container_id) {
+                    if existing.generation == *generation && existing.replicas == *replicas {
+                        return Ok(());
+                    }
+                    if *generation != existing.generation + 1 {
+                        return Err(ReplicaCommitError::PlacementGenerationChanged);
+                    }
+                } else if *generation != 1 {
+                    return Err(ReplicaCommitError::PlacementGenerationChanged);
+                }
+                self.placements.insert(
+                    *container_id,
+                    ContainerPlacement {
+                        container_id: *container_id,
+                        namespace: namespace.clone(),
+                        container: container.clone(),
+                        quorum_domain: quorum_domain.clone(),
+                        replication_factor: *replication_factor,
+                        generation: *generation,
+                        replicas: replicas.clone(),
+                    },
+                );
+                Ok(())
+            }
+            ClusterOp::UpsertPlan { container_id, plan } => {
+                let placement = self
+                    .placements
+                    .get(container_id)
+                    .ok_or(ReplicaCommitError::NoPlacement)?;
+                if let Some(existing) = self.plans.get(container_id) {
+                    let same_kind = match (existing, plan) {
+                        (ContainerPlan::Drain { .. }, ContainerPlan::Drain { .. }) => true,
+                        (ContainerPlan::Rebalance { .. }, ContainerPlan::Rebalance { .. }) => true,
+                        _ => false,
+                    };
+                    if !same_kind {
+                        return Err(ReplicaCommitError::PlacementPlanConflict);
+                    }
+                    match (existing, plan) {
+                        (
+                            ContainerPlan::Drain {
+                                replica_phase: DrainReplicaPhase::Copying,
+                                ..
+                            },
+                            ContainerPlan::Drain {
+                                replica_phase: DrainReplicaPhase::Complete,
+                                keys_total,
+                                keys_copied,
+                                member_id,
+                                ..
+                            },
+                        ) => {
+                            self.plans.insert(
+                                *container_id,
+                                ContainerPlan::Drain {
+                                    member_id: *member_id,
+                                    replica_phase: DrainReplicaPhase::Complete,
+                                    keys_total: *keys_total,
+                                    keys_copied: *keys_copied,
+                                },
+                            );
+                            Ok(())
+                        }
+                        (
+                            ContainerPlan::Rebalance {
+                                target: old_target,
+                                replica_phase: RebalanceReplicaPhase::Copying,
+                                leaver: old_leaver,
+                                ..
+                            },
+                            ContainerPlan::Rebalance {
+                                target,
+                                replica_phase: RebalanceReplicaPhase::Joined,
+                                leaver,
+                                keys_total,
+                                keys_copied,
+                            },
+                        ) if target == old_target => {
+                            let mut superset = placement.replicas.clone();
+                            superset.extend(target.iter().copied());
+                            let generation = placement.generation + 1;
+                            self.placements.insert(
+                                *container_id,
+                                ContainerPlacement {
+                                    generation,
+                                    replicas: superset,
+                                    ..placement.clone()
+                                },
+                            );
+                            self.plans.insert(
+                                *container_id,
+                                ContainerPlan::Rebalance {
+                                    target: target.clone(),
+                                    replica_phase: RebalanceReplicaPhase::Joined,
+                                    leaver: leaver.or(*old_leaver),
+                                    keys_total: *keys_total,
+                                    keys_copied: *keys_copied,
+                                },
+                            );
+                            Ok(())
+                        }
+                        _ if std::mem::discriminant(existing) == std::mem::discriminant(plan) => {
+                            self.plans.insert(*container_id, plan.clone());
+                            Ok(())
+                        }
+                        _ => Err(ReplicaCommitError::InvalidTransition),
+                    }
+                } else {
+                    // Fresh plan insert (operator start validated before append).
+                    self.plans.insert(*container_id, plan.clone());
+                    Ok(())
+                }
+            }
+            ClusterOp::ClearPlan { container_id } => {
+                self.plans.remove(container_id);
+                Ok(())
+            }
+            ClusterOp::CommitRemoval {
+                container_id,
+                generation,
+                proposed,
+                rebalance_retire,
+            } => {
+                let placement = self
+                    .placements
+                    .get(container_id)
+                    .ok_or(ReplicaCommitError::NoPlacement)?;
+                if *generation != placement.generation + 1 {
+                    return Err(ReplicaCommitError::PlacementGenerationChanged);
+                }
+                let completed: BTreeSet<Uuid> = match self.plans.get(container_id) {
+                    Some(ContainerPlan::Drain {
+                        member_id,
+                        replica_phase: DrainReplicaPhase::Complete,
+                        ..
+                    }) => BTreeSet::from([*member_id]),
+                    Some(ContainerPlan::Rebalance {
+                        target,
+                        replica_phase: RebalanceReplicaPhase::Joined,
+                        leaver: Some(leaver),
+                        ..
+                    }) if *rebalance_retire => {
+                        if proposed != target {
+                            return Err(ReplicaCommitError::RemovalRefused);
+                        }
+                        BTreeSet::from([*leaver])
+                    }
+                    Some(_) if *rebalance_retire => {
+                        return Err(ReplicaCommitError::RemovalRefused);
+                    }
+                    _ => BTreeSet::new(),
+                };
+                use spacestorage_placement::propose_replica_set_removal;
+                if propose_replica_set_removal(&placement.replicas, proposed, &completed).is_err() {
+                    return Err(ReplicaCommitError::RemovalRefused);
+                }
+                self.placements.insert(
+                    *container_id,
+                    ContainerPlacement {
+                        generation: *generation,
+                        replicas: proposed.clone(),
+                        ..placement.clone()
+                    },
+                );
+                self.plans.remove(container_id);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn apply(&mut self, op: ClusterOp, hlc: HlcStamp) {
+        if is_replica_commit_op(&op) {
+            let _ = self.apply_replica_commit(&op);
+            self.hlc = hlc;
+            return;
+        }
         match op {
             ClusterOp::AdmitMember { record } => {
                 self.members.insert(record.node_id, record);
+                self.sync_learners_with_members();
             }
             ClusterOp::CreateNamespace { id, name } => {
                 self.namespaces.insert(
@@ -558,6 +940,10 @@ impl ClusterState {
                     }
                 }
             }
+            ClusterOp::CommitReplicaList { .. }
+            | ClusterOp::UpsertPlan { .. }
+            | ClusterOp::ClearPlan { .. }
+            | ClusterOp::CommitRemoval { .. } => {}
         }
         self.hlc = hlc;
     }
@@ -695,5 +1081,219 @@ mod tests {
         assert!(st.compositions.contains_key(&comp_id));
         st.apply(ClusterOp::ReleaseLegalHold { id: hold_id }, hlc);
         assert!(!st.legal_holds.contains_key(&hold_id));
+    }
+
+    fn test_hlc(self_id: Uuid) -> HlcStamp {
+        HlcStamp {
+            domain_id: "cluster".into(),
+            physical_micros: 1,
+            logical: 0,
+            node_id: self_id,
+        }
+    }
+
+    fn seed_placement(st: &mut ClusterState, cid: Uuid) {
+        let a = Uuid::from_u128(10);
+        let b = Uuid::from_u128(11);
+        let c = Uuid::from_u128(12);
+        let mut replicas = BTreeSet::new();
+        replicas.insert(a);
+        replicas.insert(b);
+        replicas.insert(c);
+        st.placements.insert(
+            cid,
+            ContainerPlacement {
+                container_id: cid,
+                namespace: "demo".into(),
+                container: "redis".into(),
+                quorum_domain: "default".into(),
+                replication_factor: 3,
+                generation: 1,
+                replicas,
+            },
+        );
+    }
+
+    #[test]
+    fn upsert_plan_rejects_cross_kind_conflict() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(42);
+        seed_placement(&mut st, cid);
+        let hlc = test_hlc(self_id);
+        st.try_apply(
+            ClusterOp::UpsertPlan {
+                container_id: cid,
+                plan: ContainerPlan::Drain {
+                    member_id: Uuid::from_u128(10),
+                    replica_phase: DrainReplicaPhase::Copying,
+                    keys_total: 0,
+                    keys_copied: 0,
+                },
+            },
+            hlc.clone(),
+        )
+        .unwrap();
+        let err = st
+            .try_apply(
+                ClusterOp::UpsertPlan {
+                    container_id: cid,
+                    plan: ContainerPlan::Rebalance {
+                        target: BTreeSet::new(),
+                        replica_phase: RebalanceReplicaPhase::Copying,
+                        leaver: None,
+                        keys_total: 0,
+                        keys_copied: 0,
+                    },
+                },
+                hlc,
+            )
+            .unwrap_err();
+        assert_eq!(err, ReplicaCommitError::PlacementPlanConflict);
+    }
+
+    #[test]
+    fn upsert_plan_drain_copying_to_complete() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(42);
+        seed_placement(&mut st, cid);
+        let member = Uuid::from_u128(10);
+        let hlc = test_hlc(self_id);
+        st.try_apply(
+            ClusterOp::UpsertPlan {
+                container_id: cid,
+                plan: ContainerPlan::Drain {
+                    member_id: member,
+                    replica_phase: DrainReplicaPhase::Copying,
+                    keys_total: 5,
+                    keys_copied: 0,
+                },
+            },
+            hlc.clone(),
+        )
+        .unwrap();
+        st.try_apply(
+            ClusterOp::UpsertPlan {
+                container_id: cid,
+                plan: ContainerPlan::Drain {
+                    member_id: member,
+                    replica_phase: DrainReplicaPhase::Complete,
+                    keys_total: 5,
+                    keys_copied: 5,
+                },
+            },
+            hlc,
+        )
+        .unwrap();
+        match st.plans.get(&cid) {
+            Some(ContainerPlan::Drain {
+                replica_phase: DrainReplicaPhase::Complete,
+                keys_copied: 5,
+                ..
+            }) => {}
+            other => panic!("expected complete drain plan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upsert_plan_rebalance_copying_to_joined_commits_superset() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(42);
+        seed_placement(&mut st, cid);
+        let d = Uuid::from_u128(13);
+        let mut target = st.placements.get(&cid).unwrap().replicas.clone();
+        target.remove(&Uuid::from_u128(12));
+        target.insert(d);
+        let hlc = test_hlc(self_id);
+        st.try_apply(
+            ClusterOp::UpsertPlan {
+                container_id: cid,
+                plan: ContainerPlan::Rebalance {
+                    target: target.clone(),
+                    replica_phase: RebalanceReplicaPhase::Copying,
+                    leaver: Some(Uuid::from_u128(12)),
+                    keys_total: 1,
+                    keys_copied: 0,
+                },
+            },
+            hlc.clone(),
+        )
+        .unwrap();
+        st.try_apply(
+            ClusterOp::UpsertPlan {
+                container_id: cid,
+                plan: ContainerPlan::Rebalance {
+                    target: target.clone(),
+                    replica_phase: RebalanceReplicaPhase::Joined,
+                    leaver: Some(Uuid::from_u128(12)),
+                    keys_total: 1,
+                    keys_copied: 1,
+                },
+            },
+            hlc,
+        )
+        .unwrap();
+        let placement = st.placements.get(&cid).unwrap();
+        assert_eq!(placement.generation, 2);
+        assert!(placement.replicas.contains(&d));
+        assert_eq!(placement.replicas.len(), 4);
+    }
+
+    #[test]
+    fn commit_removal_rebalance_retire_clears_plan() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(42);
+        seed_placement(&mut st, cid);
+        let leaver = Uuid::from_u128(12);
+        let d = Uuid::from_u128(13);
+        let mut target = st.placements.get(&cid).unwrap().replicas.clone();
+        target.remove(&leaver);
+        target.insert(d);
+        let hlc = test_hlc(self_id);
+        st.try_apply(
+            ClusterOp::UpsertPlan {
+                container_id: cid,
+                plan: ContainerPlan::Rebalance {
+                    target: target.clone(),
+                    replica_phase: RebalanceReplicaPhase::Copying,
+                    leaver: Some(leaver),
+                    keys_total: 0,
+                    keys_copied: 0,
+                },
+            },
+            hlc.clone(),
+        )
+        .unwrap();
+        st.try_apply(
+            ClusterOp::UpsertPlan {
+                container_id: cid,
+                plan: ContainerPlan::Rebalance {
+                    target: target.clone(),
+                    replica_phase: RebalanceReplicaPhase::Joined,
+                    leaver: Some(leaver),
+                    keys_total: 1,
+                    keys_copied: 1,
+                },
+            },
+            hlc.clone(),
+        )
+        .unwrap();
+        st.try_apply(
+            ClusterOp::CommitRemoval {
+                container_id: cid,
+                generation: 3,
+                proposed: target.clone(),
+                rebalance_retire: true,
+            },
+            hlc,
+        )
+        .unwrap();
+        let placement = st.placements.get(&cid).unwrap();
+        assert_eq!(placement.generation, 3);
+        assert_eq!(placement.replicas, target);
+        assert!(!st.plans.contains_key(&cid));
     }
 }

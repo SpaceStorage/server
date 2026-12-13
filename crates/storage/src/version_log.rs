@@ -91,9 +91,22 @@ impl VersionLog {
         self.index.get(&(container, key.to_vec()))
     }
 
+    /// Clone every row for one container and release any lock before callers dial (`029`).
+    pub fn inventory_for_container(&self, container_id: Uuid) -> Vec<StoredVersion> {
+        self.index
+            .iter()
+            .filter_map(|((cid, _), row)| (*cid == container_id).then(|| row.clone()))
+            .collect()
+    }
+
     pub fn insert_memory(&mut self, version: StoredVersion) {
         self.index
             .insert((version.container_id, version.key.clone()), version);
+    }
+
+    /// Drop one local index row (retired-replica scrub; no replicated delete).
+    pub fn remove_key(&mut self, container: Uuid, key: &[u8]) -> bool {
+        self.index.remove(&(container, key.to_vec())).is_some()
     }
 
     /// Append one JSON line and `sync_all` on the calling (blocking) thread.

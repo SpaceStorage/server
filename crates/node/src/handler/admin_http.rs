@@ -227,6 +227,14 @@ fn admin_op_requires_cluster_admin(op: &AdminOp) -> bool {
             | AdminOp::Membership
             | AdminOp::Drain { .. }
             | AdminOp::Undrain { .. }
+            | AdminOp::ReplicaSet { .. }
+            | AdminOp::ReplicaDrainStatus { .. }
+            | AdminOp::ReplicaDrain { .. }
+            | AdminOp::ReplicaDrainMember { .. }
+            | AdminOp::ReplicaUndrain { .. }
+            | AdminOp::ReplicaSetChange { .. }
+            | AdminOp::ReplicaRebalance { .. }
+            | AdminOp::ReplicaRebalanceCancel { .. }
     )
 }
 
@@ -375,7 +383,23 @@ async fn admin_op(
     }
     match AdminService::execute(&node, op).await {
         Ok(value) => with_ui_json_for_grant(&node, Some(&grant), Json(value).into_response()),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(error)).into_response(),
+        Err(error) => (
+            admin_error_status(&error),
+            Json(error),
+        )
+            .into_response(),
+    }
+}
+
+fn admin_error_status(error: &ErrorBody) -> StatusCode {
+    match error.code.as_str() {
+        "not_found" => StatusCode::NOT_FOUND,
+        "replica_drain_required" | "placement_plan_conflict" | "replica_undrain_refused" => {
+            StatusCode::CONFLICT
+        }
+        "catalog_replicate_failed" | "NotLeader" => StatusCode::SERVICE_UNAVAILABLE,
+        "PlacementUnsatisfiable" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::BAD_REQUEST,
     }
 }
 

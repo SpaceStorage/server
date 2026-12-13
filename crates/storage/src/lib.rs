@@ -353,6 +353,24 @@ impl StorageEngine {
             .cloned()
     }
 
+    pub fn inventory_for_container(&self, container_id: uuid::Uuid) -> Vec<StoredVersion> {
+        self.versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inventory_for_container(container_id)
+    }
+
+    /// Remove a local version row when quorum shows the same or newer data elsewhere.
+    pub fn drop_local_version_if_present(&self, container_id: uuid::Uuid, key: &[u8]) {
+        self.versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_key(container_id, key);
+        if let Ok(mut content) = self.content.try_write() {
+            content.delete(container_id, key);
+        }
+    }
+
     /// Greatest HLC in `domain`, raised to the max WAL stamp when that is newer.
     pub fn hlc_floor(&self, domain: &str) -> Option<HlcFloor> {
         let log = self.versions.lock().unwrap_or_else(|e| e.into_inner());

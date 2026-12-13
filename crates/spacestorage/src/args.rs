@@ -207,6 +207,102 @@ pub enum Command {
         #[arg(long, default_value = "json")]
         output: String,
     },
+    /// Committed replica list + plan for one container (029).
+    #[command(name = "replica-set")]
+    ReplicaSet {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Start replica drain for one member on a container (029).
+    #[command(name = "replica-drain")]
+    ReplicaDrain {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long = "node-id")]
+        node_id: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Drain all replicas on a host across containers (029).
+    #[command(name = "replica-drain-member")]
+    ReplicaDrainMember {
+        #[arg(long = "node-id")]
+        node_id: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Cancel replica drain when member is still in the list (029).
+    #[command(name = "replica-undrain")]
+    ReplicaUndrain {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long = "node-id")]
+        node_id: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Replica list + plan status (029).
+    #[command(name = "replica-drain-status")]
+    ReplicaDrainStatus {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Superset or drop replica set (029).
+    #[command(name = "replica-set-change")]
+    ReplicaSetChange {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long, value_delimiter = ',')]
+        replicas: Vec<String>,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Rebalance onto an explicit target replica set (029).
+    #[command(name = "rebalance")]
+    Rebalance {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long, value_delimiter = ',')]
+        target: Vec<String>,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Cancel an active rebalance plan (029).
+    #[command(name = "rebalance-cancel")]
+    RebalanceCancel {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
+    /// Alias for replica-drain-status during rebalance (029).
+    #[command(name = "rebalance-status")]
+    RebalanceStatus {
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        container: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        endpoint: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]

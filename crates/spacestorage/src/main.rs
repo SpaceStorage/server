@@ -362,6 +362,81 @@ fn main() -> ExitCode {
             spacestorage_admin_proto::AdminOp::Membership,
             Some(&output),
         ),
+        args::Command::ReplicaSet {
+            endpoint,
+            namespace,
+            container,
+        } => later_client::replica_set(&endpoint, &namespace, &container),
+        args::Command::ReplicaDrain {
+            endpoint,
+            namespace,
+            container,
+            node_id,
+        } => {
+            let node_id = match parse_uuid("node-id", &node_id) {
+                Ok(id) => id,
+                Err(code) => return code,
+            };
+            later_client::replica_drain(&endpoint, &namespace, &container, node_id)
+        }
+        args::Command::ReplicaDrainMember { endpoint, node_id } => {
+            let node_id = match parse_uuid("node-id", &node_id) {
+                Ok(id) => id,
+                Err(code) => return code,
+            };
+            later_client::replica_drain_member(&endpoint, node_id)
+        }
+        args::Command::ReplicaUndrain {
+            endpoint,
+            namespace,
+            container,
+            node_id,
+        } => {
+            let node_id = match parse_uuid("node-id", &node_id) {
+                Ok(id) => id,
+                Err(code) => return code,
+            };
+            later_client::replica_undrain(&endpoint, &namespace, &container, node_id)
+        }
+        args::Command::ReplicaDrainStatus {
+            endpoint,
+            namespace,
+            container,
+        } => later_client::replica_drain_status(&endpoint, &namespace, &container),
+        args::Command::ReplicaSetChange {
+            endpoint,
+            namespace,
+            container,
+            replicas,
+        } => {
+            let replicas = match parse_uuids("replicas", &replicas) {
+                Ok(ids) => ids,
+                Err(code) => return code,
+            };
+            later_client::replica_set_change(&endpoint, &namespace, &container, replicas)
+        }
+        args::Command::Rebalance {
+            endpoint,
+            namespace,
+            container,
+            target,
+        } => {
+            let target = match parse_uuids("target", &target) {
+                Ok(ids) => ids,
+                Err(code) => return code,
+            };
+            later_client::replica_rebalance(&endpoint, &namespace, &container, target)
+        }
+        args::Command::RebalanceCancel {
+            endpoint,
+            namespace,
+            container,
+        } => later_client::replica_rebalance_cancel(&endpoint, &namespace, &container),
+        args::Command::RebalanceStatus {
+            endpoint,
+            namespace,
+            container,
+        } => later_client::replica_drain_status(&endpoint, &namespace, &container),
     }
 }
 
