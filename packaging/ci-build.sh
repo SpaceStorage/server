@@ -10,8 +10,13 @@ DISTRO="${DISTRO:?set DISTRO, e.g. ubuntu-24.04}"
 PKG_FORMAT="${PKG_FORMAT:?set PKG_FORMAT to deb or rpm}"
 NFPM_VERSION="${NFPM_VERSION:-2.49.2}"
 CARGO_HOME="${CARGO_HOME:-$root/.cargo-home}"
-export CARGO_HOME CARGO_TERM_COLOR=always CARGO_INCREMENTAL=0
-mkdir -p "$CARGO_HOME" dist
+# Keep toolchains next to cargo. rustup defaults RUSTUP_HOME to ~/.rustup,
+# which is outside the bind mount / cache and then the cargo proxy falls back
+# to the distro compiler (CentOS Stream 10 AppStream is rustc 1.87).
+RUSTUP_HOME="${RUSTUP_HOME:-$CARGO_HOME/rustup}"
+export CARGO_HOME RUSTUP_HOME CARGO_TERM_COLOR=always CARGO_INCREMENTAL=0
+export PATH="$CARGO_HOME/bin:$PATH"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME" dist
 
 install_build_deps() {
   if command -v apt-get >/dev/null 2>&1; then
@@ -34,13 +39,25 @@ install_build_deps() {
 }
 
 install_rustup() {
-  if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+  if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --profile minimal --default-toolchain stable
+      | sh -s -- -y --profile minimal --default-toolchain none
   fi
   # shellcheck disable=SC1091
   . "$CARGO_HOME/env"
+  rustup toolchain install stable --profile minimal
+  rustup default stable
   rustup show
+  local ver
+  ver="$(rustc --version | awk '{print $2}')"
+  case "$ver" in
+    1.8[8-9].*|1.9*|1.[1-9][0-9]*|[2-9].*) ;;
+    *)
+      echo "rustc $ver is too old (need >= 1.88); PATH=$(command -v rustc)" >&2
+      rustc --version --verbose >&2
+      exit 1
+      ;;
+  esac
 }
 
 install_nfpm() {

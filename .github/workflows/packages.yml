@@ -76,6 +76,7 @@ jobs:
             -e GITHUB_REF="${EFFECTIVE_REF}" \
             -e GITHUB_SHA="${{ github.sha }}" \
             -e CARGO_HOME=/src/.cargo-home \
+            -e RUSTUP_HOME=/src/.cargo-home/rustup \
             -v "$PWD:/src" \
             -w /src \
             "${{ matrix.image }}" \
