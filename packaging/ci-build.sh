@@ -21,9 +21,12 @@ install_build_deps() {
       ca-certificates curl git build-essential pkg-config \
       libssl-dev xz-utils
   elif command -v dnf >/dev/null 2>&1; then
-    dnf -y install 'dnf-command(config-manager)' || true
-    dnf -y install gcc gcc-c++ make git curl ca-certificates pkgconf-pkg-config \
+    # Stream images ship curl-minimal, which conflicts with the full curl RPM.
+    dnf -y install gcc gcc-c++ make git ca-certificates pkgconf-pkg-config \
       openssl-devel tar gzip
+    if ! command -v curl >/dev/null 2>&1; then
+      dnf -y install --allowerasing curl
+    fi
   else
     echo "unsupported package manager" >&2
     exit 1

@@ -1,6 +1,13 @@
 name: packages
 
 on:
+  workflow_call:
+    inputs:
+      tag_name:
+        description: Existing git tag to attach packages to (e.g. v0.2.0)
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
   push:
     tags:
@@ -46,6 +53,8 @@ jobs:
             format: deb
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag_name || github.sha }}
 
       - uses: actions/cache@v4
         with:
@@ -57,12 +66,14 @@ jobs:
             packages-${{ matrix.distro }}-
 
       - name: Build native package
+        env:
+          EFFECTIVE_REF: ${{ inputs.tag_name != '' && format('refs/tags/{0}', inputs.tag_name) || github.ref }}
         run: |
           chmod +x packaging/ci-build.sh packaging/postinstall.sh
           docker run --rm \
             -e DISTRO="${{ matrix.distro }}" \
             -e PKG_FORMAT="${{ matrix.format }}" \
-            -e GITHUB_REF="${{ github.ref }}" \
+            -e GITHUB_REF="${EFFECTIVE_REF}" \
             -e GITHUB_SHA="${{ github.sha }}" \
             -e CARGO_HOME=/src/.cargo-home \
             -v "$PWD:/src" \
@@ -78,7 +89,9 @@ jobs:
           retention-days: 14
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      inputs.tag_name != '' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     needs: package
     runs-on: ubuntu-latest
     permissions:
@@ -91,6 +104,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
           files: dist/*
-          generate_release_notes: true
+          generate_release_notes: ${{ inputs.tag_name == '' }}
           fail_on_unmatched_files: true

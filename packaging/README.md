@@ -23,6 +23,18 @@ docker run --rm -e DISTRO=ubuntu-24.04 -e PKG_FORMAT=deb \
 
 The unit `spacestoraged.service` is installed but not enabled. Create `/etc/spacestorage/master.key`, `admin.token`, and `join.secret` before `systemctl enable --now spacestoraged`.
 
+## Automatic GitHub Release
+
+`.github/workflows/release-please.yml` runs on every push to `main`. It uses [Release Please](https://github.com/googleapis/release-please) and conventional commits (`feat:`, `fix:`, `feat!:`) since the last tag:
+
+1. Opens or updates a **Release PR** (changelog in `docs/releases.md`, version bump in `Cargo.toml`). Speckit `CHANGELOG.md` is left alone.
+2. When you merge that PR, it creates tag `vX.Y.Z` and a GitHub Release whose notes are those commits.
+3. The same workflow then calls `packages.yml` and uploads the `.deb` / `.rpm` files onto that release.
+
+`GITHUB_TOKEN` cannot start a second workflow from a tag it just pushed, so packages are invoked with `workflow_call` instead of waiting for `push: tags`.
+
+A manual `git tag -a vX.Y.Z && git push origin vX.Y.Z` still builds packages and opens a release with GitHub’s generated notes.
+
 ## Where to publish
 
 **Do this first: GitHub Releases.** A tag `v*` already uploads every `.deb` / `.rpm` from CI. That is the canonical download for a GitHub-hosted OSS repo, needs no extra account, and matches Apache/MIT source distribution.
