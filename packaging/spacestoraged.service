@@ -1,0 +1,22 @@
+[Unit]
+Description=SpaceStorage node daemon
+Documentation=https://github.com/SpaceStorage/server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spacestorage
+Group=spacestorage
+ExecStart=/usr/bin/spacestoraged --config /etc/spacestorage/node.conf
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+NoNewPrivileges=true
+WorkingDirectory=/var/lib/spacestorage
+
+# Do not enable this unit until /etc/spacestorage/master.key,
+# /etc/spacestorage/admin.token, and /etc/spacestorage/join.secret exist.
+
+[Install]
+WantedBy=multi-user.target

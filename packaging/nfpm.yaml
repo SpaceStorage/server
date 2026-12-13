@@ -1,0 +1,44 @@
+name: spacestorage
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+release: ${PKG_RELEASE}
+section: database
+priority: optional
+maintainer: SpaceStorage maintainers <noreply@users.noreply.github.com>
+description: |-
+  SpaceStorage node daemon and operator CLI.
+  Provides spacestoraged and the spacestorage CLI. The packaged unit does
+  not start until cluster secrets exist under /etc/spacestorage.
+vendor: SpaceStorage
+homepage: https://github.com/SpaceStorage/server
+license: MIT
+contents:
+  - src: target/release/spacestoraged
+    dst: /usr/bin/spacestoraged
+    file_info:
+      mode: 0755
+  - src: target/release/spacestorage
+    dst: /usr/bin/spacestorage
+    file_info:
+      mode: 0755
+  - src: docs/examples/one-node.conf
+    dst: /etc/spacestorage/node.conf
+    type: config|noreplace
+    file_info:
+      mode: 0640
+  - src: packaging/spacestoraged.service
+    dst: /usr/lib/systemd/system/spacestoraged.service
+  - src: packaging/sysusers.conf
+    dst: /usr/lib/sysusers.d/spacestorage.conf
+  - src: packaging/tmpfiles.conf
+    dst: /usr/lib/tmpfiles.d/spacestorage.conf
+  - src: LICENSE
+    dst: /usr/share/doc/spacestorage/LICENSE
+scripts:
+  postinstall: packaging/postinstall.sh
+rpm:
+  compression: gzip
+  packager: SpaceStorage maintainers
+deb:
+  compression: gzip

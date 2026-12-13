@@ -1,0 +1,96 @@
+name: packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+    paths:
+      - ".github/workflows/packages.yml"
+      - "packaging/**"
+  pull_request:
+    paths:
+      - ".github/workflows/packages.yml"
+      - "packaging/**"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.distro }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: centos-stream-9
+            image: quay.io/centos/centos:stream9
+            format: rpm
+          - distro: centos-stream-10
+            image: quay.io/centos/centos:stream10
+            format: rpm
+          - distro: ubuntu-22.04
+            image: ubuntu:22.04
+            format: deb
+          - distro: ubuntu-24.04
+            image: ubuntu:24.04
+            format: deb
+          - distro: ubuntu-26.04
+            image: ubuntu:26.04
+            format: deb
+          - distro: debian-trixie
+            image: debian:trixie
+            format: deb
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .cargo-home
+            target
+          key: packages-${{ matrix.distro }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            packages-${{ matrix.distro }}-
+
+      - name: Build native package
+        run: |
+          chmod +x packaging/ci-build.sh packaging/postinstall.sh
+          docker run --rm \
+            -e DISTRO="${{ matrix.distro }}" \
+            -e PKG_FORMAT="${{ matrix.format }}" \
+            -e GITHUB_REF="${{ github.ref }}" \
+            -e GITHUB_SHA="${{ github.sha }}" \
+            -e CARGO_HOME=/src/.cargo-home \
+            -v "$PWD:/src" \
+            -w /src \
+            "${{ matrix.image }}" \
+            bash packaging/ci-build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spacestorage-${{ matrix.distro }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
