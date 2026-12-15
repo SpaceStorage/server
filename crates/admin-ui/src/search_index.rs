@@ -7,7 +7,7 @@
 //! No number is pre-rendered here (`FR-OS-1615`).
 
 use crate::ui_components::{dialog, drawer, json_editor, panel, skeleton, text_field};
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// The index list (`/ui/indices`).
 pub fn os_indices_panel() -> Markup {

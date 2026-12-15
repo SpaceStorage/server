@@ -83,6 +83,7 @@ async fn run_consumer(
     );
     let append = ingest_append::append_fn(
         Arc::clone(&node.catalog),
+        node.commit.read().ok().and_then(|slot| slot.clone()),
         decl.namespace.clone(),
         decl.container.clone(),
     );

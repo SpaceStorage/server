@@ -17,9 +17,7 @@ pub use commands::{MUST_COMMANDS, RedisReply, SessionState, dispatch};
 pub use commands::txn::{QueuedCommand, TransactionSession, TxnState};
 pub use block::{BlockKind, BlockRegistry, BlockRequest, BlockingWait, effective_timeout, parse_block};
 pub use expiry::{Deadline, TtlInstant, now_unix_millis, report_ttl};
-pub use handler::{
-    PersistentMutation, PersistentRead, ReadDecision, RedisHandler, WriteQuorum,
-};
+pub use handler::RedisHandler;
 pub use lease::{LeaseError, StreamLeaseAuthority, StreamLeaseError, StreamLeaseProvider};
 pub use pubsub::{PubSubBus, PushFrame};
 pub use stats::{CmdStat, RedisStats, RedisStatsSnapshot};

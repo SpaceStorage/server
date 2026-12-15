@@ -16,10 +16,9 @@ use spacestorage_migrate::{
     TransformSpec, admit_dest_bytes, recheck_dest_bytes,
 };
 use spacestorage_placement::topology::NodeTopo;
-use spacestorage_placement::{Quorum, write_quorum_satisfied};
 use spacestorage_storage::{ContentStore, StorageMode};
 use spacestorage_timeseries::{RetentionArgs, RollupTickOutcome};
-use spacestorage_types::{L3Model, StorageModeChoice, WriteAck};
+use spacestorage_types::{L3Model, StorageModeChoice};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,26 +60,25 @@ pub fn install(node: &Arc<Node>) {
     node.jobs
         .set_persist_hook(Some(Arc::new(move |job| persist_job_record(&n, job))));
 
-    // Dual-write interceptor (T067/T069): mapped target apply at write quorum before source ack.
+    // Dual-write interceptor (T067/T069, `030` T029): mapped target apply at write
+    // quorum before the source ack.
+    //
+    // The commit moved out from under the catalog lock, so this hook is a gate
+    // only: a live or paused window makes the synchronous `put` refuse instead of
+    // acking a source write whose target was never committed. The supported path
+    // is [`commit_dual_write`], which commits the target and only then projects
+    // the source (`030` FR-019).
     {
         let jobs = Arc::clone(&node.jobs);
-        let node_apply = Arc::clone(node);
         if let Ok(mut cat) = node.catalog.write() {
-            cat.set_write_interceptor(Some(Arc::new(move |cat, source_id, key, value| {
-                let dual = jobs.dual.clone();
-                let jobs2 = Arc::clone(&jobs);
-                let node_apply = Arc::clone(&node_apply);
-                dual.intercept_source_write(
-                    source_id,
-                    key.as_bytes(),
-                    value,
-                    |target_id, k, v| apply_target_at_quorum(cat, &node_apply, target_id, k, v),
-                    |job_id, err| {
-                        let _ = jobs2.pause_with_error(job_id, &err);
-                    },
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            cat.set_write_interceptor(Some(Arc::new(move |_cat, source_id, _key, _value| {
+                if jobs.dual.writes_paused(source_id) {
+                    return Err("source writes while offline migration runs".into());
+                }
+                if jobs.dual.get(source_id).is_some() {
+                    return Err("dual_write_requires_async_commit".into());
+                }
+                Ok(())
             })));
         }
     }
@@ -311,124 +309,141 @@ pub async fn run_engine_job_tick(
     reports
 }
 
-/// Apply mapped dual-write on the target at that container's declared write quorum
-/// (`04` `write_quorum_satisfied` against durable replica acks) before source ack (T069).
-fn apply_target_at_quorum(
-    cat: &mut spacestorage_types::ContainerCatalog,
-    node: &Node,
-    target_id: Uuid,
+/// Commit the mapped target of one dual-write source write, then project the
+/// source row (`030` FR-019, T019/T029).
+///
+/// The order is the requirement: the target commit runs **first**, on the commit
+/// service, with no catalog lock held across the `.await`; the source projection
+/// happens only after that commit returned `Ok`. A failed or missing target
+/// commit leaves the source unprojected, so no client can be acked for it.
+///
+/// Returns the dual-write sequence when a window was live, `None` for a plain
+/// write (which is still projected).
+pub async fn commit_dual_write(
+    dual: &spacestorage_migrate::DualWriteRegistry,
+    catalog: &std::sync::RwLock<spacestorage_types::ContainerCatalog>,
+    service: &dyn spacestorage_commit::CommitService,
+    source_id: Uuid,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Option<u64>, MigrateError> {
+    let prepared = dual.prepare_source_write(source_id, key, value)?;
+    let Some(prepared) = prepared else {
+        project_source_rows(catalog, source_id, key, value)?;
+        return Ok(None);
+    };
+
+    // Resolve the target names from committed metadata, then drop the read guard
+    // before dialing: the lock must not be held across the commit.
+    let target = {
+        let cat = catalog
+            .read()
+            .map_err(|e| MigrateError::Io(e.to_string()))?;
+        cat.list()
+            .find(|c| c.id == prepared.target_id)
+            .map(|c| (c.namespace.as_str().to_owned(), c.name.as_str().to_owned()))
+    };
+    let Some((namespace, container)) = target else {
+        return Err(MigrateError::InvalidState);
+    };
+
+    let request = spacestorage_commit::CommitRequest {
+        namespace,
+        container,
+        key: prepared.key.clone(),
+        mutation: spacestorage_commit::Mutation::Put(prepared.value.clone()),
+        // The product write default comes from the committed view, not a constant.
+        level: None,
+        // Token / expected-version semantics land in phase 9.
+        idempotency: None,
+        expected: None,
+        leadership: None,
+    };
+    service.commit(request).await.map_err(|e| {
+        MigrateError::Io(format!(
+            "dual-write target commit failed for job {}: {e}",
+            prepared.job_id
+        ))
+    })?;
+
+    let seq = prepared.seq;
+    dual.complete_source_write(source_id, prepared);
+    project_source_rows(catalog, source_id, key, value)?;
+    Ok(Some(seq))
+}
+
+/// Node-side dual-write entry point: resolve the commit service, commit the
+/// target, and pause the owning job when that commit fails.
+///
+/// A node without a commit service (first-binary profile) has no control plane,
+/// so it can hold no dual window; the write is projected locally exactly as
+/// before.
+pub async fn commit_dual_source_write(
+    node: &Arc<Node>,
+    source_id: Uuid,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Option<u64>, MigrateError> {
+    let service = node.commit.read().ok().and_then(|s| s.clone());
+    let Some(service) = service else {
+        let mut cat = node
+            .catalog
+            .write()
+            .map_err(|e| MigrateError::Io(e.to_string()))?;
+        cat.put_committed(source_id, key, value, false)
+            .map_err(|e| MigrateError::Io(e.to_string()))?;
+        return Ok(None);
+    };
+    let dual = node.jobs.dual.clone();
+    match commit_dual_write(
+        &dual,
+        &node.catalog,
+        service.as_ref(),
+        source_id,
+        key,
+        value,
+    )
+    .await
+    {
+        Ok(seq) => Ok(seq),
+        Err(e) => {
+            if let Some(window) = dual.get(source_id) {
+                let _ = node.jobs.pause_with_error(window.job_id, &e);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Install one already-durable row as a projection only (`030` FR-019).
+fn project_source_rows(
+    catalog: &std::sync::RwLock<spacestorage_types::ContainerCatalog>,
+    id: Uuid,
     key: &[u8],
     value: &[u8],
 ) -> Result<(), MigrateError> {
-    let cfg = node.config.load();
-    let domain = cfg
-        .cluster
-        .quorum_domain
-        .clone()
-        .unwrap_or_else(|| "default".into());
-    let required = Quorum::parse(&cfg.query_defaults.write_quorum).unwrap_or(Quorum::One);
-    let live_replicas = {
-        // Prefer membership replica count in-domain; fall back to open drives / 1.
-        let mut n = 0u32;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            n = tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    let mut count = 0u32;
-                    if let Some(m) = node.membership.read().await.as_ref() {
-                        if let Some(view) = m.view_snapshot() {
-                            count = view
-                                .replica_targets()
-                                .into_iter()
-                                .filter(|r| r.quorum_domain == domain)
-                                .count() as u32;
-                        }
-                    }
-                    count
-                })
-            });
-        }
-        if n == 0 { 1 } else { n }
-    };
+    let mut cat = catalog
+        .write()
+        .map_err(|e| MigrateError::Io(e.to_string()))?;
+    cat.put_committed(id, key, value, false)
+        .map_err(|e| MigrateError::Io(e.to_string()))
+}
 
-    let key_s = String::from_utf8_lossy(key);
-    let eng = match node.storage.try_read() {
-        Ok(g) => g.clone(),
-        Err(_) => {
-            return Err(MigrateError::Io("target apply: storage lock busy".into()));
-        }
-    };
-
-    let acks: Vec<WriteAck> = if let Some(eng) = eng.as_ref() {
-        let key_owned = key_s.clone().into_owned();
-        let val = value.to_vec();
-        let domain = domain.clone();
-        let eng = Arc::clone(eng);
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => tokio::task::block_in_place(|| {
-                handle.block_on(async move {
-                    eng.put_kv_durable_acks(target_id, &key_owned, &val, &domain)
-                        .await
-                        .map_err(|e| MigrateError::Io(e.to_string()))
-                })
-            })?,
-            Err(_) => {
-                return Err(MigrateError::Io(
-                    "target apply: no tokio runtime for durable put".into(),
-                ));
-            }
-        }
-    } else {
-        // No engine: catalog mirrored put + synthesised local durable ack.
-        cat.put_mirrored(target_id, &key_s, value.to_vec())
-            .map_err(|e| MigrateError::Io(e.to_string()))?;
-        vec![WriteAck::from_wal(
-            cfg.node_name.clone(),
-            "local",
-            1,
-            spacestorage_types::AckKind::Durable,
-            StorageModeChoice::Persistent,
-            1,
-            domain.clone(),
-        )]
-    };
-
-    let durable_lookup = {
-        let eng = eng.clone();
-        move |_replica: &str, drive_id: &str| -> u64 {
-            let Some(eng) = eng.as_ref() else {
-                return u64::MAX;
-            };
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                return u64::MAX;
-            };
-            tokio::task::block_in_place(|| {
-                handle.block_on(async {
-                    for d in eng.all_drives().await {
-                        if d.drive_id == drive_id {
-                            return d.durable_lsn();
-                        }
-                    }
-                    eng.all_drives()
-                        .await
-                        .first()
-                        .map(|d| d.durable_lsn())
-                        .unwrap_or(u64::MAX)
-                })
-            })
-        }
-    };
-
-    if !write_quorum_satisfied(required, &acks, &domain, &durable_lookup, live_replicas) {
-        return Err(MigrateError::Io(format!(
-            "target write quorum not satisfied (required={required:?}, domain={domain}, acks={})",
-            acks.len()
-        )));
+/// Project a set of already-durable rows onto a container (`030` FR-019).
+///
+/// This is the job-driver materialization seam and replaces the `replace_rows`
+/// bulk install: the bytes were made durable by the copy worker / runner, so the
+/// projection runs no durable hook, allocates no version, and cannot be refused
+/// as an uncommitted put. It is deliberately public so the anti-regression guard
+/// (`030` T020) can assert it leaves the uncommitted-put counter untouched.
+pub fn materialize_rows(
+    cat: &mut spacestorage_types::ContainerCatalog,
+    target_id: Uuid,
+    rows: impl IntoIterator<Item = (String, Vec<u8>)>,
+) {
+    for (key, value) in rows {
+        let _ = cat.put_committed(target_id, key.as_bytes(), &value, false);
     }
-
-    // Durable bytes live in storage; DualWriteRegistry also buffers the mapped put.
-    // Skip put_mirrored here when the engine path ran — durable hooks would double-append WAL.
-    let _ = (cat, key_s, value);
-    Ok(())
 }
 
 async fn hydrate_from_controlplane(node: &Arc<Node>) {
@@ -947,7 +962,9 @@ fn apply_name_content_to_catalog(
     for (k, v) in exported {
         rowmap.insert(String::from_utf8_lossy(&k).into_owned(), v);
     }
-    let _ = cat.replace_rows(target_id, rowmap);
+    // Replay, not a write: the copy worker already appended the target's rows
+    // durably, so this installs the projection only (`030` FR-019).
+    materialize_rows(&mut cat, target_id, rowmap);
     if matches!(spec.policy, MigratePolicy::Move) {
         let _ = cat.drop_container(&source.namespace, &source.container);
     }
@@ -988,9 +1005,12 @@ fn merge_leftover_into_catalog(
         .catalog
         .write()
         .map_err(|e| MigrateError::Io(e.to_string()))?;
+    // The buffer only ever holds rows whose target commit already returned `Ok`
+    // (the interceptor buffers after the commit), so this is the projection of
+    // committed bytes, not a write (`030` FR-019).
     for (k, v) in leftover {
-        let key = String::from_utf8_lossy(&k).into_owned();
-        let _ = cat.put(target_id, &key, v);
+        cat.put_committed(target_id, &k, &v, false)
+            .map_err(|e| MigrateError::Io(e.to_string()))?;
     }
     Ok(())
 }
@@ -1009,7 +1029,7 @@ fn apply_transform_to_catalog(
         .map_err(|e| MigrateError::Io(e.to_string()))?;
 
     // T078: publish only the transform target. `names` still holds every pre-job container
-    // from `snapshot_source`; never `replace_rows` those unrelated ids from the snapshot.
+    // from `snapshot_source`; never project those unrelated ids from the snapshot.
     if spec.swap {
         if spec.retain_source {
             // Rebind previous under `<old>__pre_transform_<job_id>` without drop_container
@@ -1076,8 +1096,326 @@ fn apply_transform_to_catalog(
     for (k, v) in exported {
         rowmap.insert(String::from_utf8_lossy(&k).into_owned(), v);
     }
-    let _ = cat.replace_rows(target_id, rowmap);
+    // Replay of content the copy path already made durable; non-acknowledging.
+    materialize_rows(&mut cat, target_id, rowmap);
     Ok(())
+}
+
+#[cfg(test)]
+mod dual_write_ordering {
+    use super::*;
+    use async_trait::async_trait;
+    use spacestorage_commit::{
+        CommitError, CommitRequest, CommitService, Committed, CommittedVersion, Interim, Mutation,
+        ReadRequest, ReadResult, ReplicaView,
+    };
+    use spacestorage_migrate::{DualWriteRegistry, DualWriteWindow, JobId};
+    use spacestorage_placement::QuorumLevel;
+    use spacestorage_types::{ContainerCatalog, IdempotencyToken};
+    use std::sync::Mutex;
+
+    /// A commit service that records what the target commit saw.
+    ///
+    /// The whole point of the case is ordering, so the stub looks at the source
+    /// catalog *inside* `commit`: if the source row is already there, the code
+    /// projected before committing, and if the catalog lock is still held the
+    /// source write never left the lock (`Err(())`, not a deadlock).
+    struct RecordingService {
+        catalog: Arc<std::sync::RwLock<ContainerCatalog>>,
+        source_id: Uuid,
+        source_key: String,
+        outcome: Result<(), CommitError>,
+        commits: Mutex<Vec<CommitRequest>>,
+        observed: Mutex<Vec<Result<Option<Vec<u8>>, ()>>>,
+        reads: Mutex<Vec<ReadRequest>>,
+    }
+
+    impl RecordingService {
+        fn new(
+            catalog: Arc<std::sync::RwLock<ContainerCatalog>>,
+            source_id: Uuid,
+            outcome: Result<(), CommitError>,
+        ) -> Self {
+            Self {
+                catalog,
+                source_id,
+                source_key: "k".into(),
+                outcome,
+                commits: Mutex::new(Vec::new()),
+                observed: Mutex::new(Vec::new()),
+                reads: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn commits(&self) -> Vec<CommitRequest> {
+            self.commits.lock().unwrap().clone()
+        }
+
+        fn observed(&self) -> Vec<Result<Option<Vec<u8>>, ()>> {
+            self.observed.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl CommitService for RecordingService {
+        async fn commit(&self, req: CommitRequest) -> Result<Committed, CommitError> {
+            let seen = match self.catalog.try_read() {
+                Ok(cat) => Ok(cat
+                    .get(self.source_id, &self.source_key)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.to_vec())),
+                Err(_) => Err(()),
+            };
+            self.observed.lock().unwrap().push(seen);
+            let container_id = Uuid::from_u128(3);
+            let key = req.key.clone();
+            self.commits.lock().unwrap().push(req);
+            match &self.outcome {
+                Err(e) => Err(e.clone()),
+                Ok(()) => Ok(Committed {
+                    container_id,
+                    key,
+                    version: CommittedVersion {
+                        op_id: Uuid::from_u128(11),
+                        hlc: spacestorage_clocks::HlcStamp {
+                            domain_id: "lab".into(),
+                            physical_micros: 1_700_000_000_000_000,
+                            logical: 0,
+                            node_id: Uuid::from_u128(1),
+                        },
+                        tombstone: false,
+                        token: None,
+                    },
+                    durable_acks: 3,
+                    required: 2,
+                    non_durable_acks: 0,
+                    applied_level: QuorumLevel::Two,
+                    crash_durable: true,
+                    interim: Interim::None,
+                    idempotent_replay: false,
+                    attempts: 1,
+                }),
+            }
+        }
+
+        async fn read_point(&self, req: ReadRequest) -> Result<ReadResult, CommitError> {
+            self.reads.lock().unwrap().push(req);
+            Err(CommitError::ContainerNotCommitted)
+        }
+
+        async fn replica_view(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<ReplicaView, CommitError> {
+            Err(CommitError::ContainerNotCommitted)
+        }
+
+        async fn create_container(
+            &self,
+            _def: spacestorage_types::ContainerDefinitionRecord,
+        ) -> Result<Uuid, CommitError> {
+            Err(CommitError::ContainerNotCommitted)
+        }
+
+        async fn drop_container(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<(), CommitError> {
+            Err(CommitError::ContainerNotCommitted)
+        }
+    }
+
+    struct Fixture {
+        catalog: Arc<std::sync::RwLock<ContainerCatalog>>,
+        dual: DualWriteRegistry,
+        source_id: Uuid,
+        target_id: Uuid,
+        job_id: JobId,
+    }
+
+    /// A source container with a live dual window pointing at a target.
+    fn fixture() -> Fixture {
+        let mut cat = ContainerCatalog::new();
+        let source_id = cat
+            .create(
+                "acme",
+                "kv",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .expect("source");
+        let target_id = cat
+            .create(
+                "acme",
+                "kv_target",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .expect("target");
+        let dual = DualWriteRegistry::new();
+        let job_id = Uuid::now_v7();
+        dual.register(DualWriteWindow {
+            container_id: source_id,
+            job_id,
+            install_seq: 1,
+            target_id,
+            rewrite: None,
+        })
+        .expect("window");
+        Fixture {
+            catalog: Arc::new(std::sync::RwLock::new(cat)),
+            dual,
+            source_id,
+            target_id,
+            job_id,
+        }
+    }
+
+    fn source_row(catalog: &std::sync::RwLock<ContainerCatalog>, id: Uuid) -> Option<Vec<u8>> {
+        catalog
+            .read()
+            .expect("catalog")
+            .get(id, "k")
+            .expect("rows")
+            .map(|v| v.to_vec())
+    }
+
+    /// `030` T019: the target commits first, and only then is the source
+    /// projected. The stub observes the source row *inside* the commit.
+    #[tokio::test]
+    async fn the_target_commits_before_the_source_is_projected() {
+        let f = fixture();
+        let service = RecordingService::new(Arc::clone(&f.catalog), f.source_id, Ok(()));
+
+        let seq = commit_dual_write(&f.dual, &f.catalog, &service, f.source_id, b"k", b"v")
+            .await
+            .expect("dual write");
+
+        assert_eq!(seq, Some(2), "one live sequence after install_seq");
+        let commits = service.commits();
+        assert_eq!(commits.len(), 1, "exactly one target commit");
+        assert_eq!(commits[0].namespace, "acme");
+        assert_eq!(commits[0].container, "kv_target", "committed on the target");
+        assert_eq!(commits[0].mutation, Mutation::Put(b"v".to_vec()));
+        assert!(
+            commits[0].level.is_none(),
+            "the level resolves through the view, not a constant"
+        );
+        assert_eq!(
+            service.observed(),
+            vec![Ok(None)],
+            "the source projection had not happened yet, and no catalog lock was held"
+        );
+        assert_eq!(
+            source_row(&f.catalog, f.source_id),
+            Some(b"v".to_vec()),
+            "the source is projected after the commit returned Ok"
+        );
+        assert_eq!(
+            f.dual
+                .pending_for(f.target_id)
+                .get(b"k".as_slice())
+                .map(|v| v.as_slice()),
+            Some(b"v".as_slice()),
+            "the mapped bytes are buffered only after a successful commit"
+        );
+        assert_eq!(f.dual.grown_source_bytes(f.source_id, 10), 12);
+        let _ = f.job_id;
+    }
+
+    /// `030` T019: a failed target commit leaves the source unprojected, so no
+    /// client is acked for a write whose target never committed.
+    #[tokio::test]
+    async fn a_failed_target_commit_leaves_the_source_unprojected() {
+        let f = fixture();
+        let service = RecordingService::new(
+            Arc::clone(&f.catalog),
+            f.source_id,
+            Err(CommitError::QuorumMiss {
+                level: QuorumLevel::Two,
+                required: 2,
+                durable_acks: 1,
+                non_durable_acks: 0,
+                misses: vec![Uuid::from_u128(9)],
+                attempts: 1,
+            }),
+        );
+
+        let err = commit_dual_write(&f.dual, &f.catalog, &service, f.source_id, b"k", b"v")
+            .await
+            .expect_err("a failed target commit must not ack the source");
+
+        assert_eq!(err.code(), "io");
+        assert!(err.to_string().contains("quorum_miss"), "{err}");
+        assert_eq!(source_row(&f.catalog, f.source_id), None);
+        assert!(f.dual.pending_for(f.target_id).is_empty());
+        assert_eq!(f.dual.grown_source_bytes(f.source_id, 10), 10);
+        assert_eq!(service.observed(), vec![Ok(None)]);
+    }
+
+    /// No dual window is a plain write: it is still projected, and it commits
+    /// nothing on another container.
+    #[tokio::test]
+    async fn a_write_outside_a_window_projects_the_source_without_a_commit() {
+        let f = fixture();
+        let service = RecordingService::new(Arc::clone(&f.catalog), f.source_id, Ok(()));
+        f.dual.unregister(f.source_id);
+
+        let seq = commit_dual_write(&f.dual, &f.catalog, &service, f.source_id, b"k", b"v")
+            .await
+            .expect("plain write");
+
+        assert_eq!(seq, None);
+        assert!(service.commits().is_empty(), "no window, no target");
+        assert_eq!(source_row(&f.catalog, f.source_id), Some(b"v".to_vec()));
+    }
+
+    /// Paused writes are refused before any commit or projection (`010`).
+    #[tokio::test]
+    async fn a_paused_source_refuses_before_committing_or_projecting() {
+        let f = fixture();
+        let service = RecordingService::new(Arc::clone(&f.catalog), f.source_id, Ok(()));
+        f.dual.pause_writes(f.source_id);
+
+        let err = commit_dual_write(&f.dual, &f.catalog, &service, f.source_id, b"k", b"v")
+            .await
+            .expect_err("paused");
+
+        assert_eq!(err.code(), "NotSupported");
+        assert!(service.commits().is_empty());
+        assert_eq!(source_row(&f.catalog, f.source_id), None);
+    }
+
+    #[test]
+    fn the_stub_sees_idempotency_and_expected_as_absent() {
+        // Guard: the tests above rely on the dual write not inventing a token or
+        // an expected version — phases 9 owns those semantics.
+        let f = fixture();
+        let service = RecordingService::new(Arc::clone(&f.catalog), f.source_id, Ok(()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(commit_dual_write(
+            &f.dual,
+            &f.catalog,
+            &service,
+            f.source_id,
+            b"k",
+            b"v",
+        ))
+        .expect("dual write");
+        let commits = service.commits();
+        assert!(commits[0].idempotency.is_none());
+        assert!(commits[0].expected.is_none());
+        let _: Option<IdempotencyToken> = commits[0].idempotency;
+    }
 }
 
 #[cfg(test)]
@@ -1283,8 +1621,9 @@ mod t078_catalog_publish {
         for (k, v) in exported {
             rowmap.insert(String::from_utf8_lossy(&k).into_owned(), v);
         }
-        cat.replace_rows(target_id, rowmap).unwrap();
-        // Do NOT replace_rows(other_id) from snapshot — live ack must remain.
+        // The projection of already-durable target bytes (not a `replace_rows`).
+        materialize_rows(&mut cat, target_id, rowmap);
+        // Do NOT project `other_id` from the snapshot — live ack must remain.
         assert_eq!(cat.get(other_id, "live").unwrap(), Some(b"ack".as_slice()));
         assert_eq!(cat.get(source_id, "src").unwrap(), Some(b"keep".as_slice()));
         assert_eq!(cat.describe("acme", &retain).unwrap().id, source_id);

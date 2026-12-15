@@ -44,10 +44,10 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub use crate::cluster::{
-    ClusterOp, ClusterReplicaRecord, ClusterShardRecord, ClusterState,
-    ClusterTopologyRecord, ContainerPlacement, ContainerPlan, DrainReplicaPhase,
-    RebalanceReplicaPhase, ReplicaCommitError, DriveInventory, MemberRecord, MemberStatus,
-    MemoryInventory, ReplicationGroupMemberRecord, ReplicationGroupRecord,
+    ClusterOp, ClusterReplicaRecord, ClusterShardRecord, ClusterState, ClusterTopologyRecord,
+    ContainerPlacement, ContainerPlan, DrainReplicaPhase, DriveInventory, KeyLease, MemberRecord,
+    MemberStatus, MemoryInventory, RebalanceReplicaPhase, ReplicaCommitError,
+    ReplicationGroupMemberRecord, ReplicationGroupRecord,
 };
 pub use crate::election_metrics::record_election;
 pub use crate::error::{ControlPlaneError as Error, Result as CpResult};
@@ -375,6 +375,10 @@ pub struct ControlPlane {
     pub join_secret: Arc<Vec<u8>>,
     /// This node's internode `host:port`, stored on its openraft `BasicNode`.
     pub local_addr: String,
+    /// Type catalog used for pre-append container definition validation (`030`).
+    pub validation_types: SyncMutex<spacestorage_types::TypeCatalog>,
+    /// Product version used for the `015` `type_too_new` pre-append gate.
+    pub validation_version: SyncMutex<spacestorage_compat::ProductVersion>,
 }
 
 impl ControlPlane {
@@ -402,6 +406,10 @@ impl ControlPlane {
             raft_registry,
             join_secret,
             local_addr,
+            validation_types: SyncMutex::new(spacestorage_types::TypeCatalog::complete_product()),
+            validation_version: SyncMutex::new(
+                spacestorage_compat::ProductVersion::COMPLETE_PRODUCT,
+            ),
         }
     }
 
@@ -659,10 +667,10 @@ impl ControlPlane {
         .await
     }
 
-    fn validate_replica_cluster_op(&self, op: &ClusterOp) -> Result<()> {
+    fn validate_cluster_op(&self, op: &ClusterOp) -> Result<()> {
         let snapshot = self.cluster_snapshot();
         match op {
-            ClusterOp::CommitReplicaList {
+            ClusterOp::SetReplicaList {
                 container_id,
                 generation,
                 replicas,
@@ -684,6 +692,61 @@ impl ControlPlane {
                 }
                 Ok(())
             }
+            ClusterOp::UpsertContainer { definition, .. } => {
+                let expected =
+                    spacestorage_types::container_id_for(&definition.namespace, &definition.name);
+                if definition.container_id != expected {
+                    return Err(ControlPlaneError::Msg("container_id_mismatch".into()));
+                }
+                if matches!(
+                    definition.mode(),
+                    spacestorage_types::StorageModeChoice::Memory
+                ) {
+                    if let Some(enc) = definition.encryption() {
+                        if matches!(enc.scope, spacestorage_types::EncryptionScope::Drives) {
+                            return Err(ControlPlaneError::Msg(
+                                "EncryptionScopeInvalid{mode=memory, scope=drives}".into(),
+                            ));
+                        }
+                    }
+                }
+                let types = self.validation_types.lock();
+                let version = *self.validation_version.lock();
+                let descriptor = types
+                    .describe(&definition.type_name)
+                    .map_err(|e| ControlPlaneError::Msg(e.to_string()))?;
+                spacestorage_compat::refuse_type_too_new(
+                    version,
+                    &descriptor.name,
+                    descriptor.introduced_in,
+                )
+                .map_err(|e| ControlPlaneError::Msg(e.to_string()))?;
+                spacestorage_types::validate_definition(&types, &definition.definition)
+                    .map_err(|e| ControlPlaneError::Msg(e.to_string()))?;
+                Ok(())
+            }
+            ClusterOp::DropContainer { .. } => Ok(()),
+            ClusterOp::AcquireKeyLease {
+                container_id,
+                key,
+                holder,
+                term,
+                ..
+            } => {
+                let Some(existing) = snapshot.key_leases.get(&(*container_id, key.clone())) else {
+                    return Ok(());
+                };
+                let ok = if existing.holder == *holder {
+                    *term >= existing.term
+                } else {
+                    *term == existing.term + 1
+                };
+                if !ok {
+                    return Err(ControlPlaneError::Msg("key_lease_conflict".into()));
+                }
+                Ok(())
+            }
+            ClusterOp::ReleaseKeyLease { .. } => Ok(()),
             _ => Ok(()),
         }
     }
@@ -691,10 +754,10 @@ impl ControlPlane {
     /// Append a cluster op via the leader path, or `client_write` when this node is not leader
     /// (used for the first `CommitReplicaList` from any coordinator, Principle VI).
     pub async fn append_cluster_forward(&self, op: ClusterOp) -> Result<u64> {
+        self.validate_cluster_op(&op)?;
         match self.append_cluster(op.clone()).await {
             Ok(index) => Ok(index),
             Err(ControlPlaneError::NotLeader { .. }) => {
-                self.validate_replica_cluster_op(&op)?;
                 let hlc = self.next_hlc();
                 let body = RaftBody::Cluster(
                     serde_json::to_value(&op).map_err(|e| ControlPlaneError::Msg(e.to_string()))?,
@@ -723,7 +786,7 @@ impl ControlPlane {
         if !*self.is_member.lock() {
             return Err(ControlPlaneError::NotMember);
         }
-        self.validate_replica_cluster_op(&op)?;
+        self.validate_cluster_op(&op)?;
         {
             let g = self.cluster_group.lock().await;
             let cg = g

@@ -17,9 +17,7 @@ use std::sync::{Arc, RwLock};
 use spacestorage_compat::{
     CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId, record_must_not,
 };
-use spacestorage_handler_s3::object_layer::{
-    self, ObjectMeta, S3Reply, SessionState as S3Session,
-};
+use spacestorage_handler_s3::object_layer::{self, ObjectMeta, S3Reply, SessionState as S3Session};
 use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_types::ContainerCatalog;
 
@@ -339,11 +337,9 @@ fn map_s3(reply: S3Reply) -> WebDavReply {
             r.headers = headers;
             r
         }
-        S3Reply::ChunkedObject { .. } => WebDavReply::text(
-            500,
-            "internal_error",
-            "unexpected chunked S3 reply",
-        ),
+        S3Reply::ChunkedObject { .. } => {
+            WebDavReply::text(500, "internal_error", "unexpected chunked S3 reply")
+        }
     }
 }
 
@@ -363,11 +359,11 @@ fn dead_from_meta(meta: &ObjectMeta) -> Vec<(PropName, String)> {
 
 /// The container model machine name (`{urn:spacestorage}type`) when known.
 fn container_type(session: &SessionState, container: &str) -> Option<String> {
-    session
-        .catalog
-        .read()
-        .ok()
-        .and_then(|c| c.describe(&session.namespace, container).ok().map(|c| c.model.machine_name().to_string()))
+    session.catalog.read().ok().and_then(|c| {
+        c.describe(&session.namespace, container)
+            .ok()
+            .map(|c| c.model.machine_name().to_string())
+    })
 }
 
 /// The dead properties of a collection (stored in the hidden `\0dav` control
@@ -499,7 +495,11 @@ pub fn dispatch(session: &mut SessionState, req: &WebDavRequest) -> WebDavReply 
     // An unbound credential never reached here in production (auth refuses it),
     // but refuse data access defensively (FR-006/FR-071).
     if !session.namespace_bound {
-        return WebDavReply::text(401, "unbound_credential", "credential has no namespace binding");
+        return WebDavReply::text(
+            401,
+            "unbound_credential",
+            "credential has no namespace binding",
+        );
     }
     // Authorization after authentication (FR-072; US5 sc.7).
     if let Some(required) = required_grant(&method) {
@@ -538,6 +538,119 @@ pub fn dispatch(session: &mut SessionState, req: &WebDavRequest) -> WebDavReply 
             .header("X-SpaceStorage-Error", "not_supported")
             .header("X-SpaceStorage-Capability", other),
     }
+}
+
+/// `030` T042: async dispatch used by the WebDAV handler. Container creation
+/// (collection `MKCOL`) awaits the S3 async create path; write methods that
+/// auto-create a missing container pre-ensure it off the catalog guard before
+/// entering the shared synchronous dispatcher.
+pub async fn dispatch_async(session: &mut SessionState, req: &WebDavRequest<'_>) -> WebDavReply {
+    let method = req.method.to_ascii_uppercase();
+    if let Ok(route) = Route::parse(req.target) {
+        if method == "MKCOL" {
+            if route.is_collection() && !route.is_root() {
+                return make_collection_async(session, req, &route).await;
+            }
+            if let Some(container) = route.container.as_deref() {
+                if let Err(reply) = ensure_container_async(session, container).await {
+                    return reply;
+                }
+            }
+        } else if matches!(method.as_str(), "PUT" | "PROPPATCH" | "COPY" | "MOVE") {
+            if let Some(container) = route.container.as_deref() {
+                if let Err(reply) = ensure_container_async(session, container).await {
+                    return reply;
+                }
+            }
+        } else if matches!(method.as_str(), "LOCK" | "UNLOCK") {
+            let locks_container = session.protocol.locks_container.clone();
+            if let Err(reply) = ensure_container_async(session, &locks_container).await {
+                return reply;
+            }
+            if let Some(container) = route.container.as_deref() {
+                if let Err(reply) = ensure_container_async(session, container).await {
+                    return reply;
+                }
+            }
+        }
+    }
+    dispatch(session, req)
+}
+
+/// Ensure `container` exists, awaiting committed creation when a commit service
+/// is wired to the shared S3 session.
+pub async fn ensure_container_async(
+    session: &mut SessionState,
+    container: &str,
+) -> Result<(), WebDavReply> {
+    session.sync_s3();
+    session
+        .s3
+        .ensure_bucket_if_missing(container, None)
+        .await
+        .map_err(map_s3)
+}
+
+async fn make_collection_async(
+    session: &mut SessionState,
+    req: &WebDavRequest<'_>,
+    route: &Route,
+) -> WebDavReply {
+    let container = route.container.clone().unwrap();
+    let opts = router::option_pairs(req.headers);
+    for (name, value) in &opts {
+        if name.eq_ignore_ascii_case("collection-get")
+            && !(value.eq_ignore_ascii_case("listing")
+                || value.eq_ignore_ascii_case("method-not-allowed"))
+        {
+            return WebDavReply::text(
+                400,
+                "invalid_option",
+                format!("unsupported collection-get value: {value}"),
+            );
+        }
+    }
+    if session.bucket_exists(&container) {
+        return WebDavReply::text(
+            405,
+            "method_not_allowed",
+            format!("/{container} already exists"),
+        );
+    }
+    let extended = match props::parse_extended_mkcol(body_bytes(req)) {
+        Ok(e) => e,
+        Err(msg) => return WebDavReply::text(400, "malformed_xml", msg),
+    };
+    session.sync_s3();
+    session.s3.requested_type = extended
+        .as_ref()
+        .and_then(|e| e.type_name.clone())
+        .or_else(|| req.header("x-spacestorage-type").map(str::to_string));
+    session.s3.requested_opts = opts;
+    let reply = match session.s3.create_bucket_async(&container).await {
+        S3Reply::Ok => WebDavReply::empty(201),
+        other => return map_s3(other),
+    };
+    if let Some(ext) = &extended {
+        if !ext.dead.is_empty() {
+            let mut meta = ObjectMeta::default();
+            for (name, value) in &ext.dead {
+                meta.user_meta
+                    .push((props::dead_prop_key(&name.ns, &name.name), value.clone()));
+            }
+            match object_layer::put_object_with_meta(
+                &mut session.s3,
+                &container,
+                CONTAINER_DEAD_KEY,
+                Vec::new(),
+                meta,
+            ) {
+                S3Reply::Ok | S3Reply::OkHeaders(_) => {}
+                other => return map_s3(other),
+            }
+        }
+    }
+    reply
 }
 
 /// The `014` verb a method requires (`None` = no grant check; `OPTIONS` is
@@ -621,8 +734,7 @@ fn get_resource(
         } => {
             let mut r = WebDavReply::empty(200);
             r.headers = headers;
-            r.headers
-                .push(("Content-Length".into(), total.to_string()));
+            r.headers.push(("Content-Length".into(), total.to_string()));
             r.stream = Some(ObjectStream {
                 bucket,
                 staging,
@@ -657,9 +769,8 @@ fn collection_get(session: &mut SessionState, container: &str, head: bool) -> We
         Ok(keys) => keys,
         Err(e) => return map_s3(e),
     };
-    let mut responses = vec![
-        target_collection(session, container, None).response(&Selector::AllProp),
-    ];
+    let mut responses =
+        vec![target_collection(session, container, None).response(&Selector::AllProp)];
     for (name, is_collection) in collections::members(&keys, "", Depth::One) {
         responses.push(
             target_member(session, container, &name, is_collection).response(&Selector::AllProp),
@@ -860,14 +971,12 @@ fn make_collection(session: &mut SessionState, req: &WebDavRequest, route: &Rout
             .and_then(|e| e.type_name.clone())
             .or_else(|| req.header("x-spacestorage-type").map(str::to_string));
         session.s3.requested_opts = opts;
-        let reply = match object_layer::s3_dispatch(
-            &mut session.s3,
-            "CREATEBUCKET",
-            &[container.as_str()],
-        ) {
-            S3Reply::Ok => WebDavReply::empty(201),
-            other => return map_s3(other),
-        };
+        let reply =
+            match object_layer::s3_dispatch(&mut session.s3, "CREATEBUCKET", &[container.as_str()])
+            {
+                S3Reply::Ok => WebDavReply::empty(201),
+                other => return map_s3(other),
+            };
         // Dead properties named in the extended body are stored in the hidden
         // `\0dav` control object so they never appear in a listing (FR-025/032).
         if let Some(ext) = &extended {
@@ -1004,23 +1113,22 @@ fn propfind(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> W
                                 404,
                                 "not_found",
                                 format!("/{container}/{key}"),
-                            )
+                            );
                         }
                     }
                 } else if !children.is_empty() {
-                    targets.push(target_collection(session, &container, Some(&format!("{key}/"))));
+                    targets.push(target_collection(
+                        session,
+                        &container,
+                        Some(&format!("{key}/")),
+                    ));
                     if depth != Depth::Zero {
                         if depth == Depth::Infinity && children.len() > cap {
                             return finite_depth_refusal();
                         }
                         for (name, is_collection) in collections::members(&children, &prefix, depth)
                         {
-                            targets.push(target_member(
-                                session,
-                                &container,
-                                &name,
-                                is_collection,
-                            ));
+                            targets.push(target_member(session, &container, &name, is_collection));
                         }
                     }
                 } else {
@@ -1060,12 +1168,9 @@ fn proppatch(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> 
 
     // Load the current dead properties plus the object body/meta to preserve.
     let (mut dead, original_meta, original_body) = if is_collection {
-        let (meta, body) = object_layer::read_stored_object(
-            &mut session.s3,
-            &container,
-            CONTAINER_DEAD_KEY,
-        )
-        .unwrap_or_else(|| (ObjectMeta::default(), Vec::new()));
+        let (meta, body) =
+            object_layer::read_stored_object(&mut session.s3, &container, CONTAINER_DEAD_KEY)
+                .unwrap_or_else(|| (ObjectMeta::default(), Vec::new()));
         (dead_from_meta(&meta), meta, body)
     } else {
         let key = key.clone().unwrap();
@@ -1106,7 +1211,8 @@ fn proppatch(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> 
     // PROPPATCH leaves the file byte-for-byte unchanged (US2 sc.6).
     if !applied.is_empty() {
         let mut meta = original_meta;
-        meta.user_meta.retain(|(k, _)| !k.starts_with(props::DEAD_PROP_PREFIX));
+        meta.user_meta
+            .retain(|(k, _)| !k.starts_with(props::DEAD_PROP_PREFIX));
         for (name, value) in &dead {
             meta.user_meta
                 .push((props::dead_prop_key(&name.ns, &name.name), value.clone()));
@@ -1233,7 +1339,11 @@ fn copy_move(
 ) -> WebDavReply {
     let verb = if is_move { "MOVE" } else { "COPY" };
     if route.is_root() {
-        return WebDavReply::text(405, "method_not_allowed", format!("{verb} / is not supported"));
+        return WebDavReply::text(
+            405,
+            "method_not_allowed",
+            format!("{verb} / is not supported"),
+        );
     }
     let container = route.container.clone().unwrap();
     if !session.bucket_exists(&container) {
@@ -1246,7 +1356,11 @@ fn copy_move(
         }
     }
     let Some(dest_header) = req.header("destination") else {
-        return WebDavReply::text(400, "invalid_request", format!("{verb} requires a Destination header"));
+        return WebDavReply::text(
+            400,
+            "invalid_request",
+            format!("{verb} requires a Destination header"),
+        );
     };
     let dest = match parse_destination(dest_header) {
         Ok(d) => d,
@@ -1356,13 +1470,9 @@ fn copy_move(
                 .unwrap_or(false)
                 || (!item.dst_key.is_empty()
                     && item.dst_key.ends_with('/')
-                    && !object_layer::list_keys(
-                        &session.s3,
-                        &item.dst_container,
-                        &item.dst_key,
-                    )
-                    .unwrap_or_default()
-                    .is_empty());
+                    && !object_layer::list_keys(&session.s3, &item.dst_container, &item.dst_key)
+                        .unwrap_or_default()
+                        .is_empty());
         if overwrite_f && dest_exists {
             any_fail = true;
             results.push((dest_href, 412));
@@ -1438,7 +1548,12 @@ fn copy_move(
 mod tests {
     use super::*;
 
-    fn req<'a>(method: &'a str, target: &'a str, headers: &'a [(String, String)], body: &'a [u8]) -> WebDavRequest<'a> {
+    fn req<'a>(
+        method: &'a str,
+        target: &'a str,
+        headers: &'a [(String, String)],
+        body: &'a [u8],
+    ) -> WebDavRequest<'a> {
         WebDavRequest {
             method,
             target,
@@ -1453,12 +1568,18 @@ mod tests {
         let mut s = SessionState::demo(cat);
         let h: Vec<(String, String)> = Vec::new();
         assert_eq!(dispatch(&mut s, &req("MKCOL", "/dir", &h, b"")).status, 201);
-        assert_eq!(dispatch(&mut s, &req("PUT", "/dir/f", &h, b"hi")).status, 201);
+        assert_eq!(
+            dispatch(&mut s, &req("PUT", "/dir/f", &h, b"hi")).status,
+            201
+        );
         let r = dispatch(&mut s, &req("GET", "/dir/f", &h, b""));
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"hi");
         assert_eq!(dispatch(&mut s, &req("PROPFIND", "/", &h, b"")).status, 207);
-        assert_eq!(dispatch(&mut s, &req("DELETE", "/dir/f", &h, b"")).status, 204);
+        assert_eq!(
+            dispatch(&mut s, &req("DELETE", "/dir/f", &h, b"")).status,
+            204
+        );
     }
 
     #[test]
@@ -1492,10 +1613,11 @@ mod tests {
         let r = dispatch(&mut s, &req("OPTIONS", "/", &h, b""));
         assert_eq!(r.status, 200);
         assert!(r.headers.iter().any(|(k, v)| k == "DAV" && v == "1, 2"));
-        assert!(r
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Allow" && v.contains("PROPFIND")));
+        assert!(
+            r.headers
+                .iter()
+                .any(|(k, v)| k == "Allow" && v.contains("PROPFIND"))
+        );
         assert!(r.headers.iter().any(|(k, _)| k == "MS-Author-Via"));
     }
 }

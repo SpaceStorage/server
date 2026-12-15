@@ -8,7 +8,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use support::cluster::{roster_members, Admin, Cluster, NodePlan, BOOT_TIMEOUT};
+use support::cluster::{Admin, BOOT_TIMEOUT, Cluster, NodePlan, roster_members};
 use support::redis;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -65,7 +65,8 @@ fn five_process_rebalance_swap_interleaved_quorum() {
             let mut last = String::new();
             let read_deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < read_deadline {
-                match redis::get_with_consistency(cluster.redis_addr(2), "rebalance-key", "quorum") {
+                match redis::get_with_consistency(cluster.redis_addr(2), "rebalance-key", "quorum")
+                {
                     Ok(Some(v)) if v == val => break,
                     Ok(other) => last = format!("got {other:?}"),
                     Err(e) => last = e,
@@ -117,10 +118,7 @@ fn second_rebalance_returns_placement_plan_conflict() {
         }))
         .expect("second rebalance");
     assert_eq!(err.status, 409, "{}", err.text());
-    assert_eq!(
-        err.json()["code"].as_str(),
-        Some("placement_plan_conflict")
-    );
+    assert_eq!(err.json()["code"].as_str(), Some("placement_plan_conflict"));
     assert_eq!(
         err.json()["details"]["active_plan"].as_str(),
         Some("rebalance")
@@ -367,7 +365,10 @@ fn value_at_least(read: &str, min_value: &str) -> bool {
     if min_value == "baseline" {
         return read == "baseline" || read.starts_with("during-");
     }
-    if let (Some(r), Some(m)) = (read.strip_prefix("during-"), min_value.strip_prefix("during-")) {
+    if let (Some(r), Some(m)) = (
+        read.strip_prefix("during-"),
+        min_value.strip_prefix("during-"),
+    ) {
         if let (Ok(rv), Ok(mv)) = (r.parse::<u32>(), m.parse::<u32>()) {
             return rv >= mv;
         }
@@ -417,10 +418,7 @@ fn boot_five_rf3_before_learners(root: &tempfile::TempDir) -> (Cluster, FiveIds)
         e: id("db-e"),
     };
 
-    for (name, node_id) in [
-        ("db-b", &ids.b),
-        ("db-c", &ids.c),
-    ] {
+    for (name, node_id) in [("db-b", &ids.b), ("db-c", &ids.c)] {
         admin_a.admit_member(
             node_id,
             name,
@@ -430,6 +428,10 @@ fn boot_five_rf3_before_learners(root: &tempfile::TempDir) -> (Cluster, FiveIds)
         );
     }
     admin_a.set_voters(&[ids.a.clone(), ids.b.clone(), ids.c.clone()]);
+
+    // `030` phase 3: RF 3 placement over A/B/C is committed at creation, before
+    // D/E are admitted as learners.
+    cluster.create_committed_container("demo", "redis", "kv", &[0, 1, 2]);
 
     redis::set(cluster.redis_addr(0), "pin-key", "pin")
         .unwrap_or_else(|e| cluster.panic_with_logs(&format!("pin SET: {e}")));

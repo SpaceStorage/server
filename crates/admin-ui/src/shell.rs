@@ -57,7 +57,9 @@ impl ShellSection {
             "/ui/map" => Some(Self::Map),
             "/ui/browse" => Some(Self::Browse),
             p if p == "/ui/cassandra" || p.starts_with("/ui/cassandra/") => Some(Self::Cassandra),
-            p if clickhouse && (p == "/ui/ch" || p.starts_with("/ui/ch/")) => Some(Self::ClickHouse),
+            p if clickhouse && (p == "/ui/ch" || p.starts_with("/ui/ch/")) => {
+                Some(Self::ClickHouse)
+            }
             p if p == "/ui/indices" || p.starts_with("/ui/indices/") => Some(Self::Indices),
             "/ui/shards" => Some(Self::Shards),
             "/ui/data-streams" => Some(Self::DataStreams),
@@ -185,16 +187,16 @@ impl ShellSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UiAffordances {
-  pub namespace_write: bool,
-  pub quota_replace: bool,
-  pub config_reload: bool,
-  pub cluster_stop: bool,
-  pub node_drain: bool,
-  pub job_control: bool,
-  pub audit_read: bool,
-  pub metrics_read: bool,
-  pub map: bool,
-  pub browse: bool,
+    pub namespace_write: bool,
+    pub quota_replace: bool,
+    pub config_reload: bool,
+    pub cluster_stop: bool,
+    pub node_drain: bool,
+    pub job_control: bool,
+    pub audit_read: bool,
+    pub metrics_read: bool,
+    pub map: bool,
+    pub browse: bool,
 }
 
 /// Sections visible in nav for the given affordances (US1 T026).
@@ -256,12 +258,15 @@ pub fn namespace_from_path(path: &str) -> Option<String> {
 }
 
 /// Direct link refusal for namespace-scoped principals (US1 T031).
-pub fn check_namespace_path(path: &str, scope: &str, allowed: &[String]) -> Result<(), &'static str> {
+pub fn check_namespace_path(
+    path: &str,
+    scope: &str,
+    allowed: &[String],
+) -> Result<(), &'static str> {
     if scope == "cluster" {
         return Ok(());
     }
-    let Some(ns) = namespace_from_path(path)
-        .or_else(|| monitoring_namespace_from_path(path))
+    let Some(ns) = namespace_from_path(path).or_else(|| monitoring_namespace_from_path(path))
     else {
         return Ok(());
     };
@@ -689,7 +694,10 @@ pub fn breadcrumbs(section: ShellSection, path: &str) -> Vec<Crumb> {
 /// The detail id in `/ui/indices/{name}` (or `nodes/{id}`, `jobs/{id}`).
 pub fn detail_id(section: ShellSection, path: &str) -> Option<String> {
     let base = section.href().trim_end_matches('/');
-    let rest = path.trim_end_matches('/').strip_prefix(base)?.trim_start_matches('/');
+    let rest = path
+        .trim_end_matches('/')
+        .strip_prefix(base)?
+        .trim_start_matches('/');
     if rest.is_empty() || rest.contains('/') {
         return None;
     }

@@ -18,12 +18,12 @@ fn fresh_bitmap_entry(key: &str) -> RedisEntry {
 
 /// Load one key as bitmap bytes. A plain string payload is a valid bitmap
 /// (Redis strings are bitmaps); any other kind is `WRONGTYPE`.
-fn load_bitmap(
+async fn load_bitmap(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     key: &str,
 ) -> Result<Option<(RedisEntry, Vec<u8>)>, RedisReply> {
-    match session.load_entry(id, key)? {
+    match session.load_entry(id, key).await? {
         None => Ok(None),
         Some(mut e) => match std::mem::replace(&mut e.payload, EntryPayload::Bytes(Vec::new())) {
             EntryPayload::Bitmap(b) => Ok(Some((e, b.0))),
@@ -36,15 +36,15 @@ fn load_bitmap(
     }
 }
 
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
-        "SETBIT" => Some(cmd_setbit(session, args)),
-        "GETBIT" => Some(cmd_getbit(session, args)),
-        "BITCOUNT" => Some(cmd_bitcount(session, args)),
-        "BITPOS" => Some(cmd_bitpos(session, args)),
-        "BITOP" => Some(cmd_bitop(session, args)),
-        "BITFIELD" => Some(cmd_bitfield(session, args, false)),
-        "BITFIELD_RO" => Some(cmd_bitfield(session, args, true)),
+        "SETBIT" => Some(cmd_setbit(session, args).await),
+        "GETBIT" => Some(cmd_getbit(session, args).await),
+        "BITCOUNT" => Some(cmd_bitcount(session, args).await),
+        "BITPOS" => Some(cmd_bitpos(session, args).await),
+        "BITOP" => Some(cmd_bitop(session, args).await),
+        "BITFIELD" => Some(cmd_bitfield(session, args, false).await),
+        "BITFIELD_RO" => Some(cmd_bitfield(session, args, true).await),
         _ => None,
     }
 }
@@ -82,7 +82,7 @@ fn offset_error() -> RedisReply {
 
 // ---- SETBIT / GETBIT -------------------------------------------------------
 
-fn cmd_setbit(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_setbit(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("setbit");
     }
@@ -103,11 +103,11 @@ fn cmd_setbit(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if let Err(e) = limits.check_value(need) {
         return render::limit(&e.to_string());
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut bytes) = match load_bitmap(session, id, key) {
+    let (mut entry, mut bytes) = match load_bitmap(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => (fresh_bitmap_entry(key), Vec::new()),
         Err(e) => return e,
@@ -119,24 +119,24 @@ fn cmd_setbit(session: &mut SessionState, args: &[&str]) -> RedisReply {
     let old = get_bit(&bytes, offset as usize);
     set_bit(&mut bytes, offset as usize, bit);
     entry.replace(EntryPayload::Bitmap(BitmapValue(bytes)));
-    match session.store_entry(id, &entry) {
+    match session.store_entry(id, &entry).await {
         Ok(()) => RedisReply::Integer(old as i64),
         Err(e) => e,
     }
 }
 
-fn cmd_getbit(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_getbit(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("getbit");
     }
     let Some(offset) = parse_offset(args[1]) else {
         return offset_error();
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_bitmap(session, id, args[0]) {
+    match load_bitmap(session, id, args[0]).await {
         Ok(Some((_, bytes))) => RedisReply::Integer(get_bit(&bytes, offset as usize) as i64),
         Ok(None) => RedisReply::Integer(0),
         Err(e) => e,
@@ -177,7 +177,7 @@ fn norm_range(start: i64, end: i64, total: i64) -> Option<(usize, usize)> {
     Some((s as usize, e as usize))
 }
 
-fn cmd_bitcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_bitcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if !matches!(args.len(), 1 | 3 | 4) {
         return render::arity("bitcount");
     }
@@ -189,11 +189,11 @@ fn cmd_bitcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
     } else {
         Unit::Byte
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let bytes = match load_bitmap(session, id, args[0]) {
+    let bytes = match load_bitmap(session, id, args[0]).await {
         Ok(Some((_, b))) => b,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -223,7 +223,7 @@ fn cmd_bitcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
 
 // ---- BITPOS ----------------------------------------------------------------
 
-fn cmd_bitpos(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_bitpos(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if !(2..=5).contains(&args.len()) {
         return render::arity("bitpos");
     }
@@ -242,11 +242,11 @@ fn cmd_bitpos(session: &mut SessionState, args: &[&str]) -> RedisReply {
     };
     let has_start = args.len() >= 3;
     let has_end = args.len() >= 4;
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let bytes = match load_bitmap(session, id, args[0]) {
+    let bytes = match load_bitmap(session, id, args[0]).await {
         Ok(Some((_, b))) => b,
         Ok(None) => Vec::new(),
         Err(e) => return e,
@@ -305,20 +305,20 @@ fn cmd_bitpos(session: &mut SessionState, args: &[&str]) -> RedisReply {
 
 // ---- BITOP -----------------------------------------------------------------
 
-fn cmd_bitop(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_bitop(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("bitop");
     }
     let op = args[0].to_ascii_uppercase();
     let dest = args[1];
     let sources = &args[2..];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
     let mut loaded = Vec::with_capacity(sources.len());
     for k in sources {
-        match load_bitmap(session, id, k) {
+        match load_bitmap(session, id, k).await {
             Ok(Some((_, b))) => loaded.push(b),
             Ok(None) => loaded.push(Vec::new()),
             Err(e) => return e,
@@ -356,14 +356,14 @@ fn cmd_bitop(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
     if result.is_empty() {
         // All sources empty/missing: Redis deletes the destination and returns 0.
-        if let Err(e) = session.delete_entry(id, dest) {
+        if let Err(e) = session.delete_entry(id, dest).await {
             return e;
         }
         return RedisReply::Integer(0);
     }
     let mut entry = fresh_bitmap_entry(dest);
     entry.replace(EntryPayload::Bitmap(BitmapValue(result.clone())));
-    match session.store_entry(id, &entry) {
+    match session.store_entry(id, &entry).await {
         Ok(()) => RedisReply::Integer(result.len() as i64),
         Err(e) => e,
     }
@@ -499,17 +499,17 @@ fn encode_low_bits(value: i128, width: u32) -> u64 {
     (value as u128 & mask) as u64
 }
 
-fn cmd_bitfield(session: &mut SessionState, args: &[&str], read_only: bool) -> RedisReply {
+async fn cmd_bitfield(session: &mut SessionState, args: &[&str], read_only: bool) -> RedisReply {
     let name = if read_only { "bitfield_ro" } else { "bitfield" };
     if args.is_empty() {
         return render::arity(name);
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut bytes) = match load_bitmap(session, id, key) {
+    let (mut entry, mut bytes) = match load_bitmap(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => (fresh_bitmap_entry(key), Vec::new()),
         Err(e) => return e,
@@ -612,7 +612,7 @@ fn cmd_bitfield(session: &mut SessionState, args: &[&str], read_only: bool) -> R
     }
     if dirty {
         entry.replace(EntryPayload::Bitmap(BitmapValue(bytes)));
-        if let Err(e) = session.store_entry(id, &entry) {
+        if let Err(e) = session.store_entry(id, &entry).await {
             return e;
         }
     }

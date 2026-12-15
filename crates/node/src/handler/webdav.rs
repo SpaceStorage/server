@@ -57,6 +57,12 @@ impl WebDavPortHandler {
         )
     }
 
+    /// `030` T042: wire the node's commit service for async container create.
+    pub fn with_commit(mut self, commit: Arc<dyn spacestorage_commit::CommitService>) -> Self {
+        self.inner = self.inner.with_commit(commit);
+        self
+    }
+
     /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
     pub fn with_timeseries(mut self, timeseries: SharedTimeseriesOps) -> Self {
         self.inner = self.inner.with_timeseries(timeseries);

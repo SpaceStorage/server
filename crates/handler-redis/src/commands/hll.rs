@@ -23,12 +23,12 @@ fn fresh_hll_entry(key: &str, hll: &HyperLogLog) -> RedisEntry {
 
 /// Load one key as a sketch. A missing key is `None`; any non-HLL payload
 /// (including a plain string) is `WRONGTYPE` (`017` data-model §8).
-fn load_hll(
+async fn load_hll(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     key: &str,
 ) -> Result<Option<(RedisEntry, HyperLogLog)>, RedisReply> {
-    match session.load_entry(id, key)? {
+    match session.load_entry(id, key).await? {
         None => Ok(None),
         Some(mut e) => match std::mem::replace(&mut e.payload, EntryPayload::Bytes(Vec::new())) {
             EntryPayload::HyperLogLog(h) => {
@@ -42,7 +42,7 @@ fn load_hll(
     }
 }
 
-fn store_hll(
+async fn store_hll(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     entry: &mut RedisEntry,
@@ -52,28 +52,28 @@ fn store_hll(
         precision: hll.precision(),
         registers: hll.registers().to_vec(),
     }));
-    session.store_entry(id, entry)
+    session.store_entry(id, entry).await
 }
 
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
-        "PFADD" => Some(cmd_pfadd(session, args)),
-        "PFCOUNT" => Some(cmd_pfcount(session, args)),
-        "PFMERGE" => Some(cmd_pfmerge(session, args)),
+        "PFADD" => Some(cmd_pfadd(session, args).await),
+        "PFCOUNT" => Some(cmd_pfcount(session, args).await),
+        "PFMERGE" => Some(cmd_pfmerge(session, args).await),
         _ => None,
     }
 }
 
-fn cmd_pfadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_pfadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("pfadd");
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut hll, existed) = match load_hll(session, id, key) {
+    let (mut entry, mut hll, existed) = match load_hll(session, id, key).await {
         Ok(Some((e, h))) => (e, h, true),
         Ok(None) => (
             fresh_hll_entry(key, &HyperLogLog::default()),
@@ -91,23 +91,23 @@ fn cmd_pfadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     // Redis treats a newly created sketch as a change even with no elements;
     // an existing sketch with no register growth returns 0 and is not rewritten.
     if !existed || changed {
-        if let Err(e) = store_hll(session, id, &mut entry, &hll) {
+        if let Err(e) = store_hll(session, id, &mut entry, &hll).await {
             return e;
         }
     }
     RedisReply::Integer(i64::from(!existed || changed))
 }
 
-fn cmd_pfcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_pfcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("pfcount");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
     if args.len() == 1 {
-        return match load_hll(session, id, args[0]) {
+        return match load_hll(session, id, args[0]).await {
             Ok(Some((_, hll))) => RedisReply::Integer(hll.count() as i64),
             Ok(None) => RedisReply::Integer(0),
             Err(e) => e,
@@ -116,7 +116,7 @@ fn cmd_pfcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
     // Multi-key: union (register-wise max) of the present sketches, then count.
     let mut merged: Option<HyperLogLog> = None;
     for k in args {
-        let loaded = match load_hll(session, id, k) {
+        let loaded = match load_hll(session, id, k).await {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -141,24 +141,24 @@ fn cmd_pfcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_pfmerge(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_pfmerge(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("pfmerge");
     }
     let dest = args[0];
     let sources = &args[1..];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
     // A non-HLL destination is a type error (the entry is replaced otherwise).
-    if let Err(e) = load_hll(session, id, dest) {
+    if let Err(e) = load_hll(session, id, dest).await {
         return e;
     }
     let mut max_precision = 0u8;
     let mut loaded: Vec<HyperLogLog> = Vec::with_capacity(sources.len());
     for k in sources {
-        match load_hll(session, id, k) {
+        match load_hll(session, id, k).await {
             Ok(Some((_, hll))) => {
                 max_precision = max_precision.max(hll.precision());
                 loaded.push(hll);
@@ -178,7 +178,7 @@ fn cmd_pfmerge(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
     // Empty source list clears the destination.
     let mut entry = fresh_hll_entry(dest, &merged);
-    if let Err(e) = store_hll(session, id, &mut entry, &merged) {
+    if let Err(e) = store_hll(session, id, &mut entry, &merged).await {
         return e;
     }
     RedisReply::Ok

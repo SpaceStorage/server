@@ -3,7 +3,10 @@
 use crate::shell::PageParams;
 use crate::ui_time::rfc3339_now;
 
-pub fn compose_audit_page(params: &PageParams, entries: Vec<serde_json::Value>) -> serde_json::Value {
+pub fn compose_audit_page(
+    params: &PageParams,
+    entries: Vec<serde_json::Value>,
+) -> serde_json::Value {
     serde_json::json!({
         "generated_at": rfc3339_now(),
         "limit": params.limit,

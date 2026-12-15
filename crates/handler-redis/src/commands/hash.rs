@@ -36,12 +36,12 @@ fn parse_f64_any(s: &str) -> Option<f64> {
 }
 
 /// Load a hash, returning `WRONGTYPE` when the key holds another type.
-fn load_hash(
+async fn load_hash(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     key: &str,
 ) -> Result<Option<HashMap>, RedisReply> {
-    match session.load_entry(id, key)? {
+    match session.load_entry(id, key).await? {
         None => Ok(None),
         Some(mut e) => {
             if !matches!(e.payload, EntryPayload::Hash(_)) {
@@ -61,18 +61,18 @@ struct HashMap {
     hash: HashValue,
 }
 
-fn store_hash(
+async fn store_hash(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     entry: &mut RedisEntry,
     hash: HashValue,
 ) -> Result<(), RedisReply> {
     entry.replace(EntryPayload::Hash(hash));
-    session.store_entry(id, entry)
+    session.store_entry(id, entry).await
 }
 
 /// Redis 7.4 drops the key once its last field is removed.
-fn store_or_drop(
+async fn store_or_drop(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     entry: &mut RedisEntry,
@@ -81,37 +81,37 @@ fn store_or_drop(
 ) -> Result<(), RedisReply> {
     if hash.fields.is_empty() {
         entry.replace(EntryPayload::Hash(hash));
-        session.delete_entry(id, key)?;
+        session.delete_entry(id, key).await?;
         Ok(())
     } else {
-        store_hash(session, id, entry, hash)
+        store_hash(session, id, entry, hash).await
     }
 }
 
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
-        "HSET" | "HMSET" => Some(cmd_hset(session, args, upper == "HMSET")),
-        "HSETNX" => Some(cmd_hsetnx(session, args)),
-        "HGET" => Some(cmd_hget(session, args)),
-        "HMGET" => Some(cmd_hmget(session, args)),
-        "HDEL" => Some(cmd_hdel(session, args)),
-        "HGETALL" => Some(cmd_hgetall(session, args)),
-        "HKEYS" => Some(cmd_hkeys(session, args)),
-        "HVALS" => Some(cmd_hvals(session, args)),
-        "HLEN" => Some(cmd_hlen(session, args)),
-        "HEXISTS" => Some(cmd_hexists(session, args)),
-        "HINCRBY" => Some(cmd_hincrby(session, args)),
-        "HINCRBYFLOAT" => Some(cmd_hincrbyfloat(session, args)),
-        "HSTRLEN" => Some(cmd_hstrlen(session, args)),
-        "HRANDFIELD" => Some(cmd_hrandfield(session, args)),
-        "HSCAN" => Some(cmd_hscan(session, args)),
+        "HSET" | "HMSET" => Some(cmd_hset(session, args, upper == "HMSET").await),
+        "HSETNX" => Some(cmd_hsetnx(session, args).await),
+        "HGET" => Some(cmd_hget(session, args).await),
+        "HMGET" => Some(cmd_hmget(session, args).await),
+        "HDEL" => Some(cmd_hdel(session, args).await),
+        "HGETALL" => Some(cmd_hgetall(session, args).await),
+        "HKEYS" => Some(cmd_hkeys(session, args).await),
+        "HVALS" => Some(cmd_hvals(session, args).await),
+        "HLEN" => Some(cmd_hlen(session, args).await),
+        "HEXISTS" => Some(cmd_hexists(session, args).await),
+        "HINCRBY" => Some(cmd_hincrby(session, args).await),
+        "HINCRBYFLOAT" => Some(cmd_hincrbyfloat(session, args).await),
+        "HSTRLEN" => Some(cmd_hstrlen(session, args).await),
+        "HRANDFIELD" => Some(cmd_hrandfield(session, args).await),
+        "HSCAN" => Some(cmd_hscan(session, args).await),
         "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => {
-            Some(cmd_hexpire(session, upper, args))
+            Some(cmd_hexpire(session, upper, args).await)
         }
-        "HTTL" | "HPTTL" => Some(cmd_httl(session, upper, args, false)),
-        "HEXPIRETIME" | "HPEXPIRETIME" => Some(cmd_httl(session, upper, args, true)),
-        "HGETEX" => Some(cmd_hgetex(session, args)),
-        "HGETDEL" => Some(cmd_hgetdel(session, args)),
+        "HTTL" | "HPTTL" => Some(cmd_httl(session, upper, args, false).await),
+        "HEXPIRETIME" | "HPEXPIRETIME" => Some(cmd_httl(session, upper, args, true).await),
+        "HGETEX" => Some(cmd_hgetex(session, args).await),
+        "HGETDEL" => Some(cmd_hgetdel(session, args).await),
         _ => None,
     }
 }
@@ -123,17 +123,17 @@ fn fresh_hash_entry(key: &str) -> RedisEntry {
     )
 }
 
-fn cmd_hset(session: &mut SessionState, args: &[&str], hmset: bool) -> RedisReply {
+async fn cmd_hset(session: &mut SessionState, args: &[&str], hmset: bool) -> RedisReply {
     let name = if hmset { "hmset" } else { "hset" };
     if args.len() < 3 || args.len() % 2 == 0 {
         return render::arity(name);
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let mut h = match load_hash(session, id, key) {
+    let mut h = match load_hash(session, id, key).await {
         Ok(Some(h)) => h,
         Ok(None) => HashMap {
             entry: fresh_hash_entry(key),
@@ -152,7 +152,7 @@ fn cmd_hset(session: &mut SessionState, args: &[&str], hmset: bool) -> RedisRepl
         h.hash.fields.insert(f, HashField { value: v, expire_at: None });
     }
     let mut entry = h.entry;
-    if let Err(e) = store_hash(session, id, &mut entry, h.hash) {
+    if let Err(e) = store_hash(session, id, &mut entry, h.hash).await {
         return e;
     }
     if hmset {
@@ -162,16 +162,16 @@ fn cmd_hset(session: &mut SessionState, args: &[&str], hmset: bool) -> RedisRepl
     }
 }
 
-fn cmd_hsetnx(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hsetnx(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("hsetnx");
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let mut h = match load_hash(session, id, key) {
+    let mut h = match load_hash(session, id, key).await {
         Ok(Some(h)) => h,
         Ok(None) => HashMap {
             entry: fresh_hash_entry(key),
@@ -191,21 +191,21 @@ fn cmd_hsetnx(session: &mut SessionState, args: &[&str]) -> RedisReply {
         },
     );
     let mut entry = h.entry;
-    match store_hash(session, id, &mut entry, h.hash) {
+    match store_hash(session, id, &mut entry, h.hash).await {
         Ok(()) => RedisReply::Integer(1),
         Err(e) => e,
     }
 }
 
-fn cmd_hget(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hget(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("hget");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_hash(session, id, args[0]) {
+    match load_hash(session, id, args[0]).await {
         Ok(None) => RedisReply::Bulk(None),
         Ok(Some(h)) => match h.hash.fields.get(args[1].as_bytes()) {
             Some(f) if field_live(f) => RedisReply::Bulk(Some(f.value.to_vec())),
@@ -215,15 +215,15 @@ fn cmd_hget(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_hmget(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hmget(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("hmget");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let fields = match load_hash(session, id, args[0]) {
+    let fields = match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => Some(h.hash.fields),
         Ok(None) => None,
         Err(e) => return e,
@@ -238,16 +238,16 @@ fn cmd_hmget(session: &mut SessionState, args: &[&str]) -> RedisReply {
     RedisReply::Array(out)
 }
 
-fn cmd_hdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("hdel");
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let mut h = match load_hash(session, id, key) {
+    let mut h = match load_hash(session, id, key).await {
         Ok(Some(h)) => h,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -260,7 +260,7 @@ fn cmd_hdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
     if n > 0 {
         let mut entry = h.entry;
-        if let Err(e) = store_or_drop(session, id, &mut entry, h.hash, key) {
+        if let Err(e) = store_or_drop(session, id, &mut entry, h.hash, key).await {
             return e;
         }
     }
@@ -275,15 +275,15 @@ fn live_fields(h: &HashValue) -> Vec<(&Bytes, &HashField)> {
         .collect()
 }
 
-fn cmd_hgetall(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hgetall(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("hgetall");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_hash(session, id, args[0]) {
+    match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => {
             let mut out = Vec::new();
             for (f, v) in live_fields(&h.hash) {
@@ -297,15 +297,15 @@ fn cmd_hgetall(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_hkeys(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hkeys(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("hkeys");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_hash(session, id, args[0]) {
+    match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => RedisReply::Array(
             live_fields(&h.hash)
                 .into_iter()
@@ -317,15 +317,15 @@ fn cmd_hkeys(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_hvals(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hvals(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("hvals");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_hash(session, id, args[0]) {
+    match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => RedisReply::Array(
             live_fields(&h.hash)
                 .into_iter()
@@ -337,30 +337,30 @@ fn cmd_hvals(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_hlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("hlen");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_hash(session, id, args[0]) {
+    match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => RedisReply::Integer(live_fields(&h.hash).len() as i64),
         Ok(None) => RedisReply::Integer(0),
         Err(e) => e,
     }
 }
 
-fn cmd_hexists(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hexists(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("hexists");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_hash(session, id, args[0]) {
+    match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => {
             let live = h
                 .hash
@@ -375,38 +375,38 @@ fn cmd_hexists(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_hincrby(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hincrby(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("hincrby");
     }
     let Some(delta) = parse_i64(args[2]) else {
         return render::error(MISSING_INT);
     };
-    hincr_common(session, args[0], args[1], delta as f64, true)
+    hincr_common(session, args[0], args[1], delta as f64, true).await
 }
 
-fn cmd_hincrbyfloat(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hincrbyfloat(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("hincrbyfloat");
     }
     let Some(delta) = parse_f64(args[2]) else {
         return render::error(MISSING_FLOAT);
     };
-    hincr_common(session, args[0], args[1], delta, false)
+    hincr_common(session, args[0], args[1], delta, false).await
 }
 
-fn hincr_common(
+async fn hincr_common(
     session: &mut SessionState,
     key: &str,
     field: &str,
     delta: f64,
     integer: bool,
 ) -> RedisReply {
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let mut h = match load_hash(session, id, key) {
+    let mut h = match load_hash(session, id, key).await {
         Ok(Some(h)) => h,
         Ok(None) => HashMap {
             entry: fresh_hash_entry(key),
@@ -452,7 +452,7 @@ fn hincr_common(
         },
     );
     let mut entry = h.entry;
-    if let Err(e) = store_hash(session, id, &mut entry, h.hash) {
+    if let Err(e) = store_hash(session, id, &mut entry, h.hash).await {
         return e;
     }
     if integer {
@@ -465,15 +465,15 @@ fn hincr_common(
     }
 }
 
-fn cmd_hstrlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hstrlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("hstrlen");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_hash(session, id, args[0]) {
+    match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => match h.hash.fields.get(args[1].as_bytes()) {
             Some(f) if field_live(f) => RedisReply::Integer(f.value.len() as i64),
             _ => RedisReply::Integer(0),
@@ -483,15 +483,15 @@ fn cmd_hstrlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_hrandfield(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hrandfield(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("hrandfield");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (fields, exists) = match load_hash(session, id, args[0]) {
+    let (fields, exists) = match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => (live_fields(&h.hash).into_iter().map(|(k, v)| (k.clone(), v.value.clone())).collect::<Vec<_>>(), true),
         Ok(None) => (Vec::new(), false),
         Err(e) => return e,
@@ -532,7 +532,7 @@ fn cmd_hrandfield(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_hscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("hscan");
     }
@@ -560,11 +560,11 @@ fn cmd_hscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
             _ => i += 1,
         }
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let fields = match load_hash(session, id, args[0]) {
+    let fields = match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => live_fields(&h.hash)
             .into_iter()
             .map(|(k, v)| (k.clone(), v.value.clone()))
@@ -596,7 +596,7 @@ fn cmd_hscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
 }
 
 /// `HEXPIRE key seconds [NX|XX|GT|LT] FIELDS n field...` (+ ms/at variants).
-fn cmd_hexpire(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisReply {
+async fn cmd_hexpire(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisReply {
     let (absolute, millis) = match upper {
         "HEXPIRE" => (false, false),
         "HPEXPIRE" => (false, true),
@@ -634,12 +634,12 @@ fn cmd_hexpire(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisR
     if count as usize != fields.len() {
         return render::error("ERR Parameter `numFields` is not equal to the number of fields");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
     let key = args[0];
-    let mut h = match load_hash(session, id, key) {
+    let mut h = match load_hash(session, id, key).await {
         Ok(Some(h)) => h,
         Ok(None) => {
             let arr = fields.iter().map(|_| RedisReply::Integer(-2)).collect();
@@ -687,7 +687,7 @@ fn cmd_hexpire(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisR
     }
     if changed {
         let mut entry = h.entry;
-        if let Err(e) = store_hash(session, id, &mut entry, h.hash) {
+        if let Err(e) = store_hash(session, id, &mut entry, h.hash).await {
             return e;
         }
     }
@@ -695,7 +695,7 @@ fn cmd_hexpire(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisR
 }
 
 /// `HTTL`/`HPTTL`/`HEXPIRETIME`/`HPEXPIRETIME key FIELDS n field...`.
-fn cmd_httl(session: &mut SessionState, upper: &str, args: &[&str], absolute: bool) -> RedisReply {
+async fn cmd_httl(session: &mut SessionState, upper: &str, args: &[&str], absolute: bool) -> RedisReply {
     let millis = matches!(upper, "HPTTL" | "HPEXPIRETIME");
     if args.len() < 4 {
         return render::arity(&upper.to_ascii_lowercase());
@@ -713,11 +713,11 @@ fn cmd_httl(session: &mut SessionState, upper: &str, args: &[&str], absolute: bo
     if count as usize != fields.len() {
         return render::error("ERR Parameter `numFields` is not equal to the number of fields");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let h = match load_hash(session, id, args[0]) {
+    let h = match load_hash(session, id, args[0]).await {
         Ok(Some(h)) => h,
         Ok(None) => {
             return RedisReply::Array(fields.iter().map(|_| RedisReply::Integer(-2)).collect());
@@ -746,7 +746,7 @@ fn cmd_httl(session: &mut SessionState, upper: &str, args: &[&str], absolute: bo
 }
 
 /// `HGETEX key [EX s|PX ms|EXAT|PXAT|PERSIST] FIELDS n field...`.
-fn cmd_hgetex(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hgetex(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 4 {
         return render::arity("hgetex");
     }
@@ -782,11 +782,11 @@ fn cmd_hgetex(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if count as usize != fields.len() {
         return render::error("ERR Parameter `numFields` is not equal to the number of fields");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let mut h = match load_hash(session, id, key) {
+    let mut h = match load_hash(session, id, key).await {
         Ok(Some(h)) => h,
         Ok(None) => return RedisReply::Array(fields.iter().map(|_| RedisReply::Bulk(None)).collect()),
         Err(e) => return e,
@@ -807,7 +807,7 @@ fn cmd_hgetex(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
     if changed {
         let mut entry = h.entry;
-        if let Err(e) = store_hash(session, id, &mut entry, h.hash) {
+        if let Err(e) = store_hash(session, id, &mut entry, h.hash).await {
             return e;
         }
     }
@@ -815,7 +815,7 @@ fn cmd_hgetex(session: &mut SessionState, args: &[&str]) -> RedisReply {
 }
 
 /// `HGETDEL key FIELDS n field...`.
-fn cmd_hgetdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_hgetdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 4 {
         return render::arity("hgetdel");
     }
@@ -830,11 +830,11 @@ fn cmd_hgetdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if count as usize != fields.len() {
         return render::error("ERR Parameter `numFields` is not equal to the number of fields");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let mut h = match load_hash(session, id, key) {
+    let mut h = match load_hash(session, id, key).await {
         Ok(Some(h)) => h,
         Ok(None) => return RedisReply::Array(fields.iter().map(|_| RedisReply::Bulk(None)).collect()),
         Err(e) => return e,
@@ -852,7 +852,7 @@ fn cmd_hgetdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
     if changed {
         let mut entry = h.entry;
-        if let Err(e) = store_or_drop(session, id, &mut entry, h.hash, key) {
+        if let Err(e) = store_or_drop(session, id, &mut entry, h.hash, key).await {
             return e;
         }
     }

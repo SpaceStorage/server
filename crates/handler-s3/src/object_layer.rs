@@ -26,6 +26,7 @@ pub use crate::handler::apply_get_modifiers;
 // `DELETEOBJECT`/`CREATEBUCKET`/`DELETEBUCKET`) through the *same* S3 dispatch so
 // there is exactly one object/bucket code path (022 R2; FR-020/FR-023).
 pub use crate::dispatch::dispatch as s3_dispatch;
+pub use crate::dispatch::dispatch_async as s3_dispatch_async;
 // --- container-options control record (`\0opts`) ----------------------------
 pub use crate::dispatch::{read_bucket_opts, store_bucket_opts};
 // --- session + reply shapes -------------------------------------------------

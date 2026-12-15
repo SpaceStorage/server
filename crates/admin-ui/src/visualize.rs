@@ -11,7 +11,7 @@
 //! index the operator names, because this build has no saved-objects service.
 
 use crate::ui_components::{panel, select_field, skeleton, text_field};
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// `/ui/visualize`.
 pub fn os_visualize_panel() -> Markup {

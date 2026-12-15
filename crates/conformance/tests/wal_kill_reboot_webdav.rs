@@ -4,7 +4,7 @@ mod support;
 
 use spacestorage_handler_webdav::{SessionState, WebDavBody, WebDavRequest, dispatch};
 use std::sync::Arc;
-use support::wal_reboot::{boot_with_storage, reboot_with_storage};
+use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
 fn req<'a>(
@@ -25,15 +25,12 @@ fn req<'a>(
 async fn wal_kill_reboot_reread_webdav_content() {
     let dir = tempdir().unwrap();
     let lab = boot_with_storage(dir.path()).await;
+    commit_container(&lab, "demo", "walcol", "object_collection").await;
     let headers: Vec<(String, String)> = Vec::new();
     let payload = b"wal-webdav-payload";
 
     {
         let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
-        assert_eq!(
-            dispatch(&mut s, &req("MKCOL", "/walcol", &headers, b"")).status,
-            201
-        );
         assert_eq!(
             dispatch(&mut s, &req("PUT", "/walcol/f1", &headers, payload)).status,
             201

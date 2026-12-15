@@ -12,7 +12,7 @@ pub mod stream;
 pub use accept::{DurableAccept, ReplicationApply};
 pub use apply::{ApplyError, ApplyOutcome, VersionedValue, apply_record};
 pub use coordinator::{
-    QuorumCoordinator, QuorumError, ReadReport, ReplicaAck, ReplicaTarget, WriteReport,
+    QuorumCoordinator, QuorumError, ReadReport, ReplicaAck, ReplicaTarget, WriteOutcome, WriteReport,
     coordinate_read, coordinate_read_pinned, coordinate_write, coordinate_write_pinned,
     dial_replica, dial_replica_raw,
 };

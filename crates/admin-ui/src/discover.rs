@@ -6,7 +6,7 @@
 //! capabilities, and the emitted DSL is shown before it runs (`FR-OS-1615`).
 
 use crate::ui_components::{panel, select_field, skeleton, text_field};
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// `/ui/discover`.
 pub fn os_discover_panel() -> Markup {

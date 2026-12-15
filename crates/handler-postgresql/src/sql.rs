@@ -1,10 +1,12 @@
 //! PostgreSQL SQL — classify via `015`, execute via shared `PlannerEngine` (005).
 
+use spacestorage_commit::{CommitService, QuorumLevel};
 use spacestorage_compat::{ClassifyOutcome, DialectProfile, Limits, classify_pg_verb};
 use spacestorage_query::{
-    CancelToken, CursorPortal, PlannerEngine, QueryOptions, QueryResult, lower_sql,
+    CancelToken, CursorPortal, LogicalRequest, PlannerEngine, QueryEngine, QueryOptions,
+    QueryResult, Sourced, lower_sql,
 };
-use spacestorage_types::ContainerCatalog;
+use spacestorage_types::{ContainerCatalog, IdempotencyToken};
 use std::sync::{Arc, RwLock};
 
 use crate::wire::FEATURE_NOT_SUPPORTED;
@@ -115,6 +117,97 @@ fn map_exec_err(e: spacestorage_query::ExecError) -> ExecError {
         sqlstate: sqlstate.into(),
         message: e.to_string(),
     }
+}
+
+/// Session-local PostgreSQL settings carried across statements (`030` T061).
+#[derive(Debug, Clone, Default)]
+pub struct SqlSessionSettings {
+    pub read_consistency: Option<QuorumLevel>,
+    pub idempotency_key: Option<IdempotencyToken>,
+}
+
+fn quorum_level_canonical(level: QuorumLevel) -> String {
+    spacestorage_commit::level_label(level).to_ascii_uppercase()
+}
+
+/// Parse `SET [LOCAL|SESSION] spacestorage.<name> = '<value>'`.
+///
+/// Returns `Ok(false)` for unrelated `SET` statements, which fall through to
+/// the ordinary SQL path. Unknown read levels and malformed tokens are refused
+/// by name with `0A000` and leave the previous setting untouched.
+pub fn parse_set_setting(sql: &str, settings: &mut SqlSessionSettings) -> Result<bool, ExecError> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if !parts
+        .first()
+        .is_some_and(|verb| verb.eq_ignore_ascii_case("SET"))
+    {
+        return Ok(false);
+    }
+    let mut idx = 1;
+    if parts.get(idx).is_some_and(|scope| {
+        scope.eq_ignore_ascii_case("LOCAL") || scope.eq_ignore_ascii_case("SESSION")
+    }) {
+        idx += 1;
+    }
+    let Some(name) = parts.get(idx).copied() else {
+        return Ok(false);
+    };
+    let lower = name.to_ascii_lowercase();
+    let Some(setting) = lower.strip_prefix("spacestorage.") else {
+        return Ok(false);
+    };
+    if !matches!(setting, "read_consistency" | "idempotency_key") {
+        return Ok(false);
+    }
+    idx += 1;
+    if parts
+        .get(idx)
+        .is_some_and(|sep| *sep == "=" || sep.eq_ignore_ascii_case("TO"))
+    {
+        idx += 1;
+    }
+    let raw_value = parts[idx.min(parts.len())..].join(" ");
+    let value = raw_value.trim();
+    let value = value
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .unwrap_or(value)
+        .replace("''", "'");
+    match setting {
+        "read_consistency" => {
+            let Some(level) = QuorumLevel::parse(&value) else {
+                return Err(ExecError {
+                    sqlstate: FEATURE_NOT_SUPPORTED.into(),
+                    message: format!("unknown_read_consistency:{value}"),
+                });
+            };
+            settings.read_consistency = Some(level);
+        }
+        "idempotency_key" => {
+            let token = IdempotencyToken::parse_hex(&value).map_err(|_| ExecError {
+                sqlstate: FEATURE_NOT_SUPPORTED.into(),
+                message: format!("malformed_idempotency_key:{value}"),
+            })?;
+            settings.idempotency_key = Some(token);
+        }
+        _ => unreachable!("matched supported settings above"),
+    }
+    Ok(true)
+}
+
+fn build_options(settings: &SqlSessionSettings, principal: Option<&str>) -> QueryOptions {
+    let mut options = QueryOptions::default();
+    if let Some(level) = settings.read_consistency {
+        options.quorum_read = Sourced::Session(quorum_level_canonical(level));
+    }
+    if let Some(token) = settings.idempotency_key {
+        options.idempotency = Some(token);
+    }
+    if let Some(login) = principal {
+        options.principal = Some(login.to_string());
+    }
+    options
 }
 
 fn cursor_declare_forbidden(upper: &str) -> Option<&'static str> {
@@ -374,6 +467,33 @@ pub fn execute_sql_session(
     )
 }
 
+/// Sync session helper used by the node handler and any commit-aware sync test
+/// surface (`030` T061). A persistent write with a commit service is refused by
+/// the sync wrapper; production serve awaits the async sibling.
+pub(crate) fn execute_sql_session_with_commit(
+    profile: DialectProfile,
+    catalog: &SharedCatalog,
+    namespace: &str,
+    session: &str,
+    sql: &str,
+    commit: Option<&Arc<dyn CommitService>>,
+) -> Result<ExecResult, ExecError> {
+    let mut settings = SqlSessionSettings::default();
+    execute_sql_cancel_tenancy_sync(
+        profile,
+        catalog,
+        namespace,
+        session,
+        sql,
+        CancelToken::new(),
+        &Limits::default(),
+        None,
+        None,
+        commit,
+        &mut settings,
+    )
+}
+
 pub fn execute_sql_cancel(
     profile: DialectProfile,
     catalog: &SharedCatalog,
@@ -388,24 +508,34 @@ pub fn execute_sql_cancel(
     )
 }
 
-pub fn execute_sql_cancel_tenancy(
+enum SqlStep {
+    Immediate(ExecResult),
+    Execute {
+        verb: String,
+        request: LogicalRequest,
+        options: QueryOptions,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sql_step(
     profile: DialectProfile,
     catalog: &SharedCatalog,
     namespace: &str,
     session: &str,
     sql: &str,
-    cancel: CancelToken,
+    cancel: &CancelToken,
     limits: &Limits,
-    tenancy: Option<&std::sync::Arc<spacestorage_tenancy::Tenancy>>,
     principal: Option<&str>,
-) -> Result<ExecResult, ExecError> {
+    settings: &mut SqlSessionSettings,
+) -> Result<SqlStep, ExecError> {
     let sql = sql.trim().trim_end_matches(';');
     if sql.is_empty() {
-        return Ok(ExecResult {
+        return Ok(SqlStep::Immediate(ExecResult {
             tag: "EMPTY".into(),
             columns: vec![],
             rows: vec![],
-        });
+        }));
     }
 
     cancel.check().map_err(map_exec_err)?;
@@ -424,7 +554,8 @@ pub fn execute_sql_cancel_tenancy(
     }
 
     if matches!(verb.as_str(), "DECLARE" | "FETCH" | "CLOSE") {
-        return run_cursor(profile, catalog, namespace, session, sql, &verb, &cancel);
+        return run_cursor(profile, catalog, namespace, session, sql, &verb, cancel)
+            .map(SqlStep::Immediate);
     }
 
     // Query text size gate (FR-011) — effective configured Limits, named limit_exceeded.
@@ -435,39 +566,164 @@ pub fn execute_sql_cancel_tenancy(
         });
     }
 
-    let distributed = matches!(profile, DialectProfile::CompleteProduct);
-    let mut engine = PlannerEngine::with_distributed(Arc::clone(catalog), distributed);
-    if let Some(t) = tenancy {
-        engine = engine.with_tenancy(std::sync::Arc::clone(t));
+    if parse_set_setting(sql, settings)? {
+        return Ok(SqlStep::Immediate(ExecResult {
+            tag: "SET".into(),
+            columns: vec![],
+            rows: vec![],
+        }));
     }
+
     let req = lower_sql(profile, sql).map_err(|e| ExecError {
         sqlstate: FEATURE_NOT_SUPPORTED.into(),
         message: e.to_string(),
     })?;
-    let mut options = QueryOptions::default();
-    if let Some(login) = principal {
-        options.principal = Some(login.to_string());
-    }
+    let options = build_options(settings, principal);
+    Ok(SqlStep::Execute {
+        verb,
+        request: req,
+        options,
+    })
+}
 
-    match engine.execute_blocking(namespace, session, "postgresql", req, options, cancel) {
+fn gate_result(r: QueryResult, limits: &Limits) -> Result<ExecResult, ExecError> {
+    let bytes: u64 = r
+        .rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|c| c.as_ref().map(|s| s.len() as u64).unwrap_or(0))
+        .sum();
+    if let Err(e) = limits.check_result(bytes) {
+        return Err(ExecError {
+            sqlstate: "54000".into(),
+            message: e.to_string(),
+        });
+    }
+    Ok(map_query_result(r))
+}
+
+fn consume_idempotency_token(verb: &str, settings: &mut SqlSessionSettings) {
+    if matches!(verb, "INSERT" | "UPDATE" | "DELETE") {
+        settings.idempotency_key = None;
+    }
+}
+
+/// Synchronous sibling kept for unit tests (`030` T061). With a commit service
+/// present, a persistent write is refused by `PlannerEngine::execute_blocking`
+/// as `commit_requires_async` before any durable hook runs.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sql_cancel_tenancy_sync(
+    profile: DialectProfile,
+    catalog: &SharedCatalog,
+    namespace: &str,
+    session: &str,
+    sql: &str,
+    cancel: CancelToken,
+    limits: &Limits,
+    tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
+    principal: Option<&str>,
+    commit: Option<&Arc<dyn CommitService>>,
+    settings: &mut SqlSessionSettings,
+) -> Result<ExecResult, ExecError> {
+    let (verb, request, options) = match prepare_sql_step(
+        profile, catalog, namespace, session, sql, &cancel, limits, principal, settings,
+    )? {
+        SqlStep::Immediate(result) => return Ok(result),
+        SqlStep::Execute {
+            verb,
+            request,
+            options,
+        } => (verb, request, options),
+    };
+    let distributed = matches!(profile, DialectProfile::CompleteProduct);
+    let mut engine = PlannerEngine::with_distributed(Arc::clone(catalog), distributed);
+    if let Some(t) = tenancy {
+        engine = engine.with_tenancy(Arc::clone(t));
+    }
+    if let Some(commit) = commit {
+        engine = engine.with_commit(Arc::clone(commit));
+    }
+    match engine.execute_blocking(namespace, session, "postgresql", request, options, cancel) {
         Ok(r) => {
-            // Result size gate.
-            let bytes: u64 = r
-                .rows
-                .iter()
-                .flat_map(|row| row.iter())
-                .map(|c| c.as_ref().map(|s| s.len() as u64).unwrap_or(0))
-                .sum();
-            if let Err(e) = limits.check_result(bytes) {
-                return Err(ExecError {
-                    sqlstate: "54000".into(),
-                    message: e.to_string(),
-                });
-            }
-            Ok(map_query_result(r))
+            let result = gate_result(r, limits)?;
+            consume_idempotency_token(&verb, settings);
+            Ok(result)
         }
         Err(e) => Err(map_exec_err(e)),
     }
+}
+
+/// Async production sibling carrying the commit service (`030` T061/T062).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sql_cancel_tenancy_async(
+    profile: DialectProfile,
+    catalog: &SharedCatalog,
+    namespace: &str,
+    session: &str,
+    sql: &str,
+    cancel: CancelToken,
+    limits: &Limits,
+    tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
+    principal: Option<&str>,
+    commit: Option<&Arc<dyn CommitService>>,
+    settings: &mut SqlSessionSettings,
+) -> Result<ExecResult, ExecError> {
+    let (verb, request, options) = match prepare_sql_step(
+        profile, catalog, namespace, session, sql, &cancel, limits, principal, settings,
+    )? {
+        SqlStep::Immediate(result) => return Ok(result),
+        SqlStep::Execute {
+            verb,
+            request,
+            options,
+        } => (verb, request, options),
+    };
+    let distributed = matches!(profile, DialectProfile::CompleteProduct);
+    let mut engine = PlannerEngine::with_distributed(Arc::clone(catalog), distributed);
+    if let Some(t) = tenancy {
+        engine = engine.with_tenancy(Arc::clone(t));
+    }
+    if let Some(commit) = commit {
+        engine = engine.with_commit(Arc::clone(commit));
+    }
+    match engine
+        .execute(namespace, session, "postgresql", request, options, cancel)
+        .await
+    {
+        Ok(r) => {
+            let result = gate_result(r, limits)?;
+            consume_idempotency_token(&verb, settings);
+            Ok(result)
+        }
+        Err(e) => Err(map_exec_err(e)),
+    }
+}
+
+pub fn execute_sql_cancel_tenancy(
+    profile: DialectProfile,
+    catalog: &SharedCatalog,
+    namespace: &str,
+    session: &str,
+    sql: &str,
+    cancel: CancelToken,
+    limits: &Limits,
+    tenancy: Option<&std::sync::Arc<spacestorage_tenancy::Tenancy>>,
+    principal: Option<&str>,
+) -> Result<ExecResult, ExecError> {
+    let mut settings = SqlSessionSettings::default();
+    execute_sql_cancel_tenancy_sync(
+        profile,
+        catalog,
+        namespace,
+        session,
+        sql,
+        cancel,
+        limits,
+        tenancy,
+        principal,
+        None,
+        &mut settings,
+    )
 }
 
 /// Execute one SQL statement through the native pgvector surface when a vector
@@ -486,19 +742,85 @@ pub fn execute_sql_vector(
     principal: Option<&str>,
     vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
 ) -> Result<ExecResult, ExecError> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    if let Some(cap) = vector {
-        if !trimmed.is_empty() && limits.check_query_text(trimmed.len() as u64).is_ok() {
-            if let Some(result) =
-                crate::vector::execute_vector_statement(catalog, namespace, trimmed, cap)
-            {
-                return result;
-            }
-        }
-    }
-    execute_sql_cancel_tenancy(
-        profile, catalog, namespace, session, sql, cancel, limits, tenancy, principal,
+    let mut settings = SqlSessionSettings::default();
+    execute_sql_vector_sync(
+        profile,
+        catalog,
+        namespace,
+        session,
+        sql,
+        cancel,
+        limits,
+        tenancy,
+        principal,
+        vector,
+        None,
+        &mut settings,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_sql_vector_sync(
+    profile: DialectProfile,
+    catalog: &SharedCatalog,
+    namespace: &str,
+    session: &str,
+    sql: &str,
+    cancel: CancelToken,
+    limits: &Limits,
+    tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
+    principal: Option<&str>,
+    vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
+    commit: Option<&Arc<dyn CommitService>>,
+    settings: &mut SqlSessionSettings,
+) -> Result<ExecResult, ExecError> {
+    if let Some(result) = try_vector_statement(catalog, namespace, sql, limits, vector) {
+        return result;
+    }
+    execute_sql_cancel_tenancy_sync(
+        profile, catalog, namespace, session, sql, cancel, limits, tenancy, principal, commit,
+        settings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sql_vector_async(
+    profile: DialectProfile,
+    catalog: &SharedCatalog,
+    namespace: &str,
+    session: &str,
+    sql: &str,
+    cancel: CancelToken,
+    limits: &Limits,
+    tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
+    principal: Option<&str>,
+    vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
+    commit: Option<&Arc<dyn CommitService>>,
+    settings: &mut SqlSessionSettings,
+) -> Result<ExecResult, ExecError> {
+    if let Some(result) = try_vector_statement(catalog, namespace, sql, limits, vector) {
+        return result;
+    }
+    execute_sql_cancel_tenancy_async(
+        profile, catalog, namespace, session, sql, cancel, limits, tenancy, principal, commit,
+        settings,
+    )
+    .await
+}
+
+fn try_vector_statement(
+    catalog: &SharedCatalog,
+    namespace: &str,
+    sql: &str,
+    limits: &Limits,
+    vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
+) -> Option<Result<ExecResult, ExecError>> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let cap = vector?;
+    if trimmed.is_empty() || limits.check_query_text(trimmed.len() as u64).is_err() {
+        return None;
+    }
+    crate::vector::execute_vector_statement(catalog, namespace, trimmed, cap)
 }
 
 /// Drop all portals for a session (disconnect / force cancel).
@@ -703,6 +1025,171 @@ mod tests {
                 name: "acme".into(),
                 new_name: "contoso".into(),
             })
+        );
+    }
+
+    #[test]
+    fn sql_settings_land_in_query_options() {
+        use spacestorage_commit::QuorumLevel;
+        let mut settings = SqlSessionSettings::default();
+        assert!(
+            parse_set_setting(
+                "SET LOCAL spacestorage.read_consistency = 'quorum'",
+                &mut settings
+            )
+            .unwrap()
+        );
+        assert_eq!(settings.read_consistency, Some(QuorumLevel::Quorum));
+        assert!(
+            parse_set_setting(
+                "SET LOCAL spacestorage.idempotency_key = '00112233445566778899aabbccddeeff'",
+                &mut settings
+            )
+            .unwrap()
+        );
+        let expected =
+            spacestorage_types::IdempotencyToken::parse_hex("00112233445566778899aabbccddeeff")
+                .unwrap();
+        assert_eq!(settings.idempotency_key, Some(expected));
+        let options = build_options(&settings, Some("demo"));
+        assert_eq!(options.quorum_read.value(), "QUORUM");
+        assert_eq!(options.idempotency, Some(expected));
+        assert_eq!(options.principal.as_deref(), Some("demo"));
+        assert!(!parse_set_setting("SET search_path = public", &mut settings).unwrap());
+    }
+
+    #[test]
+    fn unknown_read_consistency_and_malformed_token_are_refused_by_name() {
+        let mut settings = SqlSessionSettings::default();
+        let err = parse_set_setting(
+            "SET LOCAL spacestorage.read_consistency = 'bogus'",
+            &mut settings,
+        )
+        .unwrap_err();
+        assert_eq!(err.sqlstate, FEATURE_NOT_SUPPORTED);
+        assert!(
+            err.message.contains("unknown_read_consistency:bogus"),
+            "{}",
+            err.message
+        );
+        assert_eq!(settings.read_consistency, None);
+
+        let err = parse_set_setting(
+            "SET LOCAL spacestorage.idempotency_key = 'xyz'",
+            &mut settings,
+        )
+        .unwrap_err();
+        assert_eq!(err.sqlstate, FEATURE_NOT_SUPPORTED);
+        assert!(
+            err.message.contains("malformed_idempotency_key:xyz"),
+            "{}",
+            err.message
+        );
+        assert_eq!(settings.idempotency_key, None);
+    }
+
+    struct SyncRefusalCommit {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl spacestorage_commit::CommitService for SyncRefusalCommit {
+        async fn commit(
+            &self,
+            _req: spacestorage_commit::CommitRequest,
+        ) -> Result<spacestorage_commit::Committed, spacestorage_commit::CommitError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn read_point(
+            &self,
+            _req: spacestorage_commit::ReadRequest,
+        ) -> Result<spacestorage_commit::ReadResult, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn replica_view(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<spacestorage_commit::ReplicaView, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn create_container(
+            &self,
+            _def: spacestorage_types::ContainerDefinitionRecord,
+        ) -> Result<spacestorage_types::ContainerId, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn drop_container(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<(), spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+    }
+
+    #[test]
+    fn sync_wrapper_refuses_persistent_write_when_commit_is_present() {
+        use spacestorage_types::{ContainerSchema, Field, L3Model, StorageModeChoice, ValueDomain};
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        cat.write()
+            .unwrap()
+            .create(
+                "ns",
+                "t",
+                L3Model::RelationalTable,
+                false,
+                Some(ContainerSchema {
+                    fields: vec![
+                        Field {
+                            name: "id".into(),
+                            domain: ValueDomain::Utf8,
+                            nullable: false,
+                        },
+                        Field {
+                            name: "v".into(),
+                            domain: ValueDomain::Utf8,
+                            nullable: true,
+                        },
+                    ],
+                }),
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        let commit = Arc::new(SyncRefusalCommit {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let commit_service: Arc<dyn spacestorage_commit::CommitService> = commit.clone();
+        let mut settings = SqlSessionSettings::default();
+        let err = execute_sql_cancel_tenancy_sync(
+            DialectProfile::CompleteProduct,
+            &cat,
+            "ns",
+            "t060-sync",
+            "INSERT INTO t VALUES ('1', 'a')",
+            CancelToken::new(),
+            &Limits::default(),
+            None,
+            None,
+            Some(&commit_service),
+            &mut settings,
+        )
+        .unwrap_err();
+        assert_eq!(err.sqlstate, FEATURE_NOT_SUPPORTED, "{}", err.message);
+        assert!(
+            err.message.contains("commit_requires_async"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            commit.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the synchronous wrapper must refuse before committing"
         );
     }
 }

@@ -73,12 +73,10 @@ impl RedisPortHandler {
         }
     }
 
-    /// Persistent SET/DEL wait for the leaderless quorum before `+OK`.
-    pub fn with_write_quorum(
-        mut self,
-        quorum: Arc<dyn spacestorage_handler_redis::WriteQuorum>,
-    ) -> Self {
-        self.inner = self.inner.with_write_quorum(quorum);
+    /// `030` T053: every Redis write/strong read goes through the node's one
+    /// commit service.
+    pub fn with_commit(mut self, commit: Arc<dyn spacestorage_commit::CommitService>) -> Self {
+        self.inner = self.inner.with_commit(commit);
         self
     }
 

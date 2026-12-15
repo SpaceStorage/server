@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn set_voters_leaves_container_placement_unchanged() {
         use crate::cluster::{
-            ClusterOp, ContainerPlacement, ContainerPlan, DrainReplicaPhase, ClusterState,
+            ClusterOp, ClusterState, ContainerPlacement, ContainerPlan, DrainReplicaPhase,
         };
         use crate::group::GroupId;
         use spacestorage_clocks::HlcStamp;

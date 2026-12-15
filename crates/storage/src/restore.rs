@@ -114,6 +114,11 @@ pub async fn restore_catalog(data_dir: Option<&Path>) -> Result<Vec<CatalogEntry
         let key_ref = v
             .get("key_ref")
             .and_then(|x| x.as_str())
+            .or_else(|| {
+                v.get("encryption")
+                    .and_then(|e| e.get("key_ref"))
+                    .and_then(|x| x.as_str())
+            })
             .map(|s| s.to_string());
         out.push(CatalogEntry {
             container_id,

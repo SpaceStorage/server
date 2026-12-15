@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use spacestorage_handler_s3::{
-    sign_request, S3Handler, SigV4Request, DEMO_ACCESS_KEY, DEMO_SECRET_KEY,
+    DEMO_ACCESS_KEY, DEMO_SECRET_KEY, S3Handler, SigV4Request, sign_request,
 };
 use spacestorage_types::ContainerCatalog;
 use std::sync::{Arc, RwLock};
@@ -53,6 +53,7 @@ pub async fn spawn_s3_handler(
                         credentials: Arc::clone(&handler.credentials),
                         multipart_registry: Arc::clone(&handler.multipart_registry),
                         timeseries: handler.timeseries.clone(),
+                        commit: handler.commit.clone(),
                     };
                     let c = cancel.child_token();
                     tokio::spawn(async move { h.serve(sock, c).await });

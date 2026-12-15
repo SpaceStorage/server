@@ -156,12 +156,14 @@ impl AdminService {
             } => audit_list(node, cursor, limit, namespace).await,
             AdminOp::Drain { node_id } => membership_drain(node, node_id).await,
             AdminOp::Undrain { node_id } => membership_undrain(node, node_id).await,
-            AdminOp::ReplicaSet { namespace, container } => {
-                replica_ops::replica_set(node, namespace, container).await
-            }
-            AdminOp::ReplicaDrainStatus { namespace, container } => {
-                replica_ops::replica_drain_status(node, namespace, container).await
-            }
+            AdminOp::ReplicaSet {
+                namespace,
+                container,
+            } => replica_ops::replica_set(node, namespace, container).await,
+            AdminOp::ReplicaDrainStatus {
+                namespace,
+                container,
+            } => replica_ops::replica_drain_status(node, namespace, container).await,
             AdminOp::ReplicaDrain {
                 namespace,
                 container,
@@ -185,9 +187,10 @@ impl AdminService {
                 container,
                 target,
             } => replica_ops::replica_rebalance(node, namespace, container, target).await,
-            AdminOp::ReplicaRebalanceCancel { namespace, container } => {
-                replica_ops::replica_rebalance_cancel(node, namespace, container).await
-            }
+            AdminOp::ReplicaRebalanceCancel {
+                namespace,
+                container,
+            } => replica_ops::replica_rebalance_cancel(node, namespace, container).await,
         }
     }
 }
@@ -356,6 +359,7 @@ async fn tenancy_namespace_describe(
     name: String,
 ) -> Result<serde_json::Value, ErrorBody> {
     let cp = require_cp(node).await?;
+    let _ = lifecycle::sync_from_cluster(node, &cp.cluster_snapshot());
     let record = cp
         .tenancy_namespace_by_name(&name)
         .ok_or_else(|| ErrorBody {

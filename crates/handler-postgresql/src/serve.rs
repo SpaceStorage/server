@@ -4,8 +4,8 @@ use crate::NamespaceControl;
 use crate::auth::{ScramExchange, UserStore, begin_scram, finish_scram, refuse_database_open};
 use crate::cancel_registry;
 use crate::sql::{
-    ExecResult, NamespaceCommand, SharedCatalog, drop_session_portals, execute_sql,
-    execute_sql_vector, parse_namespace_command,
+    ExecResult, NamespaceCommand, SharedCatalog, SqlSessionSettings, drop_session_portals,
+    execute_sql, execute_sql_vector_async, parse_namespace_command,
 };
 use crate::wire::{
     FEATURE_NOT_SUPPORTED, FrontendMessage, try_read_message, try_read_startup, write_auth_ok,
@@ -34,6 +34,8 @@ struct PgSession {
     /// Held after SCRAM success until disconnect (FR-011 principal cap).
     principal_hold: Option<PrincipalHold>,
     connection_quota: Option<spacestorage_tenancy::ConnectionQuotaHold>,
+    /// `030` T061: session-local `SET LOCAL spacestorage.*` settings.
+    settings: SqlSessionSettings,
 }
 
 impl Default for PgSession {
@@ -51,6 +53,7 @@ impl Default for PgSession {
             backend_key: key,
             principal_hold: None,
             connection_quota: None,
+            settings: SqlSessionSettings::default(),
         }
     }
 }
@@ -86,6 +89,7 @@ pub async fn serve<S>(
     namespace_control: Arc<dyn NamespaceControl>,
     tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     vector: Option<spacestorage_query::capability::SharedVectorCapability>,
+    commit: Option<Arc<dyn spacestorage_commit::CommitService>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -342,6 +346,7 @@ pub async fn serve<S>(
                         &namespace_control,
                         tenancy.as_ref(),
                         vector.as_ref(),
+                        commit.as_ref(),
                         msg,
                     )
                     .await
@@ -392,6 +397,7 @@ async fn handle_msg<S>(
     namespace_control: &Arc<dyn NamespaceControl>,
     tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
     vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
+    commit: Option<&Arc<dyn spacestorage_commit::CommitService>>,
     msg: FrontendMessage,
 ) -> Result<(), ()>
 where
@@ -426,7 +432,10 @@ where
                     tenancy,
                     vector,
                     Some(&session.login),
-                );
+                    commit,
+                    &mut session.settings,
+                )
+                .await;
             }
             write_ready(&mut out, b'I');
         }
@@ -509,7 +518,10 @@ where
                     tenancy,
                     vector,
                     Some(&session.login),
-                );
+                    commit,
+                    &mut session.settings,
+                )
+                .await;
             }
         }
         FrontendMessage::Sync => {
@@ -564,7 +576,7 @@ async fn render_namespace_command(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_exec(
+async fn render_exec(
     out: &mut BytesMut,
     catalog: &SharedCatalog,
     profile: DialectProfile,
@@ -576,8 +588,10 @@ fn render_exec(
     tenancy: Option<&Arc<spacestorage_tenancy::Tenancy>>,
     vector: Option<&spacestorage_query::capability::SharedVectorCapability>,
     principal: Option<&str>,
+    commit: Option<&Arc<dyn spacestorage_commit::CommitService>>,
+    settings: &mut SqlSessionSettings,
 ) {
-    match execute_sql_vector(
+    match execute_sql_vector_async(
         profile,
         catalog,
         namespace,
@@ -588,7 +602,11 @@ fn render_exec(
         tenancy,
         principal,
         vector,
-    ) {
+        commit,
+        settings,
+    )
+    .await
+    {
         Ok(res) => write_result(out, &res),
         Err(e) => write_error(out, &e.sqlstate, &e.message),
     }

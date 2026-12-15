@@ -136,6 +136,9 @@ spacestorage-storage = { path = "../storage" }
 spacestorage-authz = { path = "../authz" }
 spacestorage-admin-ui = { path = "../admin-ui" }
 spacestorage-ingest = { path = "../ingest" }
+# `030` T020: the anti-regression guard drives a stub commit service, so it names
+# the trait rather than only borrowing it through the node.
+spacestorage-commit = { path = "../commit" }
 spacestorage-controlplane = { path = "../controlplane" }
 openraft = { version = "=0.10.0-alpha.35", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

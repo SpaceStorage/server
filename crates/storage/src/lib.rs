@@ -261,6 +261,14 @@ impl StorageEngine {
     /// worker aside when one is present and is a no-op elsewhere, so the fsync
     /// always runs outside the async scheduler and the append needs no runtime
     /// driver.
+    ///
+    /// Deprecated by `030`: a client row write is committed through the
+    /// asynchronous commit path (`CommitService`), and the catalog is a
+    /// projection. A **production** catalog installs no put hook; the phase-1
+    /// daemon still does, because its catalog is not production until phase 2.
+    #[deprecated(
+        note = "030 phase 10 removes it: a row write is a commit, not a synchronous WAL append from the catalog lock"
+    )]
     pub fn durable_put_hook(self: &Arc<Self>) -> spacestorage_types::DurablePutHook {
         let engine = Arc::clone(self);
         Arc::new(move |id, _mode, key, val| {
@@ -278,6 +286,13 @@ impl StorageEngine {
     /// Same contract as [`Self::put_kv_durable_blocking`]: append a
     /// `WalRecordType::Delete` record and fsync every open drive on the calling
     /// (blocking) thread before the catalog removes the in-memory row.
+    ///
+    /// Deprecated by `030`: a row delete is `Mutation::Delete` on the commit
+    /// path. A production catalog installs no delete hook; the phase-1 daemon
+    /// still does, because its catalog is not production until phase 2.
+    #[deprecated(
+        note = "030 phase 10 removes it: a row delete is a commit, not a synchronous WAL append from the catalog lock"
+    )]
     pub fn delete_kv_durable_blocking(
         &self,
         container_id: uuid::Uuid,
@@ -309,6 +324,11 @@ impl StorageEngine {
     }
 
     /// Sync durable-delete hook installed on the catalog (`026` T018).
+    ///
+    /// Retained only for the non-production callers that still wire it (tests).
+    /// It delegates to the deprecated blocking delete, which `030` phase 10
+    /// removes with the rest of the synchronous row path.
+    #[allow(deprecated)]
     pub fn durable_delete_hook(self: &Arc<Self>) -> spacestorage_types::DurableDeleteHook {
         let engine = Arc::clone(self);
         Arc::new(move |id, key| {

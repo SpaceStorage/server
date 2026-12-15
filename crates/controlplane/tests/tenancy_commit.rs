@@ -1,4 +1,4 @@
-use spacestorage_controlplane::{ControlPlane, Error, RaftRole};
+use spacestorage_controlplane::{ControlPlane, Error};
 use spacestorage_tenancy::TenancyOp;
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -34,23 +34,16 @@ async fn tenancy_is_visible_only_after_cluster_commit() {
 async fn tenancy_write_refuses_when_not_leader() {
     let dir = tempdir().unwrap();
     let node = Uuid::now_v7();
-    let cp = ControlPlane::bootstrap(
+    let cp = ControlPlane::open_existing(
         dir.path(),
         node,
         "n1",
-        Uuid::now_v7(),
-        "c",
+        true,
         std::sync::Arc::new(Vec::new()),
         "inproc://local",
     )
     .await
     .unwrap();
-    {
-        let mut group = cp.cluster_group.lock().await;
-        let group = group.as_mut().unwrap();
-        group.role = RaftRole::Follower;
-        group.leader = None;
-    }
 
     let error = cp
         .append_tenancy(TenancyOp::NamespaceCreate {

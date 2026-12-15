@@ -8,7 +8,7 @@ use spacestorage_handler_mongodb::command::{find, insert};
 use spacestorage_handler_mongodb::cursor::CursorMap;
 use std::sync::Arc;
 use std::time::Duration;
-use support::wal_reboot::{boot_with_storage, reboot_with_storage};
+use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
 fn first_batch(reply: &Document) -> Vec<Document> {
@@ -26,6 +26,7 @@ fn first_batch(reply: &Document) -> Vec<Document> {
 async fn wal_kill_reboot_reread_mongodb_content() {
     let dir = tempdir().unwrap();
     let lab = boot_with_storage(dir.path()).await;
+    commit_container(&lab, "demo", "walcol", "document_store").await;
     let limits = LimitServices::built_in();
     let timeout = Duration::from_secs(30);
 
@@ -65,7 +66,11 @@ async fn wal_kill_reboot_reread_mongodb_content() {
             timeout,
         );
         let batch = first_batch(&found);
-        assert_eq!(batch.len(), 1, "MongoDB document must survive kill→reboot: {found:?}");
+        assert_eq!(
+            batch.len(),
+            1,
+            "MongoDB document must survive kill→reboot: {found:?}"
+        );
         assert_eq!(batch[0].get_str("v").ok(), Some("wal-mdb-payload"));
         assert_eq!(
             batch[0].get("_id").cloned(),

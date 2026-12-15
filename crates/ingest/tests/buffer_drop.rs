@@ -17,8 +17,8 @@ fn decode_buffer_rejects_without_wait() {
     assert!(buf.try_enqueue(8));
 }
 
-#[test]
-fn kafka_buffer_full_drops_and_does_not_commit() {
+#[tokio::test]
+async fn kafka_buffer_full_drops_and_does_not_commit() {
     let broker = Arc::new(FakeKafkaBroker::new());
     let decl = KafkaIngest {
         id: Uuid::now_v7(),
@@ -39,7 +39,9 @@ fn kafka_buffer_full_drops_and_does_not_commit() {
     let consumer = KafkaConsumer::new(
         decl,
         Arc::clone(&broker),
-        Arc::new(|_| AppendAck { durable: true }),
+        Arc::new(|_| {
+            Box::pin(async { AppendAck { durable: true } }) as spacestorage_ingest::kafka::AppendFuture
+        }),
     )
     .with_buffer_capacity(4)
     .with_runtime(Arc::clone(&rt));
@@ -52,7 +54,7 @@ fn kafka_buffer_full_drops_and_does_not_commit() {
         offset: 1,
         broker_ts: None,
     });
-    let _ = consumer.poll_one();
+    let _ = consumer.poll_one_async().await;
     assert!(broker.committed_offset(0).is_none());
     assert!(!broker.messages.lock().is_empty());
 }

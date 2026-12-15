@@ -2,6 +2,7 @@
 //! generation before the first dial. This type does not run inside the sync
 //! catalog hook.
 
+use crate::apply::VersionedValue;
 use crate::record::ReplicationFrame;
 use serde::{Deserialize, Serialize};
 use spacestorage_clocks::HlcStamp;
@@ -82,8 +83,31 @@ impl ReplicaAck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteReport {
     pub durable_acks: u32,
+    /// Acknowledgements that succeeded but did not meet a durability contract
+    /// (a memory replica). Never summed into `durable_acks` (`030` FR-017).
+    pub non_durable_acks: u32,
     pub required: u32,
     pub attempts: u32,
+}
+
+/// A write result: the counted report plus the version this coordinator applied
+/// on its own replica.
+///
+/// `applied` exists because `030`'s commit path projects the committed version
+/// into the catalog after the quorum returns; the report alone cannot say what
+/// was written. It is `None` when the local replica was not contacted (a
+/// non-local coordinator) or returned no version. [`WriteReport`] is unchanged
+/// in meaning, so a `029` caller that only reads the report keeps working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteOutcome {
+    pub report: WriteReport,
+    pub applied: Option<VersionedValue>,
+}
+
+impl WriteOutcome {
+    pub fn report(&self) -> &WriteReport {
+        &self.report
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +136,10 @@ pub enum QuorumError {
     Miss {
         required: u32,
         durable_acks: u32,
+        /// Acks that arrived without a durability contract (`030` FR-017).
+        non_durable_acks: u32,
+        /// Node ids that did not give the durable ack the level required.
+        misses: Vec<String>,
         attempts: u32,
     },
     Conflict,
@@ -133,6 +161,7 @@ impl std::fmt::Display for QuorumError {
                 required,
                 durable_acks,
                 attempts,
+                ..
             } => write!(
                 f,
                 "quorum_miss required={required} durable_acks={durable_acks} attempts={attempts}"
@@ -181,6 +210,7 @@ impl QuorumCoordinator {
             },
         )
         .await
+        .map(|outcome| outcome.report)
     }
 }
 
@@ -206,7 +236,7 @@ pub async fn coordinate_write_pinned<G, L, LF, D, DF>(
     mut read_applied_generation: G,
     local_apply: L,
     dial: D,
-) -> Result<WriteReport, QuorumError>
+) -> Result<WriteOutcome, QuorumError>
 where
     G: FnMut() -> u64,
     L: Fn(ReplicationFrame) -> LF,
@@ -217,7 +247,7 @@ where
     if read_applied_generation() != pinned_generation {
         return Err(QuorumError::GenerationChanged);
     }
-    let report = coordinate_write(
+    let outcome = coordinate_write(
         timeout,
         frame,
         replicas,
@@ -230,7 +260,7 @@ where
     if read_applied_generation() != pinned_generation {
         return Err(QuorumError::GenerationChanged);
     }
-    Ok(report)
+    Ok(outcome)
 }
 
 pub async fn coordinate_write<L, LF, D, DF>(
@@ -241,7 +271,7 @@ pub async fn coordinate_write<L, LF, D, DF>(
     source_domain: &str,
     local_apply: L,
     dial: D,
-) -> Result<WriteReport, QuorumError>
+) -> Result<WriteOutcome, QuorumError>
 where
     L: Fn(ReplicationFrame) -> LF,
     LF: Future<Output = Result<ReplicaAck, String>>,
@@ -252,37 +282,93 @@ where
     let live = eligible.len() as u32;
     let required = level.required_acks(live);
     let durable_live = eligible.iter().filter(|r| r.durable_eligible).count() as u32;
-    if required == 0 || live < required || durable_live < required {
+    let memory = is_memory_frame(frame);
+    if required == 0 || live < required || (!memory && durable_live < required) {
         return Err(QuorumError::Unsatisfiable {
             required,
-            eligible: durable_live,
+            eligible: if memory { live } else { durable_live },
         });
     }
 
-    let mut last_acks = 0u32;
+    let mut last: Option<(u32, u32, Vec<String>)> = None;
     for attempt in 1u32..=2 {
-        match attempt_write(timeout, frame, &eligible, required, &local_apply, &dial).await? {
+        match attempt_write(
+            timeout,
+            frame,
+            &eligible,
+            required,
+            memory,
+            &local_apply,
+            &dial,
+        )
+        .await?
+        {
             Attempt::Conflict => return Err(QuorumError::Conflict),
-            Attempt::Acks(n) if n >= required => {
-                return Ok(WriteReport {
-                    durable_acks: n,
-                    required,
-                    attempts: attempt,
+            Attempt::Acks {
+                durable,
+                non_durable,
+                misses: _,
+                applied,
+            } if if memory {
+                durable.saturating_add(non_durable) >= required
+            } else {
+                durable >= required
+            } =>
+            {
+                return Ok(WriteOutcome {
+                    report: WriteReport {
+                        durable_acks: durable,
+                        non_durable_acks: non_durable,
+                        required,
+                        attempts: attempt,
+                    },
+                    applied,
                 });
             }
-            Attempt::Acks(n) => last_acks = n,
+            Attempt::Acks {
+                durable,
+                non_durable,
+                misses,
+                ..
+            } => last = Some((durable, non_durable, misses)),
         }
     }
+    let (durable_acks, non_durable_acks, misses) = last.unwrap_or_default();
     Err(QuorumError::Miss {
         required,
-        durable_acks: last_acks,
+        durable_acks,
+        non_durable_acks,
+        misses,
         attempts: 2,
     })
 }
 
 enum Attempt {
-    Acks(u32),
+    Acks {
+        durable: u32,
+        non_durable: u32,
+        /// Eligible replicas that did not give the acknowledgement the level
+        /// required: a failed ack, or a persistent level's non-durable ack.
+        misses: Vec<String>,
+        /// What this coordinator applied locally, if it contacted itself.
+        applied: Option<VersionedValue>,
+    },
     Conflict,
+}
+
+/// A memory container's frame: its level counts every ok ack over its pins as
+/// a non-durable acknowledgement (`030` FR-017).
+fn is_memory_frame(frame: &ReplicationFrame) -> bool {
+    matches!(
+        frame,
+        ReplicationFrame::Put {
+            storage_mode: StorageModeChoice::Memory,
+            ..
+        } | ReplicationFrame::Delete {
+            storage_mode: StorageModeChoice::Memory,
+            ..
+        }
+    )
 }
 
 async fn attempt_write<L, LF, D, DF>(
@@ -290,6 +376,7 @@ async fn attempt_write<L, LF, D, DF>(
     frame: &ReplicationFrame,
     eligible: &[ReplicaTarget],
     required: u32,
+    memory: bool,
     local_apply: &L,
     dial: &D,
 ) -> Result<Attempt, QuorumError>
@@ -302,20 +389,71 @@ where
     let mut ordered = eligible.to_vec();
     ordered.sort_by(|a, b| b.local.cmp(&a.local).then(a.node_id.cmp(&b.node_id)));
     let mut durable = 0u32;
+    let mut non_durable = 0u32;
+    let mut misses: Vec<String> = Vec::new();
+    let mut applied: Option<VersionedValue> = None;
     for target in ordered {
         // Quorum is already met; do not keep dialing. The level is unchanged.
-        if durable >= required && !target.local {
+        let met = if memory {
+            durable.saturating_add(non_durable) >= required
+        } else {
+            durable >= required
+        };
+        if met && !target.local {
             break;
         }
         let ack = contact(timeout, frame, &target, local_apply, dial).await?;
         if ack.is_conflict() {
             return Ok(Attempt::Conflict);
         }
-        if ack.ok && ack.durable && target.durable_eligible {
+        if memory {
+            // Memory acknowledgements never satisfy a durable count; every ok
+            // ack is counted as non-durable and a failed ack is a miss.
+            if ack.ok {
+                non_durable = non_durable.saturating_add(1);
+            } else {
+                misses.push(target.node_id.clone());
+            }
+        } else if ack.ok && ack.durable && target.durable_eligible {
             durable = durable.saturating_add(1);
+        } else {
+            // An ack that arrived without a durability contract is counted, but
+            // never as a durable one (`030` FR-017), and its replica is named a
+            // miss.
+            if ack.ok {
+                non_durable = non_durable.saturating_add(1);
+            }
+            misses.push(target.node_id.clone());
+        }
+        if target.local && applied.is_none() {
+            applied = ack_version(&ack);
         }
     }
-    Ok(Attempt::Acks(durable))
+    Ok(Attempt::Acks {
+        durable,
+        non_durable,
+        misses,
+        applied,
+    })
+}
+
+/// The version an ack reports, as the version log stores it. `None` when the
+/// replica returned no version (not found, a timeout, or a read ack).
+fn ack_version(ack: &ReplicaAck) -> Option<VersionedValue> {
+    if !ack.found || !ack.ok {
+        return None;
+    }
+    Some(VersionedValue {
+        op_id: ack.op_id?,
+        container_id: ack.container_id?,
+        key: ack.key.clone()?,
+        value: ack.value.clone(),
+        tombstone: ack.tombstone,
+        hlc: ack.hlc.clone()?,
+        storage_mode: ack.storage_mode?,
+        domain: ack.domain.clone()?,
+        placement_generation: ack.placement_generation?,
+    })
 }
 
 async fn contact<L, LF, D, DF>(
@@ -450,9 +588,20 @@ where
         last = acks;
     }
     let ok = last.iter().filter(|(_, ack)| ack.ok).count() as u32;
+    let non_durable_acks = last
+        .iter()
+        .filter(|(_, ack)| ack.ok && !ack.durable)
+        .count() as u32;
+    let misses = last
+        .iter()
+        .filter(|(_, ack)| !ack.ok)
+        .map(|(target, _)| target.node_id.clone())
+        .collect();
     Err(QuorumError::Miss {
         required,
         durable_acks: ok,
+        non_durable_acks,
+        misses,
         attempts: 2,
     })
 }
@@ -605,6 +754,8 @@ fn winner_frame(ack: &ReplicaAck) -> Option<ReplicationFrame> {
             storage_mode,
             domain,
             placement_generation,
+            idempotency: None,
+            expected: None,
         })
     } else {
         Some(ReplicationFrame::Put {
@@ -616,6 +767,8 @@ fn winner_frame(ack: &ReplicaAck) -> Option<ReplicationFrame> {
             storage_mode,
             domain,
             placement_generation,
+            idempotency: None,
+            expected: None,
         })
     }
 }
@@ -747,6 +900,8 @@ mod tests {
             storage_mode: StorageModeChoice::Persistent,
             domain: "lab".into(),
             placement_generation: 3,
+            idempotency: None,
+            expected: None,
         }
     }
 
@@ -855,7 +1010,7 @@ mod tests {
         let dials = Arc::new(AtomicU32::new(0));
         let dials2 = Arc::clone(&dials);
         let store_l = Arc::clone(&store);
-        let report = coordinate_write(
+        let WriteOutcome { report, .. } = coordinate_write(
             Duration::from_millis(50),
             &put(1, 10, b"v"),
             &[target("local", true, true)],
@@ -928,10 +1083,14 @@ mod tests {
             QuorumError::Miss {
                 required,
                 durable_acks,
+                non_durable_acks,
+                misses,
                 attempts,
             } => {
                 assert_eq!(required, 2);
                 assert_eq!(durable_acks, 1);
+                assert_eq!(non_durable_acks, 0);
+                assert_eq!(misses, vec!["peer".to_string()], "the silent replica is named");
                 assert_eq!(attempts, 2);
             }
             other => panic!("{other:?}"),
@@ -969,7 +1128,7 @@ mod tests {
         let store = Store::default();
         let store_l = Arc::clone(&store);
         let store_d = Arc::clone(&store);
-        let report = coordinate_write(
+        let WriteOutcome { report, .. } = coordinate_write(
             Duration::from_millis(50),
             &put(1, 10, b"v"),
             &[
@@ -1160,7 +1319,7 @@ mod tests {
         let dials2 = Arc::clone(&dials);
         let mut other = target("other", false, true);
         other.domain = "other".into();
-        let report = coordinate_write(
+        let WriteOutcome { report, .. } = coordinate_write(
             Duration::from_millis(30),
             &put(1, 5, b"v"),
             &[target("local", true, true), other],
@@ -1212,7 +1371,7 @@ mod tests {
         let gen_before = Arc::clone(&generation);
         let gen_after = Arc::clone(&generation);
         let store_l = Arc::clone(&store);
-        let report = coordinate_write_pinned(
+        let WriteOutcome { report, .. } = coordinate_write_pinned(
             Duration::from_millis(50),
             &put(1, 10, b"v"),
             &[target("local", true, true)],

@@ -1,13 +1,17 @@
 //! Catalog-backed auto-commit SQL / row helpers used by PlannerEngine.
 
 use crate::error::ExecError;
-use crate::options::IsolationLevel;
+use crate::options::{IsolationLevel, QueryOptions};
 use crate::request::CopyFormat;
 #[cfg(feature = "query-distributed")]
 use crate::request::{AggFn, JoinKind};
 use serde_json::{Map, Value};
+use spacestorage_commit::{
+    CommitRequest, CommitService, Committed, Mutation, QuorumLevel, ReadRequest,
+};
 use spacestorage_types::{
-    ContainerCatalog, ContainerSchema, Field, L3Model, StorageModeChoice, TypeDescriptor, ValueDomain,
+    ContainerCatalog, ContainerDefinition, ContainerDefinitionRecord, ContainerSchema, Field,
+    L3Model, StorageModeChoice, TypeDescriptor, ValueDomain, container_id_for,
 };
 use std::sync::{Arc, RwLock};
 
@@ -57,6 +61,688 @@ pub fn execute_adhoc_sql(
             ..Default::default()
         }),
         other => Err(ExecError::NotSupported(other.into())),
+    }
+}
+
+/// Effective non-local read level from `options.quorum_read`.
+///
+/// `ONE`/`LOCAL_ONE` are served from the local projection; every other level is
+/// a level-bearing read that must go through the commit service (`030` T059).
+pub fn nonlocal_read_level(options: &QueryOptions) -> Option<QuorumLevel> {
+    let level = QuorumLevel::parse(options.quorum_read.value())?;
+    match level {
+        QuorumLevel::One | QuorumLevel::LocalOne => None,
+        other => Some(other),
+    }
+}
+
+fn commit_error(error: spacestorage_commit::CommitError) -> ExecError {
+    ExecError::Msg(error.to_string())
+}
+
+fn write_request(
+    namespace: &str,
+    container: &str,
+    key: &str,
+    mutation: Mutation,
+    options: &QueryOptions,
+) -> CommitRequest {
+    CommitRequest {
+        namespace: namespace.into(),
+        container: container.into(),
+        key: key.as_bytes().to_vec(),
+        mutation,
+        level: None,
+        idempotency: options.idempotency,
+        expected: None,
+        leadership: None,
+    }
+}
+
+fn project_committed(
+    catalog: &SharedCatalog,
+    committed: &Committed,
+    encoded: &[u8],
+    tombstone: bool,
+) -> Result<(), ExecError> {
+    let mut cat = catalog.write().expect("catalog");
+    cat.put_committed(
+        committed.container_id,
+        &committed.key,
+        encoded,
+        tombstone || committed.version.tombstone,
+    )
+    .map_err(|error| ExecError::Msg(error.to_string()))
+}
+
+async fn read_point_value(
+    commit: &Arc<dyn CommitService>,
+    namespace: &str,
+    container: &str,
+    key: &str,
+    level: QuorumLevel,
+) -> Result<Option<Vec<u8>>, ExecError> {
+    let result = commit
+        .read_point(ReadRequest {
+            namespace: namespace.into(),
+            container: container.into(),
+            key: key.as_bytes().to_vec(),
+            level: Some(level),
+        })
+        .await
+        .map_err(commit_error)?;
+    if result.tombstone {
+        Ok(None)
+    } else {
+        Ok(result.value)
+    }
+}
+
+struct TableInfo {
+    model: L3Model,
+    columns: Vec<String>,
+}
+
+fn describe_table(
+    catalog: &SharedCatalog,
+    namespace: &str,
+    name: &str,
+) -> Result<TableInfo, ExecError> {
+    let cat = catalog.read().expect("catalog");
+    let c = cat
+        .describe(namespace, name)
+        .map_err(|e| ExecError::Msg(e.to_string()))?;
+    let columns = c
+        .schema
+        .as_ref()
+        .map(|s| s.fields.iter().map(|f| f.name.clone()).collect())
+        .unwrap_or_default();
+    Ok(TableInfo {
+        model: c.model,
+        columns,
+    })
+}
+
+fn is_blob_model(model: L3Model) -> bool {
+    matches!(
+        model,
+        L3Model::DocumentStore | L3Model::KvStore | L3Model::ObjectCollection
+    )
+}
+
+fn encode_insert_row(
+    model: L3Model,
+    columns: &[String],
+    values: &[String],
+) -> Result<(String, Vec<u8>), ExecError> {
+    let key = values
+        .first()
+        .cloned()
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+    if is_blob_model(model) {
+        let value = values.get(1).cloned().unwrap_or_default();
+        return Ok((key, value.into_bytes()));
+    }
+    let mut map = Map::new();
+    for (i, v) in values.iter().enumerate() {
+        if let Some(col) = columns.get(i) {
+            map.insert(col.clone(), Value::String(v.clone()));
+        }
+    }
+    let bytes =
+        serde_json::to_vec(&Value::Object(map)).map_err(|e| ExecError::Msg(e.to_string()))?;
+    Ok((key, bytes))
+}
+
+async fn create_table_async(
+    catalog: &SharedCatalog,
+    commit: &Arc<dyn CommitService>,
+    namespace: &str,
+    sql: &str,
+) -> Result<QueryResult, ExecError> {
+    use spacestorage_types::TypeError;
+    let upper = sql.to_ascii_uppercase();
+    if is_create_foreign_table(&upper) {
+        return Err(ExecError::NotSupported("FDW".into()));
+    }
+    if !upper.contains("TABLE") {
+        return Err(ExecError::NotSupported("CREATE without TABLE".into()));
+    }
+    let name = extract_table_name_after(&upper, sql, "TABLE")?;
+    let if_not_exists = upper.contains("IF NOT EXISTS");
+    let cols = parse_column_list(sql);
+    let schema = ContainerSchema {
+        fields: cols
+            .iter()
+            .map(|c| Field {
+                name: c.clone(),
+                domain: ValueDomain::Utf8,
+                nullable: true,
+            })
+            .collect(),
+    };
+    if schema.fields.is_empty() {
+        return Err(ExecError::Msg(
+            "syntax error: CREATE TABLE requires columns".into(),
+        ));
+    }
+    {
+        let cat = catalog.read().expect("catalog");
+        match cat.describe(namespace, &name) {
+            Ok(_) if if_not_exists => {
+                return Ok(QueryResult {
+                    tag: "CREATE TABLE".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(_) => {
+                return Err(ExecError::Msg(TypeError::AlreadyExists.to_string()));
+            }
+            Err(TypeError::NotFound) => {}
+            Err(e) => return Err(ExecError::Msg(e.to_string())),
+        }
+    }
+    let definition = ContainerDefinition {
+        type_name: L3Model::RelationalTable.machine_name().into(),
+        mode: StorageModeChoice::Persistent,
+        multi_active: false,
+        schema: Some(schema),
+        encryption: None,
+    };
+    let record = ContainerDefinitionRecord::new(
+        namespace,
+        &name,
+        container_id_for(namespace, &name),
+        definition,
+        "default",
+    );
+    let committed_id = commit
+        .create_container(record.clone())
+        .await
+        .map_err(commit_error)?;
+    let mut cat = catalog.write().expect("catalog");
+    match cat.describe(namespace, &name) {
+        Ok(existing) => {
+            if existing.id != committed_id {
+                return Err(ExecError::Msg(format!(
+                    "container_id_mismatch{{committed:{committed_id},local:{}}}",
+                    existing.id
+                )));
+            }
+        }
+        Err(TypeError::NotFound) => {
+            cat.install_committed(&record)
+                .map_err(|e| ExecError::Msg(e.to_string()))?;
+        }
+        Err(e) => return Err(ExecError::Msg(e.to_string())),
+    }
+    Ok(QueryResult {
+        tag: "CREATE TABLE".into(),
+        ..Default::default()
+    })
+}
+
+async fn drop_table_async(
+    catalog: &SharedCatalog,
+    commit: &Arc<dyn CommitService>,
+    namespace: &str,
+    sql: &str,
+) -> Result<QueryResult, ExecError> {
+    use spacestorage_types::TypeError;
+    let upper = sql.to_ascii_uppercase();
+    if is_drop_foreign_table(&upper) {
+        return Err(ExecError::NotSupported("FDW".into()));
+    }
+    let name = extract_table_name_after(&upper, sql, "TABLE")?;
+    let if_exists = upper.contains("IF EXISTS");
+    {
+        let cat = catalog.read().expect("catalog");
+        match cat.describe(namespace, &name) {
+            Ok(_) => {}
+            Err(TypeError::NotFound) if if_exists => {
+                return Ok(QueryResult {
+                    tag: "DROP TABLE".into(),
+                    ..Default::default()
+                });
+            }
+            Err(e) => return Err(ExecError::Msg(e.to_string())),
+        }
+    }
+    commit
+        .drop_container(namespace, &name)
+        .await
+        .map_err(commit_error)?;
+    let mut cat = catalog.write().expect("catalog");
+    match cat.drop_container(namespace, &name) {
+        Ok(()) | Err(TypeError::NotFound) => {}
+        Err(e) => return Err(ExecError::Msg(e.to_string())),
+    }
+    Ok(QueryResult {
+        tag: "DROP TABLE".into(),
+        ..Default::default()
+    })
+}
+
+async fn insert_rows_async(
+    catalog: &SharedCatalog,
+    commit: &Arc<dyn CommitService>,
+    namespace: &str,
+    sql: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let upper = sql.to_ascii_uppercase();
+    let name = extract_table_name_after(&upper, sql, "INTO")?;
+    let rows = parse_values_rows(sql)?;
+    let info = describe_table(catalog, namespace, &name)?;
+    let mut committed_rows = 0usize;
+    for values in &rows {
+        let (key, encoded) = encode_insert_row(info.model, &info.columns, values)?;
+        let request = write_request(
+            namespace,
+            &name,
+            &key,
+            Mutation::Put(encoded.clone()),
+            options,
+        );
+        let committed = match commit.commit(request).await {
+            Ok(committed) => committed,
+            Err(error) => {
+                return Err(ExecError::Msg(format!(
+                    "{error}; partial_rows:{committed_rows}"
+                )));
+            }
+        };
+        project_committed(catalog, &committed, &encoded, false)?;
+        committed_rows += 1;
+    }
+    Ok(QueryResult {
+        tag: format!("INSERT 0 {committed_rows}"),
+        ..Default::default()
+    })
+}
+
+async fn select_rows_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    sql: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let upper = sql.to_ascii_uppercase();
+    let level = nonlocal_read_level(options);
+    let (Some(level), Some(commit)) = (level, commit) else {
+        return select_rows(catalog, namespace, sql);
+    };
+    if upper.contains(" JOIN ") || detect_agg(&upper).is_some() || !upper.contains(" FROM ") {
+        return select_rows(catalog, namespace, sql);
+    }
+    let where_eq = parse_simple_where(sql);
+    let Some((wk, wv)) = where_eq else {
+        return select_rows(catalog, namespace, sql);
+    };
+    if wk != "id" && wk != "key" {
+        return select_rows(catalog, namespace, sql);
+    }
+    let name = extract_table_name_after(&upper, sql, "FROM")?;
+    let info = describe_table(catalog, namespace, &name)?;
+    let value = read_point_value(commit, namespace, &name, &wv, level).await?;
+    if is_blob_model(info.model) {
+        let columns = vec!["id".into(), "value".into()];
+        let rows = match value {
+            Some(raw) => vec![vec![
+                Some(wv),
+                Some(String::from_utf8_lossy(&raw).into_owned()),
+            ]],
+            None => Vec::new(),
+        };
+        return Ok(QueryResult {
+            tag: format!("SELECT {}", rows.len()),
+            columns,
+            rows,
+            ..Default::default()
+        });
+    }
+    let columns = if info.columns.is_empty() {
+        vec!["value".into()]
+    } else {
+        info.columns
+    };
+    let rows = match value {
+        Some(raw) => {
+            let obj: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            let mut row = Vec::new();
+            for col in &columns {
+                row.push(cell(&obj, col));
+            }
+            vec![row]
+        }
+        None => Vec::new(),
+    };
+    Ok(QueryResult {
+        tag: format!("SELECT {}", rows.len()),
+        columns,
+        rows,
+        ..Default::default()
+    })
+}
+
+async fn update_rows_async(
+    catalog: &SharedCatalog,
+    commit: &Arc<dyn CommitService>,
+    namespace: &str,
+    sql: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let name = extract_ident_after_verb(sql, "UPDATE")?;
+    let set = parse_set_clause(sql)?;
+    let where_eq = parse_simple_where(sql);
+    let entries: Vec<(String, Vec<u8>)> = {
+        let cat = catalog.read().expect("catalog");
+        let c = cat
+            .describe(namespace, &name)
+            .map_err(|e| ExecError::Msg(e.to_string()))?;
+        let id = c.id;
+        let keys = cat.keys(id).map_err(|e| ExecError::Msg(e.to_string()))?;
+        let mut out = Vec::new();
+        for k in keys {
+            if let Some(raw) = cat.get(id, &k).map_err(|e| ExecError::Msg(e.to_string()))? {
+                out.push((k, raw.to_vec()));
+            }
+        }
+        out
+    };
+    let mut n = 0i64;
+    let mut committed_rows = 0usize;
+    for (k, raw) in entries {
+        let mut obj: Value = serde_json::from_slice(&raw).unwrap_or(Value::Object(Map::new()));
+        if let Some((wk, wv)) = &where_eq {
+            let ok = obj
+                .get(wk)
+                .and_then(|v| v.as_str())
+                .map(|s| s == wv)
+                .unwrap_or(false);
+            if !ok {
+                continue;
+            }
+        }
+        if let Value::Object(map) = &mut obj {
+            for (ck, cv) in &set {
+                map.insert(ck.clone(), Value::String(cv.clone()));
+            }
+        }
+        let bytes = serde_json::to_vec(&obj).map_err(|e| ExecError::Msg(e.to_string()))?;
+        let request = write_request(namespace, &name, &k, Mutation::Put(bytes.clone()), options);
+        let committed = match commit.commit(request).await {
+            Ok(committed) => committed,
+            Err(error) => {
+                return Err(ExecError::Msg(format!(
+                    "{error}; partial_rows:{committed_rows}"
+                )));
+            }
+        };
+        project_committed(catalog, &committed, &bytes, false)?;
+        committed_rows += 1;
+        n += 1;
+    }
+    Ok(QueryResult {
+        tag: format!("UPDATE {n}"),
+        ..Default::default()
+    })
+}
+
+async fn delete_rows_async(
+    catalog: &SharedCatalog,
+    commit: &Arc<dyn CommitService>,
+    namespace: &str,
+    sql: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let upper = sql.to_ascii_uppercase();
+    let name = extract_table_name_after(&upper, sql, "FROM")?;
+    let where_eq = parse_simple_where(sql);
+    let keys: Vec<(String, Option<Vec<u8>>)> = {
+        let cat = catalog.read().expect("catalog");
+        let c = cat
+            .describe(namespace, &name)
+            .map_err(|e| ExecError::Msg(e.to_string()))?;
+        let id = c.id;
+        let keys = cat.keys(id).map_err(|e| ExecError::Msg(e.to_string()))?;
+        let mut out = Vec::new();
+        for k in keys {
+            let raw = cat
+                .get(id, &k)
+                .map_err(|e| ExecError::Msg(e.to_string()))?
+                .map(|v| v.to_vec());
+            out.push((k, raw));
+        }
+        out
+    };
+    let mut n = 0i64;
+    let mut committed_rows = 0usize;
+    for (k, raw) in keys {
+        if let Some((wk, wv)) = &where_eq {
+            let Some(raw) = raw else { continue };
+            let obj: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            let ok = obj
+                .get(wk)
+                .and_then(|v| v.as_str())
+                .map(|s| s == wv)
+                .unwrap_or(false);
+            if !ok {
+                continue;
+            }
+        }
+        let request = write_request(namespace, &name, &k, Mutation::Delete, options);
+        let committed = match commit.commit(request).await {
+            Ok(committed) => committed,
+            Err(error) => {
+                return Err(ExecError::Msg(format!(
+                    "{error}; partial_rows:{committed_rows}"
+                )));
+            }
+        };
+        project_committed(catalog, &committed, &[], true)?;
+        committed_rows += 1;
+        n += 1;
+    }
+    Ok(QueryResult {
+        tag: format!("DELETE {n}"),
+        ..Default::default()
+    })
+}
+
+/// Async SQL sibling (`030` T058/T059/T061): every DML row write commits before
+/// the local projection is updated; a level-bearing point read uses `read_point`.
+pub async fn execute_adhoc_sql_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    sql: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let sql = sql.trim().trim_end_matches(';');
+    if sql.is_empty() {
+        return Ok(QueryResult {
+            tag: "EMPTY".into(),
+            ..Default::default()
+        });
+    }
+    let Some(commit) = commit else {
+        return execute_adhoc_sql(catalog, namespace, sql);
+    };
+    let verb = first_verb(sql);
+    match verb.as_str() {
+        "CREATE" => create_table_async(catalog, commit, namespace, sql).await,
+        "DROP" => drop_table_async(catalog, commit, namespace, sql).await,
+        "ALTER" => alter_table(catalog, namespace, sql),
+        "INSERT" => insert_rows_async(catalog, commit, namespace, sql, options).await,
+        "SELECT" => select_rows_async(catalog, Some(commit), namespace, sql, options).await,
+        "UPDATE" => update_rows_async(catalog, commit, namespace, sql, options).await,
+        "DELETE" => delete_rows_async(catalog, commit, namespace, sql, options).await,
+        "SET" => {
+            if let Some(_isolation) = parse_set_transaction_isolation(sql)? {
+                return Err(ExecError::Msg("set_transaction_requires_active_txn".into()));
+            }
+            Ok(QueryResult {
+                tag: verb,
+                ..Default::default()
+            })
+        }
+        "SHOW" | "DISCARD" | "RESET" | "PREPARE" | "EXECUTE" | "DEALLOCATE" => Ok(QueryResult {
+            tag: verb,
+            ..Default::default()
+        }),
+        other => Err(ExecError::NotSupported(other.into())),
+    }
+}
+
+/// Commit an object/blob put then project it (`030` T059).
+pub async fn object_put_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    container: &str,
+    key: &str,
+    bytes: Vec<u8>,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let Some(commit) = commit else {
+        return object_put(catalog, namespace, container, key, bytes);
+    };
+    let request = write_request(
+        namespace,
+        container,
+        key,
+        Mutation::Put(bytes.clone()),
+        options,
+    );
+    let committed = commit.commit(request).await.map_err(commit_error)?;
+    project_committed(catalog, &committed, &bytes, false)?;
+    Ok(QueryResult {
+        tag: "PUT 1".into(),
+        ..Default::default()
+    })
+}
+
+/// Commit a delete then project the tombstone (`030` T059).
+pub async fn object_delete_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    container: &str,
+    key: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let Some(commit) = commit else {
+        return object_delete(catalog, namespace, container, key);
+    };
+    let prior = {
+        let cat = catalog.read().expect("catalog");
+        let id = cat
+            .describe(namespace, container)
+            .map_err(|e| ExecError::Msg(e.to_string()))?
+            .id;
+        cat.exists(id, key)
+            .map_err(|e| ExecError::Msg(e.to_string()))?
+    };
+    let request = write_request(namespace, container, key, Mutation::Delete, options);
+    let committed = commit.commit(request).await.map_err(commit_error)?;
+    project_committed(catalog, &committed, &[], true)?;
+    Ok(QueryResult {
+        tag: format!("DELETE {}", usize::from(prior)),
+        ..Default::default()
+    })
+}
+
+/// Byte-safe key get routed through `read_point` for non-local levels.
+pub async fn key_get_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    container: &str,
+    key: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let Some(level) = nonlocal_read_level(options) else {
+        return key_get(catalog, namespace, container, key);
+    };
+    let Some(commit) = commit else {
+        return key_get(catalog, namespace, container, key);
+    };
+    match read_point_value(commit, namespace, container, key, level).await? {
+        Some(value) => Ok(QueryResult {
+            tag: "GET 1".into(),
+            blob: Some(value),
+            ..Default::default()
+        }),
+        None => Ok(QueryResult {
+            tag: "GET 0".into(),
+            ..Default::default()
+        }),
+    }
+}
+
+/// Byte-safe key delete through the commit service.
+pub async fn key_delete_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    container: &str,
+    key: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let Some(commit) = commit else {
+        return key_delete(catalog, namespace, container, key);
+    };
+    let prior = {
+        let cat = catalog.read().expect("catalog");
+        let id = cat
+            .describe(namespace, container)
+            .map_err(|e| ExecError::Msg(e.to_string()))?
+            .id;
+        cat.exists(id, key)
+            .map_err(|e| ExecError::Msg(e.to_string()))?
+    };
+    let request = write_request(namespace, container, key, Mutation::Delete, options);
+    let committed = commit.commit(request).await.map_err(commit_error)?;
+    project_committed(catalog, &committed, &[], true)?;
+    Ok(QueryResult {
+        tag: format!("DELETE {}", usize::from(prior)),
+        ..Default::default()
+    })
+}
+
+/// Point get routed through `read_point` for non-local levels.
+pub async fn object_get_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    container: &str,
+    key: &str,
+    options: &QueryOptions,
+) -> Result<QueryResult, ExecError> {
+    let Some(level) = nonlocal_read_level(options) else {
+        return object_get(catalog, namespace, container, key);
+    };
+    let Some(commit) = commit else {
+        return object_get(catalog, namespace, container, key);
+    };
+    match read_point_value(commit, namespace, container, key, level).await? {
+        Some(value) => Ok(QueryResult {
+            tag: "GET 1".into(),
+            columns: vec!["key".into(), "value".into()],
+            rows: vec![vec![
+                Some(key.into()),
+                Some(String::from_utf8_lossy(&value).into_owned()),
+            ]],
+            ..Default::default()
+        }),
+        None => Ok(QueryResult {
+            tag: "GET 0".into(),
+            columns: vec!["key".into(), "value".into()],
+            rows: Vec::new(),
+            ..Default::default()
+        }),
     }
 }
 
@@ -435,9 +1121,9 @@ fn select_rows(
             .map_err(|e| ExecError::Msg(e.to_string()))?;
         let id = c.id;
         if matches!(
-        c.model,
-        L3Model::DocumentStore | L3Model::KvStore | L3Model::ObjectCollection
-    ) {
+            c.model,
+            L3Model::DocumentStore | L3Model::KvStore | L3Model::ObjectCollection
+        ) {
             let where_eq = parse_simple_where(sql);
             let keys = cat.keys(id).map_err(|e| ExecError::Msg(e.to_string()))?;
             let mut rows = Vec::new();
@@ -703,31 +1389,116 @@ fn delete_rows(
 
 /// Ensure a container exists for protocol IR (T084–T086). `model` is
 /// `kv` | `doc` | `table` (default relational with id/v columns).
-pub fn ensure_container(
+///
+/// `030` T041: this is the async create-or-describe path. With a commit service
+/// wired, the definition is committed through [`CommitService::create_container`]
+/// and projected only after `Ok`; the catalog guard is dropped before the await
+/// (CC-001). Without a commit service (first-binary profile), the synchronous
+/// local path remains.
+pub async fn ensure_container(
     catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
     namespace: &str,
     name: &str,
     model: &str,
 ) -> Result<QueryResult, ExecError> {
+    ensure_container_with_mode(
+        catalog,
+        commit,
+        namespace,
+        name,
+        model,
+        StorageModeChoice::Persistent,
+    )
+    .await
+}
+
+/// Ensure a container exists with an explicit storage mode (console create).
+pub async fn ensure_container_with_mode(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    namespace: &str,
+    name: &str,
+    model: &str,
+    mode: StorageModeChoice,
+) -> Result<QueryResult, ExecError> {
     use spacestorage_types::TypeError;
-    let mut cat = catalog.write().expect("catalog");
-    match cat.describe(namespace, name) {
-        Ok(_) => {
-            return Ok(QueryResult {
-                tag: "ENSURE".into(),
-                ..Default::default()
-            });
-        }
-        Err(TypeError::NotFound) => {}
-        Err(e) => return Err(ExecError::Msg(e.to_string())),
+    if commit.is_none() {
+        return ensure_container_local_with_mode(catalog, namespace, name, model, mode);
     }
-    let (l3, schema) = match model {
-        "kv" | "kv_store" | "kv_collection" | "KvStore" => (L3Model::KvStore, None),
-        "doc" | "document" | "DocumentStore" | "document_store" | "log_stream" => {
-            (L3Model::DocumentStore, None)
+    {
+        let cat = catalog.read().expect("catalog");
+        match cat.describe(namespace, name) {
+            Ok(_) => {
+                return Ok(QueryResult {
+                    tag: "ENSURE".into(),
+                    ..Default::default()
+                });
+            }
+            Err(TypeError::NotFound) => {}
+            Err(e) => return Err(ExecError::Msg(e.to_string())),
         }
-        "object_collection" | "object" | "ObjectCollection" => (L3Model::ObjectCollection, None),
-        "relational_table" | "table" => (
+    }
+    let (l3, schema) = container_model_spec(model)?;
+    let definition = ContainerDefinition {
+        type_name: l3.machine_name().into(),
+        mode,
+        multi_active: false,
+        schema,
+        encryption: None,
+    };
+    let record = ContainerDefinitionRecord::new(
+        namespace,
+        name,
+        container_id_for(namespace, name),
+        definition,
+        "default",
+    );
+    // The catalog guard is not held across this await (CC-001).
+    let committed_id = commit
+        .expect("commit checked above")
+        .create_container(record.clone())
+        .await
+        .map_err(|e| ExecError::Msg(e.to_string()))?;
+    // Re-acquire the guard only to install the local projection if the commit
+    // service did not already project it.
+    let mut cat = catalog.write().expect("catalog");
+    if let Ok(existing) = cat.describe(namespace, name) {
+        if existing.id != committed_id {
+            return Err(ExecError::Msg(format!(
+                "container_id_mismatch{{committed:{committed_id},local:{}}}",
+                existing.id
+            )));
+        }
+        return Ok(QueryResult {
+            tag: "ENSURE".into(),
+            ..Default::default()
+        });
+    }
+    if l3 == L3Model::ObjectCollection && cat.types.resolve("object_collection").is_none() {
+        let mut descriptor =
+            TypeDescriptor::l3_model("object_collection", "Object Collection", false);
+        descriptor.introduced_in = cat.product_version();
+        cat.types.register_descriptor(descriptor);
+    }
+    cat.install_committed(&record)
+        .map_err(|e| ExecError::Msg(e.to_string()))?;
+    Ok(QueryResult {
+        tag: "ENSURE".into(),
+        ..Default::default()
+    })
+}
+
+fn container_model_spec(model: &str) -> Result<(L3Model, Option<ContainerSchema>), ExecError> {
+    match model {
+        "kv" | "kv_store" | "kv_collection" | "KvStore" => Ok((L3Model::KvStore, None)),
+        "doc" | "document" | "DocumentStore" | "document_store" | "log_stream" => {
+            Ok((L3Model::DocumentStore, None))
+        }
+        "object_collection" | "object" | "ObjectCollection" => {
+            Ok((L3Model::ObjectCollection, None))
+        }
+        "relational_table" | "table" => Ok((
             L3Model::RelationalTable,
             Some(ContainerSchema {
                 fields: vec![
@@ -743,24 +1514,56 @@ pub fn ensure_container(
                     },
                 ],
             }),
-        ),
-        other => return Err(ExecError::Msg(format!("unknown_type:{other}"))),
-    };
+        )),
+        other => Err(ExecError::Msg(format!("unknown_type:{other}"))),
+    }
+}
+
+/// First-binary synchronous create path. Never reached from an async request
+/// when a commit service is wired (`030` T041).
+pub fn ensure_container_local(
+    catalog: &SharedCatalog,
+    namespace: &str,
+    name: &str,
+    model: &str,
+) -> Result<QueryResult, ExecError> {
+    ensure_container_local_with_mode(
+        catalog,
+        namespace,
+        name,
+        model,
+        StorageModeChoice::Persistent,
+    )
+}
+
+fn ensure_container_local_with_mode(
+    catalog: &SharedCatalog,
+    namespace: &str,
+    name: &str,
+    model: &str,
+    mode: StorageModeChoice,
+) -> Result<QueryResult, ExecError> {
+    use spacestorage_types::TypeError;
+    let mut cat = catalog.write().expect("catalog");
+    match cat.describe(namespace, name) {
+        Ok(_) => {
+            return Ok(QueryResult {
+                tag: "ENSURE".into(),
+                ..Default::default()
+            });
+        }
+        Err(TypeError::NotFound) => {}
+        Err(e) => return Err(ExecError::Msg(e.to_string())),
+    }
+    let (l3, schema) = container_model_spec(model)?;
     if l3 == L3Model::ObjectCollection && cat.types.resolve("object_collection").is_none() {
         let mut descriptor =
             TypeDescriptor::l3_model("object_collection", "Object Collection", false);
         descriptor.introduced_in = cat.product_version();
         cat.types.register_descriptor(descriptor);
     }
-    cat.create(
-        namespace,
-        name,
-        l3,
-        false,
-        schema,
-        StorageModeChoice::Persistent,
-    )
-    .map_err(|e| ExecError::Msg(e.to_string()))?;
+    cat.create(namespace, name, l3, false, schema, mode)
+        .map_err(|e| ExecError::Msg(e.to_string()))?;
     Ok(QueryResult {
         tag: "ENSURE".into(),
         ..Default::default()
@@ -1102,6 +1905,63 @@ fn parse_column_list(sql: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn parse_values_rows(sql: &str) -> Result<Vec<Vec<String>>, ExecError> {
+    let upper = sql.to_ascii_uppercase();
+    let pos = upper
+        .find("VALUES")
+        .ok_or_else(|| ExecError::Msg("missing VALUES".into()))?;
+    let after = &sql[pos + 6..];
+    let bytes = after.as_bytes();
+    let mut rows = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        while idx < bytes.len() && (bytes[idx].is_ascii_whitespace() || bytes[idx] == b',') {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'(' {
+            break;
+        }
+        let start = idx + 1;
+        let mut depth = 1i32;
+        let mut i = start;
+        let mut in_quote = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' => {
+                    if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_quote = !in_quote;
+                }
+                b'(' if !in_quote => depth += 1,
+                b')' if !in_quote => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 || i >= bytes.len() {
+            return Err(ExecError::Msg("VALUES need )".into()));
+        }
+        let body = &after[start..i];
+        let values = body
+            .split(',')
+            .map(|s| s.trim().trim_matches('\'').to_string())
+            .collect();
+        rows.push(values);
+        idx = i + 1;
+    }
+    if rows.is_empty() {
+        return Err(ExecError::Msg("VALUES need (".into()));
+    }
+    Ok(rows)
 }
 
 fn parse_values(sql: &str) -> Result<Vec<String>, ExecError> {

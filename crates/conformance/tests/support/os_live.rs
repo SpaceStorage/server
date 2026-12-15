@@ -21,7 +21,8 @@ use spacestorage_search::security::SecurityModel;
 use spacestorage_search::store::{ShardManifest, ShardManifestState};
 use spacestorage_search::{SearchOptions, SyncMode};
 use spacestorage_types::{
-    ContainerCatalog, DurableCreateHook, DurablePutHook, L3Model, StorageModeChoice, TypeError,
+    ContainerCatalog, DurableCreateHook, DurablePutHook, L3Model, RowMaterialization,
+    StorageModeChoice, TypeError,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -547,7 +548,7 @@ impl HarnessCatalog {
         }
         for (id, map) in rows {
             guard
-                .replace_rows(id, map)
+                .replace_rows(id, map, RowMaterialization::Hydration)
                 .map_err(|error| format!("replace rows: {error}"))?;
         }
         Ok(())
@@ -556,13 +557,16 @@ impl HarnessCatalog {
     /// Install the append+fsync hooks the node installs.
     fn install(&self, catalog: &SharedCatalog) {
         let create_path = self.path.clone();
-        let create: DurableCreateHook = Arc::new(move |id, namespace, name, model, _mode| {
+        let create: DurableCreateHook = Arc::new(move |record| {
             let line = serde_json::json!({
                 "kind": "container",
-                "id": id.to_string(),
-                "namespace": namespace,
-                "name": name,
-                "model": model.machine_name(),
+                "id": record.container_id.to_string(),
+                "namespace": record.namespace,
+                "name": record.name,
+                "model": record
+                    .model()
+                    .map(|model| model.machine_name())
+                    .unwrap_or("kv_store"),
             })
             .to_string();
             append_line(&create_path, &line)

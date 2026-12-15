@@ -18,6 +18,7 @@ spacestorage-authz = { path = "../authz" }
 spacestorage-compat = { path = "../compat" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
+spacestorage-commit = { path = "../commit" }
 spacestorage-tenancy = { path = "../tenancy" }
 # The S3 object/bucket layer, reused through the narrow `object_layer` facade so
 # WebDAV exposes ETag/size/Content-Type/Last-Modified identity by construction

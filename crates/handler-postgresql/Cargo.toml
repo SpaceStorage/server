@@ -17,6 +17,7 @@ spacestorage-tenancy = { path = "../tenancy" }
 spacestorage-types = { path = "../types" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
+spacestorage-commit = { path = "../commit" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

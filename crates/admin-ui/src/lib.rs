@@ -3,9 +3,8 @@
 pub mod audit;
 #[cfg(feature = "ch-ui")]
 pub mod clickhouse;
-pub mod console;
-pub mod ui_time;
 pub mod cluster_ops;
+pub mod console;
 pub mod dashboards;
 pub mod data_management;
 pub mod discover;
@@ -22,40 +21,40 @@ pub mod security;
 pub mod shards;
 pub mod shell;
 pub mod ui_components;
+pub mod ui_time;
 pub mod visualize;
 pub mod workbench;
 
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use shell::ShellSection;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
+use shell::ShellSection;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub use audit::merge_audit_page;
 pub use console::{
-    ConsoleAuthz, ConsoleBackend, ConsoleCreateContainer, ConsoleConfigRequest, ConsoleError,
+    ConsoleAuthz, ConsoleBackend, ConsoleConfigRequest, ConsoleCreateContainer, ConsoleError,
     ConsoleQueryRequest, ConsoleService, MAX_PAGE_BYTES, MAX_PAGE_ROWS,
 };
-pub use namespaces::{
-    compose_namespace_detail, compose_namespace_list, DescriptorScanBudget, NamespaceContainerRow,
-    NamespaceListRow,
-};
-pub use nodes::{compose_node_detail, compose_nodes_list, NodeDetailView, NodeListRow};
-pub use overview::{
-    compose_namespace_overview, compose_overview, filter_overview_for_namespaces, LagLine,
-    NamespaceOverviewInput,
-    MemberLine, OverviewComposeInput,
-};
-pub use audit::merge_audit_page;
-pub use jobs_view::{compose_job_detail, compose_jobs_list, JobRow};
-pub use monitoring::compose_monitoring_panel;
+pub use jobs_view::{JobRow, compose_job_detail, compose_jobs_list};
 pub use map::{
     ClusterMapView, ContainerMapEntry, MapAuthz, MapComposer, MapScope, MigrationProgress,
     NodeMapEntry, ReplicaMapEntry, ShardMapEntry, TopologySnapshot,
+};
+pub use monitoring::compose_monitoring_panel;
+pub use namespaces::{
+    DescriptorScanBudget, NamespaceContainerRow, NamespaceListRow, compose_namespace_detail,
+    compose_namespace_list,
+};
+pub use nodes::{NodeDetailView, NodeListRow, compose_node_detail, compose_nodes_list};
+pub use overview::{
+    LagLine, MemberLine, NamespaceOverviewInput, OverviewComposeInput, compose_namespace_overview,
+    compose_overview, filter_overview_for_namespaces,
 };
 
 /// Error code when UI is requested on first-binary / slice-11 off.
@@ -99,11 +98,7 @@ pub struct SearchUiMetrics {
 impl SearchUiMetrics {
     /// One rendered search-console page view.
     pub fn record_page_view(&self, section: &'static str) {
-        *self
-            .page_views
-            .lock()
-            .entry(section)
-            .or_insert(0) += 1;
+        *self.page_views.lock().entry(section).or_insert(0) += 1;
     }
 
     /// One `/v1/ui/os` bridge call: its wall time and whether the handler
@@ -423,7 +418,11 @@ async fn post_console_containers(
     let Some(principal) = (state.resolve_principal)(bearer(&headers)) else {
         return unauthorized();
     };
-    match state.console.create_container(&principal.console_authz(), &body) {
+    match state
+        .console
+        .create_container(&principal.console_authz(), &body)
+        .await
+    {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => console_err(e),
     }
@@ -475,8 +474,14 @@ pub fn apply_shell_security_headers(resp: &mut Response) {
             .parse()
             .unwrap(),
     );
-    let _ = h.insert(header::HeaderName::from_static("x-content-type-options"), "nosniff".parse().unwrap());
-    let _ = h.insert(header::HeaderName::from_static("referrer-policy"), "same-origin".parse().unwrap());
+    let _ = h.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        "nosniff".parse().unwrap(),
+    );
+    let _ = h.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        "same-origin".parse().unwrap(),
+    );
 }
 
 fn shell_html_resp(path: &str, section: ShellSection) -> Response {
@@ -518,7 +523,9 @@ async fn ui_map_shell(axum::extract::State(state): axum::extract::State<AdminUiS
     shell_html_resp("/ui/map", ShellSection::Map)
 }
 
-async fn ui_browse_shell(axum::extract::State(state): axum::extract::State<AdminUiState>) -> Response {
+async fn ui_browse_shell(
+    axum::extract::State(state): axum::extract::State<AdminUiState>,
+) -> Response {
     if !state.slice11_enabled {
         return slice11_required();
     }
@@ -528,33 +535,33 @@ async fn ui_browse_shell(axum::extract::State(state): axum::extract::State<Admin
 async fn ui_cluster_redirect(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-  let qs = q
-      .iter()
-      .map(|(k, v)| format!("{k}={v}"))
-      .collect::<Vec<_>>()
-      .join("&");
-  let loc = if qs.is_empty() {
-    "/ui/map".into()
-  } else {
-    format!("/ui/map?{qs}")
-  };
-  Redirect::permanent(&loc).into_response()
+    let qs = q
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let loc = if qs.is_empty() {
+        "/ui/map".into()
+    } else {
+        format!("/ui/map?{qs}")
+    };
+    Redirect::permanent(&loc).into_response()
 }
 
 async fn ui_console_redirect(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-  let qs = q
-      .iter()
-      .map(|(k, v)| format!("{k}={v}"))
-      .collect::<Vec<_>>()
-      .join("&");
-  let loc = if qs.is_empty() {
-    "/ui/browse".into()
-  } else {
-    format!("/ui/browse?{qs}")
-  };
-  Redirect::permanent(&loc).into_response()
+    let qs = q
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let loc = if qs.is_empty() {
+        "/ui/browse".into()
+    } else {
+        format!("/ui/browse?{qs}")
+    };
+    Redirect::permanent(&loc).into_response()
 }
 
 async fn ui_asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
@@ -564,11 +571,7 @@ async fn ui_asset(axum::extract::Path(name): axum::extract::Path<String>) -> Res
             pages::SHELL_JS,
         )
             .into_response(),
-        "shell.css" => (
-            [(header::CONTENT_TYPE, "text/css")],
-            pages::SHELL_CSS,
-        )
-            .into_response(),
+        "shell.css" => ([(header::CONTENT_TYPE, "text/css")], pages::SHELL_CSS).into_response(),
         "cluster-map.js" => (
             [(header::CONTENT_TYPE, "application/javascript")],
             include_str!("assets/cluster-map.js"),

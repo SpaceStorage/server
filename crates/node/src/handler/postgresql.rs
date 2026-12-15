@@ -80,6 +80,12 @@ impl PostgresqlPortHandler {
         self
     }
 
+    /// `030` T063: inject the node's shared commit service.
+    pub fn with_commit(mut self, commit: Arc<dyn spacestorage_commit::CommitService>) -> Self {
+        self.inner = self.inner.with_commit(commit);
+        self
+    }
+
     /// Test-only: the wired capability, to assert the shared-engine injection.
     #[cfg(test)]
     pub(crate) fn wired_vector(

@@ -1,0 +1,25 @@
+[package]
+name = "spacestorage-commit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unified durable commit path contract (030)"
+publish = false
+
+# Crate graph rule (030 plan, "Crate graph rule"): this crate holds DTOs and the
+# object-safe trait. It never links the replication transport, the storage engine
+# or the control plane, so a protocol handler can depend on it without pulling
+# internode dial code. `NodeCommit` converts replication types into these neutral
+# ones at the boundary.
+[dependencies]
+serde = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true }
+spacestorage-types = { path = "../types" }
+spacestorage-clocks = { path = "../clocks" }
+spacestorage-placement = { path = "../placement" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

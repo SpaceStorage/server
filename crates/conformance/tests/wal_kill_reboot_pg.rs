@@ -7,28 +7,15 @@ mod support;
 
 use spacestorage_compat::DialectProfile;
 use spacestorage_handler_postgresql::execute_sql;
-use spacestorage_types::{L3Model, StorageModeChoice};
 use std::sync::Arc;
-use support::wal_reboot::{boot_with_storage, reboot_with_storage};
+use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_kill_reboot_reread_postgresql_content() {
     let dir = tempdir().unwrap();
     let lab = boot_with_storage(dir.path()).await;
-
-    {
-        let mut cat = lab.node.catalog.write().expect("catalog");
-        cat.create(
-            "demo",
-            "wal_docs",
-            L3Model::DocumentStore,
-            false,
-            None,
-            StorageModeChoice::Persistent,
-        )
-        .expect("admin-create persistent Document Store");
-    }
+    commit_container(&lab, "demo", "wal_docs", "document_store").await;
 
     let p = DialectProfile::FirstBinary;
     let cat = Arc::clone(&lab.node.catalog);

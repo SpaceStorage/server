@@ -1,6 +1,6 @@
 //! Container / type catalogs with CRUD for first-binary L3 models.
 
-use crate::definition::{ContainerDefinition, StorageModeChoice};
+use crate::definition::{ContainerDefinition, ContainerDefinitionRecord, StorageModeChoice};
 use crate::descriptor::{ProductVersion, TypeDescriptor};
 use crate::error::TypeError;
 use crate::ident::{ContainerId, ContainerName, NamespaceName, container_id_for};
@@ -10,6 +10,7 @@ use crate::{Container, L3Model};
 use spacestorage_compat::refuse_type_too_new;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug)]
 pub struct TypeCatalog {
@@ -197,15 +198,47 @@ pub struct ContainerCatalog {
     product_version: ProductVersion,
     containers: HashMap<(String, String), Container>,
     /// In-memory row store for CRUD smoke (canonical blob path readiness).
+    ///
+    /// From `030` phase 1 this is a **projection**: a production row write is
+    /// committed through `CommitService` and installed with
+    /// [`Self::put_committed`], never acknowledged from inside the lock.
     rows: HashMap<ContainerId, HashMap<String, Vec<u8>>>,
+    /// A production process (`030` FR-003): every synchronous row mutation is
+    /// refused with [`TypeError::CommitRequiresAsync`]. `false` in
+    /// [`Self::new`] so unit tests keep the synchronous path; the daemon sets
+    /// it from its own configuration.
+    production: bool,
+    /// Process-local count of refused synchronous row writes (`030` FR-023).
+    /// Feeds `spacestorage_catalog_put_uncommitted_total`; deliberately carries
+    /// no registry or metrics dependency so `types` stays leaf-level.
+    uncommitted_puts: AtomicU64,
     /// Optional durable put (WAL) after memory insert — Persistent/Hybrid only.
+    /// A production catalog installs none (`030` T015): a committed row is
+    /// already durable and a synchronous put is refused.
     durable_put: Option<DurablePutHook>,
     /// Optional durable delete (WAL) before the in-memory row is removed.
+    /// A production catalog installs none (`030` T015).
     durable_delete: Option<DurableDeleteHook>,
-    /// Optional durable create (catalog definitions.jsonl).
+    /// Optional durable create (catalog definitions.jsonl). This hook stays: a
+    /// container definition is a fast-start cache, not a client row write.
     durable_create: Option<DurableCreateHook>,
     /// Optional 010 dual-write interceptor on the coordinating write path.
     write_interceptor: Option<WriteInterceptorHook>,
+}
+
+/// How a row map reached [`ContainerCatalog::replace_rows`] (`030` FR-019).
+///
+/// The marker exists so a production caller is visible at the call site: the
+/// only legitimate users are pre-`Ready` hydration and local replay of content
+/// that is already durable. Neither acknowledges a write, and neither is a
+/// client request path.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowMaterialization {
+    /// Pre-`Ready` WAL content hydrate (`lifecycle::restore_storage`).
+    Hydration,
+    /// Local replay of already-durable content (job-driver materialization).
+    Replay,
 }
 
 /// Sync hook invoked after an in-memory put for durable modes (013 residual).
@@ -216,9 +249,12 @@ pub type DurablePutHook =
 pub type DurableDeleteHook = Arc<dyn Fn(ContainerId, &str) -> Result<(), String> + Send + Sync>;
 
 /// Sync hook invoked after container create for Persistent/Hybrid (definitions persist).
-pub type DurableCreateHook = Arc<
-    dyn Fn(ContainerId, &str, &str, L3Model, StorageModeChoice) -> Result<(), String> + Send + Sync,
->;
+///
+/// `030` T040: the cache is written from the full committed record, never from a
+/// local-only shape, so a line in `definitions.jsonl` carries everything the
+/// committed definition carried.
+pub type DurableCreateHook =
+    Arc<dyn Fn(&ContainerDefinitionRecord) -> Result<(), String> + Send + Sync>;
 
 /// Coordinating write-path interceptor (010 dual-write). Called after the local row is
 /// staged with `&mut Catalog` so the hook can mirror onto the target without re-locking;
@@ -240,11 +276,69 @@ impl ContainerCatalog {
             product_version: ProductVersion::FIRST_BINARY,
             containers: HashMap::new(),
             rows: HashMap::new(),
+            production: false,
+            uncommitted_puts: AtomicU64::new(0),
             durable_put: None,
             durable_delete: None,
             durable_create: None,
             write_interceptor: None,
         }
+    }
+
+    /// Mark this catalog as belonging to a production process (`030` FR-003).
+    ///
+    /// A production catalog refuses `put`, `put_mirrored` and `delete_row` with
+    /// [`TypeError::CommitRequiresAsync`] and counts each refusal. There is no
+    /// config key and no build feature that turns the refusal off; the daemon
+    /// decides the value once, when it builds the catalog.
+    pub fn set_production(&mut self, production: bool) {
+        self.production = production;
+    }
+
+    /// Builder form of [`Self::set_production`].
+    pub fn with_production(mut self, production: bool) -> Self {
+        self.set_production(production);
+        self
+    }
+
+    /// Whether this is a production catalog (`030` FR-003).
+    pub fn is_production(&self) -> bool {
+        self.production
+    }
+
+    /// Number of synchronous row writes refused because this is a production
+    /// catalog (`030` FR-023). The daemon exposes it as
+    /// `spacestorage_catalog_put_uncommitted_total`; the anti-regression gate of
+    /// phase 10 asserts it stays zero on a commit-converted path.
+    pub fn uncommitted_put_count(&self) -> u64 {
+        self.uncommitted_puts.load(Ordering::Relaxed)
+    }
+
+    /// Whether a synchronous durable put hook is installed. A production
+    /// catalog installs none (`030` T015), and the daemon path asserts that.
+    pub fn has_durable_put_hook(&self) -> bool {
+        self.durable_put.is_some()
+    }
+
+    /// Whether a synchronous durable delete hook is installed (`030` T015).
+    pub fn has_durable_delete_hook(&self) -> bool {
+        self.durable_delete.is_some()
+    }
+
+    /// Count one refused synchronous row write at the refusal site, so a caller
+    /// that discards the `Err` is still counted (`030` T014).
+    fn note_uncommitted_put(&self) {
+        self.uncommitted_puts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The production refusal (`030` FR-003). Unconditional at runtime: it runs
+    /// before any state change, so a refused call leaves `rows` untouched.
+    fn refuse_uncommitted(&self) -> Result<(), TypeError> {
+        if self.production {
+            self.note_uncommitted_put();
+            return Err(TypeError::CommitRequiresAsync);
+        }
+        Ok(())
     }
 
     /// Register the `025` columnar extension on this catalog's type set.
@@ -270,6 +364,10 @@ impl ContainerCatalog {
         self.product_version = version;
     }
 
+    /// Install the optional durable hooks. The daemon installs no row hook on a
+    /// production catalog (`030` T015): `put`/`put_mirrored`/`delete_row` refuse
+    /// there instead of falling back to a local fsync, so a missing hook is
+    /// loud rather than silent.
     pub fn set_durable_hooks(
         &mut self,
         put: Option<DurablePutHook>,
@@ -350,16 +448,98 @@ impl ContainerCatalog {
             schema: def.schema.clone(),
             mode: def.mode,
             encryption: def.encryption.clone(),
+            quorum_domain: "default".into(),
         };
         // Preserve rows a peer already applied under this id before local create.
         self.rows.entry(id).or_default();
         self.containers.insert(key, c);
         if !matches!(def.mode, StorageModeChoice::Memory) {
             if let Some(hook) = &self.durable_create {
-                hook(id, &ns, &n, model, def.mode).map_err(|e| TypeError::Msg(e))?;
+                let record = ContainerDefinitionRecord::new(
+                    ns.clone(),
+                    n.clone(),
+                    id,
+                    def.clone(),
+                    "default",
+                );
+                hook(&record).map_err(|e| TypeError::Msg(e))?;
             }
         }
         Ok(id)
+    }
+
+    /// Install a committed container definition as the local catalog projection.
+    ///
+    /// `030` T040/T043: this is the production create path and the local
+    /// projection path. The record comes from committed cluster metadata, is
+    /// idempotent on its derived id, and writes the `definitions.jsonl` fast-start
+    /// cache through [`Self::durable_create`]. A definition that exists only in
+    /// the cache never reaches this method and therefore never creates a
+    /// container (FR-012).
+    pub fn install_committed(
+        &mut self,
+        record: &ContainerDefinitionRecord,
+    ) -> Result<ContainerId, TypeError> {
+        let expected = container_id_for(&record.namespace, &record.name);
+        if record.container_id != expected {
+            return Err(TypeError::Msg("container_id_mismatch".into()));
+        }
+        if matches!(record.mode(), StorageModeChoice::Memory) {
+            if let Some(enc) = record.encryption() {
+                if matches!(enc.scope, crate::definition::EncryptionScope::Drives) {
+                    return Err(TypeError::Msg(
+                        "EncryptionScopeInvalid{mode=memory, scope=drives}".into(),
+                    ));
+                }
+            }
+        }
+        let model = record.model().ok_or(TypeError::UnknownType)?;
+        let key = (record.namespace.clone(), record.name.clone());
+        if let Some(existing) = self.containers.get(&key) {
+            if existing.id != record.container_id {
+                return Err(TypeError::AlreadyExists);
+            }
+            let unchanged = existing.model == model
+                && existing.multi_active == record.definition.multi_active
+                && existing.schema == record.definition.schema
+                && existing.mode == record.definition.mode
+                && existing.encryption == record.definition.encryption
+                && existing.quorum_domain == record.quorum_domain;
+            if unchanged {
+                return Ok(record.container_id);
+            }
+        }
+        let c = Container {
+            id: record.container_id,
+            name: ContainerName::new(record.name.clone()),
+            namespace: NamespaceName::new(record.namespace.clone()),
+            model,
+            multi_active: record.definition.multi_active,
+            schema: record.definition.schema.clone(),
+            mode: record.definition.mode,
+            encryption: record.definition.encryption.clone(),
+            quorum_domain: record.quorum_domain.clone(),
+        };
+        self.rows.entry(record.container_id).or_default();
+        self.containers.insert(key, c);
+        if !matches!(record.mode(), StorageModeChoice::Memory) {
+            if let Some(hook) = &self.durable_create {
+                hook(record).map_err(|e| TypeError::Msg(e))?;
+            }
+        }
+        Ok(record.container_id)
+    }
+
+    /// Restore a committed definition without writing the cache hook (boot
+    /// projection from applied cluster state). Idempotent on the derived id.
+    pub fn restore_committed(
+        &mut self,
+        record: &ContainerDefinitionRecord,
+    ) -> Result<ContainerId, TypeError> {
+        let hook = self.durable_create.take();
+        let result = self.install_committed(record);
+        self.durable_create = hook;
+        result
     }
 
     /// Restore a container with a known id (boot from definitions.jsonl).
@@ -375,7 +555,10 @@ impl ContainerCatalog {
         let ns = namespace.into();
         let n = name.into();
         let key = (ns.clone(), n.clone());
-        if self.containers.contains_key(&key) {
+        if let Some(existing) = self.containers.get(&key) {
+            if existing.id == id {
+                return Ok(());
+            }
             return Err(TypeError::AlreadyExists);
         }
         let c = Container {
@@ -387,18 +570,41 @@ impl ContainerCatalog {
             schema,
             mode,
             encryption: None,
+            quorum_domain: "default".into(),
         };
         self.rows.entry(id).or_default();
         self.containers.insert(key, c);
         Ok(())
     }
 
-    /// Replace in-memory rows for a container (WAL content hydrate).
+    /// Replace in-memory rows for a container (WAL content hydrate / replay).
+    ///
+    /// **Non-acknowledging.** It installs a projection that is already durable
+    /// and never acknowledges a write, so it is not a client request path: a
+    /// client row write goes through [`Self::put_committed`] after a commit.
+    /// The [`RowMaterialization`] marker makes every caller state which path it
+    /// is, so a new production caller is visible in review (`030` FR-019).
+    ///
+    /// ```compile_fail
+    /// # use spacestorage_types::{ContainerCatalog, container_id_for};
+    /// # use std::collections::HashMap;
+    /// let mut cat = ContainerCatalog::new();
+    /// let id = container_id_for("ns", "kv");
+    /// // Refused at compile time: no `RowMaterialization` marker.
+    /// let _ = cat.replace_rows(id, HashMap::new());
+    /// ```
+    #[doc(hidden)]
     pub fn replace_rows(
         &mut self,
         id: ContainerId,
         rows: HashMap<String, Vec<u8>>,
+        materialization: RowMaterialization,
     ) -> Result<(), TypeError> {
+        // The marker is a review gate, not a behaviour switch: hydration and
+        // replay install the projection verbatim.
+        match materialization {
+            RowMaterialization::Hydration | RowMaterialization::Replay => {}
+        }
         if !self.rows.contains_key(&id) {
             return Err(TypeError::NotFound);
         }
@@ -503,7 +709,11 @@ impl ContainerCatalog {
         Ok(())
     }
 
+    /// Synchronous row insert. In a production catalog this refuses with
+    /// [`TypeError::CommitRequiresAsync`] and counts the refusal (`030`
+    /// FR-003/FR-023); the only production insert is [`Self::put_committed`].
     pub fn put(&mut self, id: ContainerId, key: &str, value: Vec<u8>) -> Result<(), TypeError> {
+        self.refuse_uncommitted()?;
         let mode = self
             .containers
             .values()
@@ -545,13 +755,16 @@ impl ContainerCatalog {
     }
 
     /// Apply a mirrored dual-write put without re-entering the write interceptor.
-    /// Runs the durable put hook (WAL / write-quorum wait) for Persistent/Hybrid.
+    /// Runs the durable put hook (WAL / write-quorum wait) for Persistent/Hybrid
+    /// in a non-production catalog; a production catalog refuses, because the
+    /// durable decision belongs to the commit path (`030` FR-003).
     pub fn put_mirrored(
         &mut self,
         id: ContainerId,
         key: &str,
         value: Vec<u8>,
     ) -> Result<(), TypeError> {
+        self.refuse_uncommitted()?;
         let mode = self
             .containers
             .values()
@@ -571,16 +784,57 @@ impl ContainerCatalog {
         Ok(())
     }
 
+    /// The only production row insert (`030` FR-002).
+    ///
+    /// The commit has already returned `Ok`, so this writes the projection and
+    /// nothing else: no durable hook, no fsync, no acknowledgement. It never
+    /// takes a `&Committed` because `spacestorage-types` must not name a type
+    /// from `spacestorage-commit` (that would close a `types -> commit -> types`
+    /// cycle), which is why it takes primitives.
+    ///
+    /// `key` is the byte key the version log indexes by; the projection keeps
+    /// `String` keys, so the conversion happens here (lossy exactly where it
+    /// already is). `tombstone = true` removes the projected row.
+    pub fn put_committed(
+        &mut self,
+        container_id: ContainerId,
+        key: &[u8],
+        encoded_value: &[u8],
+        tombstone: bool,
+    ) -> Result<(), TypeError> {
+        if !self.rows.contains_key(&container_id) {
+            return Err(TypeError::NotFound);
+        }
+        let key = String::from_utf8_lossy(key).into_owned();
+        let map = self
+            .rows
+            .get_mut(&container_id)
+            .ok_or(TypeError::NotFound)?;
+        if tombstone {
+            map.remove(&key);
+        } else {
+            map.insert(key, encoded_value.to_vec());
+        }
+        Ok(())
+    }
+
     /// Install a row that a replication apply already fsynced. Does not run the
     /// durable hook (that hook must not dial peers, and the WAL append already
     /// happened on the blocking pool). Creates the row map when a peer applied
     /// before this node created the container metadata.
+    ///
+    /// **Replica-apply only** (`030` plan §"The catalog becomes a projection"):
+    /// called from `apply_on_node` with `update_catalog = true` and from
+    /// `quorum::note_catalog`. It is not reachable from a client request and is
+    /// never refused: a replica apply is not a client write.
     pub fn put_applied(&mut self, id: ContainerId, key: &str, value: Vec<u8>) -> bool {
         self.rows.entry(id).or_default().insert(key.into(), value);
         true
     }
 
     /// Remove a row after a replicated tombstone has been fsynced.
+    ///
+    /// **Replica-apply only**, same contract as [`Self::put_applied`].
     pub fn delete_applied(&mut self, id: ContainerId, key: &str) -> bool {
         let Some(map) = self.rows.get_mut(&id) else {
             return false;
@@ -597,7 +851,12 @@ impl ContainerCatalog {
     /// (WAL append + fsync) runs **before** the in-memory map removal, so a
     /// failed fsync leaves the row visible and the client is not acked
     /// (data-model §3 Durability). Memory mode is a plain map remove.
+    ///
+    /// In a production catalog the call refuses with
+    /// [`TypeError::CommitRequiresAsync`] and is counted: a delete is a commit
+    /// (`Mutation::Delete`), not a local unlink (`030` FR-003).
     pub fn delete_row(&mut self, id: ContainerId, key: &str) -> Result<bool, TypeError> {
+        self.refuse_uncommitted()?;
         let mode = self
             .containers
             .values()
@@ -826,6 +1085,8 @@ mod tests {
             product_version: ProductVersion::FIRST_BINARY,
             containers: HashMap::new(),
             rows: HashMap::new(),
+            production: false,
+            uncommitted_puts: AtomicU64::new(0),
             durable_put: None,
             durable_delete: None,
             durable_create: None,
@@ -1055,6 +1316,8 @@ mod tests {
             product_version: ProductVersion::FIRST_BINARY,
             containers: HashMap::new(),
             rows: HashMap::new(),
+            production: false,
+            uncommitted_puts: AtomicU64::new(0),
             durable_put: None,
             durable_delete: None,
             durable_create: None,
@@ -1134,5 +1397,214 @@ mod tests {
         c.set_durable_delete_hook(Some(hook));
         assert!(c.delete_row(mem, "k").unwrap());
         assert!(!*seen.lock().unwrap());
+    }
+
+    /// `030` T010: a production catalog holding one persistent container.
+    fn production_catalog_with_container() -> (ContainerCatalog, ContainerId) {
+        let mut c = ContainerCatalog::new();
+        let id = c
+            .create(
+                "ns",
+                "rows",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        c.set_production(true);
+        (c, id)
+    }
+
+    /// `030` T010 (FR-003): the synchronous `put` is refused by name and no
+    /// durable hook is offered as a fallback.
+    #[test]
+    fn production_catalog_refuses_put_with_commit_requires_async() {
+        let (mut c, id) = production_catalog_with_container();
+        let err = c.put(id, "k", b"v".to_vec()).unwrap_err();
+        assert_eq!(err, TypeError::CommitRequiresAsync);
+        assert_eq!(err.to_string(), "commit_requires_async");
+        assert_eq!(err.to_string(), TypeError::CommitRequiresAsync.to_string());
+    }
+
+    /// `030` T010 (FR-003): the mirrored dual-write insert is refused too.
+    #[test]
+    fn production_catalog_refuses_put_mirrored_with_commit_requires_async() {
+        let (mut c, id) = production_catalog_with_container();
+        let err = c.put_mirrored(id, "k", b"v".to_vec()).unwrap_err();
+        assert_eq!(err, TypeError::CommitRequiresAsync);
+    }
+
+    /// `030` T010 (FR-003): a synchronous delete is refused even when the row
+    /// exists, so a production process never acknowledges a local unlink.
+    #[test]
+    fn production_catalog_refuses_delete_row_with_commit_requires_async() {
+        let (mut c, id) = production_catalog_with_container();
+        c.set_production(false);
+        c.put(id, "k", b"v".to_vec()).unwrap();
+        c.set_production(true);
+        let err = c.delete_row(id, "k").unwrap_err();
+        assert_eq!(err, TypeError::CommitRequiresAsync);
+        assert_eq!(c.get(id, "k").unwrap(), Some(b"v".as_slice()));
+    }
+
+    /// `030` T010 (FR-003): a refusal changes nothing — the projection is
+    /// byte-identical before and after the refused call.
+    #[test]
+    fn a_production_refusal_leaves_rows_byte_identical() {
+        let (mut c, id) = production_catalog_with_container();
+        c.set_production(false);
+        c.put(id, "k", b"v".to_vec()).unwrap();
+        c.put(id, "other", b"kept".to_vec()).unwrap();
+        c.set_production(true);
+        let before = format!("{:?}", c.rows);
+
+        let _ = c.put(id, "k", b"replaced".to_vec());
+        let _ = c.put_mirrored(id, "k", b"mirrored".to_vec());
+        let _ = c.delete_row(id, "k");
+
+        assert_eq!(format!("{:?}", c.rows), before, "rows changed by a refusal");
+        assert_eq!(c.get(id, "k").unwrap(), Some(b"v".as_slice()));
+    }
+
+    /// `030` T010 (FR-003): tests keep today's synchronous behaviour because
+    /// `ContainerCatalog::new()` is not a production catalog.
+    #[test]
+    fn a_non_production_catalog_keeps_the_synchronous_put() {
+        let mut c = ContainerCatalog::new();
+        let id = c
+            .create(
+                "ns",
+                "rows",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        assert!(!c.is_production());
+        c.put(id, "k", b"v".to_vec()).unwrap();
+        assert_eq!(c.get(id, "k").unwrap(), Some(b"v".as_slice()));
+        c.put_mirrored(id, "k", b"v2".to_vec()).unwrap();
+        assert_eq!(c.get(id, "k").unwrap(), Some(b"v2".as_slice()));
+        assert!(c.delete_row(id, "k").unwrap());
+        assert_eq!(c.get(id, "k").unwrap(), None);
+        assert_eq!(c.uncommitted_put_count(), 0);
+    }
+
+    /// `030` T010/T013 (FR-002): `put_committed` is the production insert — it
+    /// writes the projection, runs no hook, and tombstones without a hook.
+    #[test]
+    fn put_committed_inserts_a_row_and_runs_no_durable_hook() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut c, id) = production_catalog_with_container();
+        let put_called = Arc::new(AtomicBool::new(false));
+        let delete_called = Arc::new(AtomicBool::new(false));
+        let put_flag = Arc::clone(&put_called);
+        let delete_flag = Arc::clone(&delete_called);
+        c.set_durable_hooks(
+            Some(Arc::new(move |_, _, _, _| {
+                put_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+            None,
+        );
+        c.set_durable_delete_hook(Some(Arc::new(move |_, _| {
+            delete_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })));
+
+        c.put_committed(id, b"committed-key", b"encoded-value", false)
+            .unwrap();
+        assert_eq!(
+            c.get(id, "committed-key").unwrap(),
+            Some(b"encoded-value".as_slice())
+        );
+        assert!(
+            !put_called.load(Ordering::SeqCst),
+            "put_committed ran a hook"
+        );
+        assert!(!delete_called.load(Ordering::SeqCst));
+
+        c.put_committed(id, b"committed-key", b"", true).unwrap();
+        assert_eq!(c.get(id, "committed-key").unwrap(), None);
+        assert!(
+            !delete_called.load(Ordering::SeqCst),
+            "tombstone ran a hook"
+        );
+
+        // A key the commit deletes before any projection is not an error, and
+        // the projection of an unknown container is refused, not invented.
+        assert_eq!(
+            c.put_committed(id, b"absent", b"", true),
+            Ok(()),
+            "tombstoning an unprojected key is a no-op"
+        );
+        assert_eq!(
+            c.put_committed(ContainerId::from_u128(7), b"k", b"v", false),
+            Err(TypeError::NotFound)
+        );
+
+        // `put_committed` is the row insert for a *test* catalog too.
+        let mut test_cat = ContainerCatalog::new();
+        let test_id = test_cat
+            .create(
+                "ns",
+                "rows",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        test_cat
+            .put_committed(test_id, b"k", b"v", false)
+            .expect("non-production put_committed");
+    }
+
+    /// `030` T010/T013 (FR-019): `replace_rows` is a hydration/replay gate; both
+    /// markers install the projection verbatim and neither acknowledges a write.
+    #[test]
+    fn replace_rows_accepts_only_the_row_materialization_marker() {
+        let mut c = ContainerCatalog::new();
+        let id = c
+            .create(
+                "ns",
+                "rows",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+
+        let mut hydrated = HashMap::new();
+        hydrated.insert("h".to_string(), b"1".to_vec());
+        c.replace_rows(id, hydrated, RowMaterialization::Hydration)
+            .unwrap();
+        assert_eq!(c.get(id, "h").unwrap(), Some(b"1".as_slice()));
+
+        let mut replayed = HashMap::new();
+        replayed.insert("r".to_string(), b"2".to_vec());
+        c.replace_rows(id, replayed, RowMaterialization::Replay)
+            .unwrap();
+        assert_eq!(c.get(id, "h").unwrap(), None);
+        assert_eq!(c.get(id, "r").unwrap(), Some(b"2".as_slice()));
+    }
+
+    /// `030` T011/T014 (FR-023): a refused synchronous put is counted even when
+    /// the caller discards the error, through `uncommitted_put_count()`.
+    #[test]
+    fn an_uncommitted_put_in_a_production_process_is_counted() {
+        let (mut c, id) = production_catalog_with_container();
+        assert_eq!(c.uncommitted_put_count(), 0, "counter starts at zero");
+
+        let _ = c.put(id, "k", b"v".to_vec());
+        assert_eq!(c.uncommitted_put_count(), 1, "a refused put is counted");
+
+        // `delete_row` also refuses and is counted by the same counter.
+        let _ = c.delete_row(id, "k");
+        assert_eq!(c.uncommitted_put_count(), 2);
     }
 }

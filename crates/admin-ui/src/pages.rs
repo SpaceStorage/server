@@ -1,7 +1,7 @@
 //! HTML pages (maud) for cluster map, console, and the 018 admin shell.
 
 use crate::shell::ShellSection;
-use maud::{html, Markup, DOCTYPE, PreEscaped};
+use maud::{DOCTYPE, Markup, PreEscaped, html};
 
 pub const SHELL_JS: &str = include_str!("assets/shell.js");
 pub const SHELL_CSS: &str = include_str!("assets/shell.css");
@@ -316,9 +316,9 @@ fn search_console_page(section: ShellSection, path: &str) -> Markup {
             None => crate::nodes::os_nodes_panel(),
         },
         ShellSection::Indices => match detail {
-            Some(name) => crate::search_index::os_index_detail_panel(
-                &crate::search_index::url_decode(&name),
-            ),
+            Some(name) => {
+                crate::search_index::os_index_detail_panel(&crate::search_index::url_decode(&name))
+            }
             None => crate::search_index::os_indices_panel(),
         },
         ShellSection::Shards => crate::shards::os_shards_panel(),
@@ -418,7 +418,8 @@ pub fn shell_html_with(data_path: &str, section: ShellSection, opts: &ShellOptio
     // Every page that hosts search panels counts as a view of the console;
     // Overview and Nodes are shell pages that mount search panels.
     let hosts_search_panels = opts.scope == "cluster"
-        && (section.is_search_console() || matches!(section, ShellSection::Overview | ShellSection::Nodes));
+        && (section.is_search_console()
+            || matches!(section, ShellSection::Overview | ShellSection::Nodes));
     if hosts_search_panels {
         crate::search_ui_metrics().record_page_view(section.id());
     }

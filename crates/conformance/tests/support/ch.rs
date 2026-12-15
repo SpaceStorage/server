@@ -1,8 +1,8 @@
 //! Shared `025` W0 helpers: a minimal descriptor for semantic refusals and the
 //! `chsql` bind entry point.
 
-use spacestorage_chsql::sema::{self, BoundStatement};
 use spacestorage_chsql::ClickHouseError;
+use spacestorage_chsql::sema::{self, BoundStatement};
 use spacestorage_query::columnar_ir::{ColumnDef, ColumnarTableInfo, PartitionSpec, TableSource};
 use spacestorage_types::ValueDomain;
 use uuid::Uuid;

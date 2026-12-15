@@ -13,6 +13,7 @@ spacestorage-compat = { path = "../compat" }
 spacestorage-tenancy = { path = "../tenancy" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
+spacestorage-commit = { path = "../commit" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
@@ -23,3 +24,4 @@ async-trait = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+uuid = { workspace = true }

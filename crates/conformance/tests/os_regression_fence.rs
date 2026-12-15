@@ -43,7 +43,8 @@ const SUITES: &[Suite] = &[
             ("_smoke_boot.rs", 0x3695_f134_7661_3074),
             ("first_binary.rs", 0x55b7_dd52_1373_50c4),
             ("compat_handlers_complete.rs", 0x522a_aadd_b281_1461),
-            ("compat_wire_handlers_complete.rs", 0xd3cb_fa1c_5322_0312),
+            // 030 T042: S3 handler literals propagate the new `commit` field.
+            ("compat_wire_handlers_complete.rs", 0xed0e_3270_7c7c_c124),
         ],
     },
     Suite {
@@ -111,7 +112,7 @@ const SUITES: &[Suite] = &[
             // `mergetree` L0) into the complete-product baseline (+9).
             ("ts_extension_isolation.rs", 0xa308_029a_865a_c648),
             ("ts_histograms_exemplars.rs", 0x745d_d196_98f1_561e),
-            ("ts_matrix_audit.rs", 0x1e89_a3af_0c4c_9709),
+            ("ts_matrix_audit.rs", 0xcf63_9b6f_05e2_e9ba),
             ("ts_observability.rs", 0x279c_6bd0_8825_be94),
             ("ts_out_of_scope.rs", 0x3584_b236_2017_8a1e),
             ("ts_prometheus.rs", 0xad6c_a071_d9bb_65dd),
@@ -267,8 +268,15 @@ fn the_fence_covers_every_declared_regression_suite() {
     );
     // The S3 suite includes the two non-`dialect_s3_` files, so the glob alone
     // is not the suite.
-    let s3 = SUITES.iter().find(|suite| suite.id == "019-s3").expect("s3");
-    assert!(s3.files.iter().any(|(name, _)| *name == "s3_matrix_audit.rs"));
+    let s3 = SUITES
+        .iter()
+        .find(|suite| suite.id == "019-s3")
+        .expect("s3");
+    assert!(
+        s3.files
+            .iter()
+            .any(|(name, _)| *name == "s3_matrix_audit.rs")
+    );
     // The Prometheus handler is a slice of `021` and is fenced on its own.
     let prometheus = SUITES
         .iter()

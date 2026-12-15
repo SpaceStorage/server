@@ -383,11 +383,7 @@ async fn admin_op(
     }
     match AdminService::execute(&node, op).await {
         Ok(value) => with_ui_json_for_grant(&node, Some(&grant), Json(value).into_response()),
-        Err(error) => (
-            admin_error_status(&error),
-            Json(error),
-        )
-            .into_response(),
+        Err(error) => (admin_error_status(&error), Json(error)).into_response(),
     }
 }
 
@@ -730,6 +726,9 @@ async fn get_ui_namespace_detail(
         Ok(p) => p,
         Err(LimitError::Exceeded) => return ui_limit_bad_request(),
     };
+    if let Some(cp) = node.controlplane.read().await.clone() {
+        let _ = crate::lifecycle::sync_from_cluster(&node, &cp.cluster_snapshot());
+    }
     let Some((summary, record, containers)) = build_namespace_detail(&node, &name).await else {
         return with_ui_json_for_grant(&node, Some(&grant), ui_forbidden());
     };
@@ -1780,7 +1779,9 @@ fn mint_admin_session(
 async fn sync_later_catalogs(node: &Node) {
     let cp = node.controlplane.read().await.clone();
     if let Some(cp) = cp {
-        node.later.sync_from_cluster(&cp.cluster_snapshot());
+        let snapshot = cp.cluster_snapshot();
+        node.later.sync_from_cluster(&snapshot);
+        let _ = crate::lifecycle::sync_from_cluster(node, &snapshot);
     }
 }
 
@@ -2153,7 +2154,7 @@ async fn console_containers(
             .into_response();
     };
     let authz = super::effective_grant::console_authz_from_grant(&grant);
-    match ui.console.create_container(&authz, &body) {
+    match ui.console.create_container(&authz, &body).await {
         Ok(v) => (
             StatusCode::CREATED,
             with_ui_json_for_grant(&node, Some(&grant), Json(v).into_response()),

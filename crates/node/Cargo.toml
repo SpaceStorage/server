@@ -31,6 +31,7 @@ spacestorage-authz = { path = "../authz" }
 spacestorage-membership = { path = "../membership" }
 spacestorage-internode = { path = "../internode" }
 spacestorage-replication = { path = "../replication" }
+spacestorage-commit = { path = "../commit" }
 spacestorage-handler-postgresql = { path = "../handler-postgresql", features = ["query-distributed"] }
 spacestorage-handler-redis = { path = "../handler-redis" }
 spacestorage-handler-cassandra = { path = "../handler-cassandra" }

@@ -17,6 +17,27 @@ pub fn set(addr: SocketAddr, key: &str, value: &str) -> Result<(), String> {
     })
 }
 
+/// Persistent `SET` at the level the daemon is configured to owe.
+///
+/// The write level is daemon configuration (`query_defaults.write_quorum`,
+/// written as `TWO` by the 030 harness config); Redis `CONFIG SET` has no
+/// `write_quorum` parameter. The argument names the expected configured level
+/// so a caller cannot silently ask for a level the harness does not set.
+#[allow(dead_code)] // compiled into every `spacestoraged` test binary, used by the 030 matrix
+pub fn set_with_consistency(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+    consistency: &str,
+) -> Result<(), String> {
+    if !consistency.eq_ignore_ascii_case("two") {
+        return Err(format!(
+            "write consistency {consistency} is not the harness query_defaults.write_quorum (TWO)"
+        ));
+    }
+    set(addr, key, value)
+}
+
 pub fn get(addr: SocketAddr, key: &str) -> Result<Option<String>, String> {
     get_with_consistency(addr, key, "one")
 }
@@ -49,12 +70,8 @@ fn with_auth<T>(
 ) -> Result<T, String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("redis connect {addr}: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .ok();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .ok();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
     // Product default Redis principal (same as conformance labs).
     let auth = roundtrip(&mut stream, &["AUTH", "demo", "demo"])?;
     if auth != "OK" {
@@ -129,5 +146,176 @@ fn try_parse(raw: &[u8]) -> Option<String> {
             }
         }
         _ => Some(text.trim().to_string()),
+    }
+}
+
+/// A parsed RESP2 reply for commands whose shape is not a single string.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RespReply {
+    Simple(String),
+    Error(String),
+    Integer(i64),
+    Bulk(Option<Vec<u8>>),
+    Array(Vec<RespReply>),
+    NullArray,
+}
+
+/// Send one arbitrary command on an authenticated connection.
+pub fn command(addr: SocketAddr, parts: &[&str]) -> Result<RespReply, String> {
+    with_auth(addr, |stream| {
+        let mut payload = format!("*{}\r\n", parts.len());
+        for part in parts {
+            payload.push_str(&format!("${}\r\n{}\r\n", part.len(), part));
+        }
+        stream
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("redis write: {e}"))?;
+        stream.flush().map_err(|e| format!("redis flush: {e}"))?;
+        read_resp(stream)
+    })
+}
+
+fn read_resp(stream: &mut TcpStream) -> Result<RespReply, String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(reply) = parse_resp(&raw, 0).map(|(reply, _)| reply) {
+            return Ok(reply);
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(e) => return Err(format!("redis read: {e}")),
+        }
+    }
+    parse_resp(&raw, 0).map(|(reply, _)| reply).ok_or_else(|| {
+        format!(
+            "incomplete redis reply: {:?}",
+            String::from_utf8_lossy(&raw)
+        )
+    })
+}
+
+fn parse_resp(raw: &[u8], pos: usize) -> Option<(RespReply, usize)> {
+    if pos >= raw.len() {
+        return None;
+    }
+    let crlf = find_crlf(raw, pos)?;
+    let kind = raw[pos];
+    match kind {
+        b'+' | b'-' | b':' => {
+            let text = std::str::from_utf8(&raw[pos + 1..crlf]).ok()?;
+            let reply = match kind {
+                b'+' => RespReply::Simple(text.to_string()),
+                b'-' => RespReply::Error(text.to_string()),
+                _ => RespReply::Integer(text.parse().ok()?),
+            };
+            Some((reply, crlf + 2))
+        }
+        b'$' => {
+            let text = std::str::from_utf8(&raw[pos + 1..crlf]).ok()?;
+            let len: i64 = text.parse().ok()?;
+            if len < 0 {
+                return Some((RespReply::Bulk(None), crlf + 2));
+            }
+            let start = crlf + 2;
+            let end = start + len as usize;
+            if raw.len() < end + 2 {
+                return None;
+            }
+            Some((RespReply::Bulk(Some(raw[start..end].to_vec())), end + 2))
+        }
+        b'*' => {
+            let text = std::str::from_utf8(&raw[pos + 1..crlf]).ok()?;
+            let count: i64 = text.parse().ok()?;
+            if count < 0 {
+                return Some((RespReply::NullArray, crlf + 2));
+            }
+            let mut items = Vec::with_capacity(count as usize);
+            let mut at = crlf + 2;
+            for _ in 0..count {
+                let (item, next) = parse_resp(raw, at)?;
+                items.push(item);
+                at = next;
+            }
+            Some((RespReply::Array(items), at))
+        }
+        _ => None,
+    }
+}
+
+fn find_crlf(raw: &[u8], from: usize) -> Option<usize> {
+    raw.get(from..)?
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .map(|i| from + i)
+}
+
+fn expect_ok(addr: SocketAddr, parts: &[&str], name: &str) -> Result<(), String> {
+    match command(addr, parts)? {
+        RespReply::Integer(n) if n >= 0 => Ok(()),
+        RespReply::Simple(ref s) if s == "OK" => Ok(()),
+        RespReply::Error(e) => Err(format!("{name}: {e}")),
+        other => Err(format!("{name} unexpected reply: {other:?}")),
+    }
+}
+
+fn expect_bulk(addr: SocketAddr, parts: &[&str], name: &str) -> Result<Option<String>, String> {
+    match command(addr, parts)? {
+        RespReply::Bulk(None) => Ok(None),
+        RespReply::Bulk(Some(bytes)) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| format!("{name} non-utf8 reply: {e}")),
+        RespReply::Error(e) => Err(format!("{name}: {e}")),
+        other => Err(format!("{name} unexpected reply: {other:?}")),
+    }
+}
+
+/// `LPUSH key value` (integer reply accepted).
+pub fn lpush(addr: SocketAddr, key: &str, value: &str) -> Result<(), String> {
+    expect_ok(addr, &["LPUSH", key, value], "LPUSH")
+}
+
+/// `LINDEX key 0` — the first list element, or `None` when absent.
+pub fn lindex(addr: SocketAddr, key: &str, index: &str) -> Result<Option<String>, String> {
+    expect_bulk(addr, &["LINDEX", key, index], "LINDEX")
+}
+
+/// `HSET key field value`.
+pub fn hset(addr: SocketAddr, key: &str, field: &str, value: &str) -> Result<(), String> {
+    expect_ok(addr, &["HSET", key, field, value], "HSET")
+}
+
+/// `HGET key field`.
+pub fn hget(addr: SocketAddr, key: &str, field: &str) -> Result<Option<String>, String> {
+    expect_bulk(addr, &["HGET", key, field], "HGET")
+}
+
+/// `ZADD key score member`.
+pub fn zadd(addr: SocketAddr, key: &str, score: &str, member: &str) -> Result<(), String> {
+    expect_ok(addr, &["ZADD", key, score, member], "ZADD")
+}
+
+/// `ZSCORE key member`.
+pub fn zscore(addr: SocketAddr, key: &str, member: &str) -> Result<Option<String>, String> {
+    expect_bulk(addr, &["ZSCORE", key, member], "ZSCORE")
+}
+
+/// `EXPIRE key seconds`.
+pub fn expire(addr: SocketAddr, key: &str, seconds: &str) -> Result<i64, String> {
+    match command(addr, &["EXPIRE", key, seconds])? {
+        RespReply::Integer(n) => Ok(n),
+        RespReply::Error(e) => Err(format!("EXPIRE: {e}")),
+        other => Err(format!("EXPIRE unexpected reply: {other:?}")),
+    }
+}
+
+/// `EXPIRETIME key` in Unix seconds (`-1` no expiry, `-2` absent).
+pub fn expiretime(addr: SocketAddr, key: &str) -> Result<i64, String> {
+    match command(addr, &["EXPIRETIME", key])? {
+        RespReply::Integer(n) => Ok(n),
+        RespReply::Error(e) => Err(format!("EXPIRETIME: {e}")),
+        other => Err(format!("EXPIRETIME unexpected reply: {other:?}")),
     }
 }

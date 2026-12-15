@@ -11,7 +11,7 @@
 //! (`FR-OS-1616`).
 
 use crate::ui_components::{dialog, json_editor, panel, skeleton, text_field};
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// The shard table (`/ui/shards`).
 pub fn os_shards_panel() -> Markup {

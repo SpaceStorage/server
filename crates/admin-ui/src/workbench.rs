@@ -8,7 +8,7 @@
 //! refusal instead of a profile panel (`FR-OS-1616`).
 
 use crate::ui_components::{checkbox_field, panel, select_field, skeleton};
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// `/ui/search` — the workbench.
 pub fn os_workbench_panel() -> Markup {

@@ -22,6 +22,10 @@ members = [
     "crates/ingest",
     "crates/types",
     "crates/placement",
+    # 030 unified durable commit path: the neutral contract (DTOs + trait) every
+    # acknowledged persistent write and level-bearing point read goes through.
+    # Depends on types/clocks/placement only — never replication, storage or node.
+    "crates/commit",
     "crates/query",
     "crates/vector",
     "crates/handler-postgresql",

@@ -1,7 +1,7 @@
 //! Replica drain / replica-set admin ops (`029`).
 
-use crate::replica_plan;
 use crate::Node;
+use crate::replica_plan;
 use spacestorage_admin_proto::ErrorBody;
 use spacestorage_controlplane::{
     ClusterOp, ContainerPlan, DrainReplicaPhase, RebalanceReplicaPhase,
@@ -38,10 +38,7 @@ pub async fn replica_drain(
     let container_id = resolve_container(node, &namespace, &container).await?;
     let cp = super::require_cp(node).await?;
     let snapshot = cp.cluster_snapshot();
-    let placement = snapshot
-        .placements
-        .get(&container_id)
-        .ok_or(not_found())?;
+    let placement = snapshot.placements.get(&container_id).ok_or(not_found())?;
     if snapshot.plans.contains_key(&container_id) {
         return Err(plan_conflict(&snapshot.plans[&container_id]));
     }
@@ -117,10 +114,7 @@ pub async fn replica_undrain(
     let container_id = resolve_container(node, &namespace, &container).await?;
     let cp = super::require_cp(node).await?;
     let snapshot = cp.cluster_snapshot();
-    let placement = snapshot
-        .placements
-        .get(&container_id)
-        .ok_or(not_found())?;
+    let placement = snapshot.placements.get(&container_id).ok_or(not_found())?;
     if !placement.replicas.contains(&node_id) {
         return Err(ErrorBody {
             code: "replica_undrain_refused".into(),
@@ -150,10 +144,7 @@ pub async fn replica_set_change(
     let container_id = resolve_container(node, &namespace, &container).await?;
     let cp = super::require_cp(node).await?;
     let snapshot = cp.cluster_snapshot();
-    let placement = snapshot
-        .placements
-        .get(&container_id)
-        .ok_or(not_found())?;
+    let placement = snapshot.placements.get(&container_id).ok_or(not_found())?;
     let proposed: BTreeSet<Uuid> = replicas.into_iter().collect();
     if proposed.len() != proposed.iter().count() {
         return Err(ErrorBody {
@@ -162,19 +153,15 @@ pub async fn replica_set_change(
             details: serde_json::json!({}),
         });
     }
-    let current_strings: BTreeSet<String> = placement
-        .replicas
-        .iter()
-        .map(|id| id.to_string())
-        .collect();
-    let proposed_strings: BTreeSet<String> =
-        proposed.iter().map(|id| id.to_string()).collect();
+    let current_strings: BTreeSet<String> =
+        placement.replicas.iter().map(|id| id.to_string()).collect();
+    let proposed_strings: BTreeSet<String> = proposed.iter().map(|id| id.to_string()).collect();
     if current_strings == proposed_strings {
         return replica_status(node, &namespace, &container).await;
     }
     if propose_replica_set_change(&current_strings, &proposed_strings).is_ok() {
         let generation = placement.generation + 1;
-        let op = ClusterOp::CommitReplicaList {
+        let op = ClusterOp::SetReplicaList {
             container_id,
             namespace: placement.namespace.clone(),
             container: placement.container.clone(),
@@ -223,16 +210,15 @@ pub async fn replica_rebalance(
     let container_id = resolve_container(node, &namespace, &container).await?;
     let cp = super::require_cp(node).await?;
     let snapshot = cp.cluster_snapshot();
-    let placement = snapshot
-        .placements
-        .get(&container_id)
-        .ok_or(not_found())?;
+    let placement = snapshot.placements.get(&container_id).ok_or(not_found())?;
     if snapshot.plans.contains_key(&container_id) {
         return Err(plan_conflict(snapshot.plans.get(&container_id).unwrap()));
     }
     let target_set: BTreeSet<Uuid> = target.into_iter().collect();
     if target_set.len() != placement.replication_factor as usize {
-        return Err(placement_unsatisfiable("target size must equal replication_factor"));
+        return Err(placement_unsatisfiable(
+            "target size must equal replication_factor",
+        ));
     }
     let current = &placement.replicas;
     let leavers: BTreeSet<Uuid> = current.difference(&target_set).cloned().collect();
@@ -246,7 +232,9 @@ pub async fn replica_rebalance(
     let reserved = snapshot.replicas_reserved_by_plans();
     for id in &target_set {
         if reserved.contains(id) {
-            return Err(placement_unsatisfiable("target member reserved by another plan"));
+            return Err(placement_unsatisfiable(
+                "target member reserved by another plan",
+            ));
         }
         if !snapshot
             .eligible_durable_members(&placement.quorum_domain)
@@ -301,11 +289,7 @@ async fn replica_status(
         return Err(not_found());
     };
     let plan = snapshot.plans.get(&container_id).map(plan_json);
-    let replicas: Vec<String> = placement
-        .replicas
-        .iter()
-        .map(|id| id.to_string())
-        .collect();
+    let replicas: Vec<String> = placement.replicas.iter().map(|id| id.to_string()).collect();
     Ok(serde_json::json!({
         "namespace": placement.namespace,
         "container": placement.container,
@@ -413,9 +397,7 @@ fn cp_replica_err(e: spacestorage_controlplane::Error) -> ErrorBody {
             message: "catalog_replicate_failed".into(),
             details: serde_json::json!({}),
         },
-        spacestorage_controlplane::Error::Msg(msg)
-            if msg == "placement_generation_changed" =>
-        {
+        spacestorage_controlplane::Error::Msg(msg) if msg == "placement_generation_changed" => {
             ErrorBody {
                 code: "placement_generation_changed".into(),
                 message: "placement_generation_changed".into(),

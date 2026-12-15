@@ -16,14 +16,17 @@ pub mod txn;
 pub mod zset;
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use spacestorage_commit::{CommitRequest, CommitService, ExpectedVersion, Mutation};
 use spacestorage_compat::{
     ClassifyOutcome, DialectProfile, LimitServices, PrincipalHold, ProtocolId, classify_outcome,
 };
 use spacestorage_query::capability::SharedVectorCapability;
-use spacestorage_query::{CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult};
+use spacestorage_query::{
+    CancelToken, LogicalRequest, PlannerEngine, QueryEngine, QueryOptions, QueryResult,
+};
 use spacestorage_types::{ContainerCatalog, ContainerId, L3Model, TypeError};
 
 use crate::{lower, render};
@@ -161,6 +164,12 @@ pub struct SessionState {
     /// vector wiring, so an `SS.*` request is refused naming the dialect and the
     /// element rather than silently downgraded (FR-132).
     pub vector: Option<SharedVectorCapability>,
+    /// The node's one `030` commit service. `None` on the first-binary profile
+    /// and in unit tests without a wired commit.
+    pub commit: Option<Arc<dyn CommitService>>,
+    /// Per-command expected-version compare set by the dispatcher for `SET NX`/
+    /// `XX` and consumed by `store_entry`'s commit request.
+    pub expected_version: Mutex<Option<ExpectedVersion>>,
 }
 
 impl SessionState {
@@ -192,6 +201,8 @@ impl SessionState {
             read_quorum: "one".into(),
             client_name: None,
             vector: None,
+            commit: None,
+            expected_version: Mutex::new(None),
         }
     }
 
@@ -209,22 +220,24 @@ impl SessionState {
 
     /// K/V MUST path: auto-create `K/V Store` when missing (T053 seam).
     #[allow(dead_code)]
-    fn ensure_kv(&self) -> Result<ContainerId, RedisReply> {
-        self.ensure_container(&[L3Model::KvStore], true)
+    async fn ensure_kv(&self) -> Result<ContainerId, RedisReply> {
+        self.ensure_container(&[L3Model::KvStore], true).await
     }
 
     /// Canonical blob path for Document Store — no auto-create (admin-create first).
     #[allow(dead_code)]
-    fn ensure_blob(&self) -> Result<ContainerId, RedisReply> {
+    async fn ensure_blob(&self) -> Result<ContainerId, RedisReply> {
         self.ensure_container(&[L3Model::KvStore, L3Model::DocumentStore], false)
+            .await
     }
 
     /// Data verbs: auto-create K/V; allow an admin-created Document Store as blob (T032).
-    fn ensure_data(&self) -> Result<ContainerId, RedisReply> {
+    async fn ensure_data(&self) -> Result<ContainerId, RedisReply> {
         self.ensure_container(&[L3Model::KvStore, L3Model::DocumentStore], true)
+            .await
     }
 
-    fn ensure_container(
+    async fn ensure_container(
         &self,
         allowed: &[L3Model],
         auto_create_kv: bool,
@@ -251,7 +264,8 @@ impl SessionState {
                 self.planner_exec(LogicalRequest::TypeOp {
                     container: self.container.clone(),
                     op: "ensure_kv".into(),
-                })?;
+                })
+                .await?;
                 let cat = self.catalog.read().expect("catalog");
                 cat.describe(&self.namespace, &self.container)
                     .map(|c| c.id)
@@ -264,19 +278,19 @@ impl SessionState {
         }
     }
 
-    fn purge_if_expired(&self, id: ContainerId, key: &str) {
+    async fn purge_if_expired(&self, id: ContainerId, key: &str) {
         let expired = {
             let mut ttls = self.ttls.write().expect("ttl");
             ttls.expired(id, key)
         };
         if expired {
-            let _ = self.delete_entry(id, key);
+            let _ = self.delete_entry(id, key).await;
             // `017` US4: a purge-on-read is a real expired-key deletion.
             self.stats.record_expired();
         }
     }
 
-    fn planner_exec(&self, req: LogicalRequest) -> Result<QueryResult, RedisReply> {
+    async fn planner_exec(&self, req: LogicalRequest) -> Result<QueryResult, RedisReply> {
         let mut engine = PlannerEngine::new(Arc::clone(&self.catalog));
         if let Some(t) = &self.tenancy {
             engine = engine.with_tenancy(Arc::clone(t));
@@ -284,31 +298,35 @@ impl SessionState {
         if let Some(v) = &self.vector {
             engine = engine.with_vector_capability(Arc::clone(v));
         }
+        if let Some(commit) = &self.commit {
+            engine = engine.with_commit(Arc::clone(commit));
+        }
         let mut options = QueryOptions::default();
         if let Some(login) = self.principal.as_deref() {
             options.principal = Some(login.to_string());
         }
-        engine
-            .execute_blocking(
-                &self.namespace,
-                "redis",
-                "redis",
-                req,
-                options,
-                CancelToken::new(),
-            )
-            .map_err(|e| RedisReply::Error(format!("ERR {e}")))
+        QueryEngine::execute(
+            &engine,
+            &self.namespace,
+            "redis",
+            "redis",
+            req,
+            options,
+            CancelToken::new(),
+        )
+        .await
+        .map_err(|e| RedisReply::Error(format!("ERR {e}")))
     }
 
     /// Complete-product (`017`): the key-space container id, auto-created on
     /// first use (`002` auto-create / T030).
-    pub(crate) fn keyspace_id(&self) -> Result<ContainerId, RedisReply> {
-        self.ensure_data()
+    pub(crate) async fn keyspace_id(&self) -> Result<ContainerId, RedisReply> {
+        self.ensure_data().await
     }
 
     /// Read + decode one canonical entry. Expired keys purge-on-read and appear
     /// absent (data-model §7). Raw (non-canonical) blobs degrade to a string.
-    pub(crate) fn load_entry(
+    pub(crate) async fn load_entry(
         &self,
         id: ContainerId,
         key: &str,
@@ -317,7 +335,8 @@ impl SessionState {
             .planner_exec(LogicalRequest::KeyGet {
                 container: self.container.clone(),
                 key: key.to_string(),
-            })?
+            })
+            .await?
             .blob
         {
             Some(v) => v,
@@ -333,7 +352,7 @@ impl SessionState {
         };
         if let Some(d) = entry.expire_at {
             if d.is_past(crate::expiry::TtlInstant::now()) {
-                let _ = self.delete_entry(id, key)?;
+                let _ = self.delete_entry(id, key).await?;
                 // `017` US4: an expired key purged on read is counted for `INFO stats`.
                 self.stats.record_expired();
                 return Ok(None);
@@ -348,61 +367,155 @@ impl SessionState {
     /// Data-model §2: `version` is bumped on every mutation so `WATCH` can
     /// detect a concurrent write. A first write keeps the incoming version; an
     /// overwrite advances the stored one.
-    pub(crate) fn store_entry(
+    pub(crate) async fn store_entry(
         &self,
         id: ContainerId,
         entry: &lower::RedisEntry,
     ) -> Result<(), RedisReply> {
         let key = String::from_utf8_lossy(&entry.key).into_owned();
         let mut stored = entry.clone();
-        if let Some(prev) = self.load_entry(id, &key)? {
+        if let Some(prev) = self.load_entry(id, &key).await? {
             stored.version = prev.version.wrapping_add(1);
         }
         let blob = lower::encode_entry(&stored);
-        self.planner_exec(LogicalRequest::Object {
-            container: self.container.clone(),
-            key,
-            bytes: blob,
-        })?;
+        if let Some(commit) = &self.commit {
+            let expected = self
+                .expected_version
+                .lock()
+                .expect("expected version")
+                .clone();
+            let request = CommitRequest {
+                namespace: self.namespace.clone(),
+                container: self.container.clone(),
+                key: stored.key.to_vec(),
+                mutation: Mutation::Put(blob.clone()),
+                level: None,
+                idempotency: None,
+                expected,
+                leadership: None,
+            };
+            commit
+                .commit(request)
+                .await
+                .map_err(|e| RedisReply::Error(format!("ERR {e}")))?;
+            {
+                let mut cat = self
+                    .catalog
+                    .write()
+                    .map_err(|_| RedisReply::Error("ERR catalog poisoned".into()))?;
+                cat.put_committed(id, &stored.key, &blob, false)
+                    .map_err(|e| RedisReply::Error(format!("ERR {e}")))?;
+            }
+        } else {
+            self.planner_exec(LogicalRequest::Object {
+                container: self.container.clone(),
+                key,
+                bytes: blob,
+            })
+            .await?;
+        }
         self.block_registry.wake();
         Ok(())
     }
 
-    pub(crate) fn delete_entry(
-        &self,
-        _id: ContainerId,
-        key: &str,
-    ) -> Result<bool, RedisReply> {
-        let r = self.planner_exec(LogicalRequest::KeyDelete {
-            container: self.container.clone(),
-            key: key.to_string(),
-        })?;
-        self.block_registry.wake();
-        Ok(r.tag == "DELETE 1")
-    }
-
-    pub(crate) fn entry_exists(
+    pub(crate) async fn delete_entry(
         &self,
         id: ContainerId,
         key: &str,
     ) -> Result<bool, RedisReply> {
-        Ok(self.load_entry(id, key)?.is_some())
+        if let Some(commit) = &self.commit {
+            let request = CommitRequest {
+                namespace: self.namespace.clone(),
+                container: self.container.clone(),
+                key: key.as_bytes().to_vec(),
+                mutation: Mutation::Delete,
+                level: None,
+                idempotency: None,
+                expected: None,
+                leadership: None,
+            };
+            commit
+                .commit(request)
+                .await
+                .map_err(|e| RedisReply::Error(format!("ERR {e}")))?;
+            {
+                let mut cat = self
+                    .catalog
+                    .write()
+                    .map_err(|_| RedisReply::Error("ERR catalog poisoned".into()))?;
+                cat.put_committed(id, key.as_bytes(), &[], true)
+                    .map_err(|e| RedisReply::Error(format!("ERR {e}")))?;
+            }
+            self.block_registry.wake();
+            return Ok(true);
+        }
+        let r = self
+            .planner_exec(LogicalRequest::KeyDelete {
+                container: self.container.clone(),
+                key: key.to_string(),
+            })
+            .await?;
+        self.block_registry.wake();
+        Ok(r.tag == "DELETE 1")
+    }
+
+    pub(crate) async fn entry_exists(
+        &self,
+        id: ContainerId,
+        key: &str,
+    ) -> Result<bool, RedisReply> {
+        Ok(self.load_entry(id, key).await?.is_some())
     }
 }
 
+/// Synchronous compatibility facade over [`dispatch_async`]. It polls once and
+/// never blocks: a persistent write whose commit is pending returns
+/// `commit_requires_async` (FR-003).
 pub fn dispatch(session: &mut SessionState, cmd: &str, args: &[&str]) -> RedisReply {
+    use std::future::Future;
+    let mut future = Box::pin(dispatch_async(session, cmd, args));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(reply) => reply,
+        std::task::Poll::Pending => RedisReply::Error("ERR commit_requires_async".into()),
+    }
+}
+
+/// Async command dispatch (`030` T049–T052). Every Redis write commits below
+/// the dispatcher so all encoded-entry writers share one ack path.
+pub async fn dispatch_async(
+    session: &mut SessionState,
+    cmd: &str,
+    args: &[&str],
+) -> RedisReply {
     // `017` US4: every dispatched command is counted once with its measured
     // wall-clock time — the top-level command and each `EXEC`-replayed
     // sub-command (which re-enters through this same seam).
     let started = Instant::now();
-    let reply = dispatch_inner(session, cmd, args);
+    let expected = crate::handler::expected_version_for(cmd, args);
+    {
+        let mut slot = session
+            .expected_version
+            .lock()
+            .expect("expected version");
+        *slot = expected;
+    }
+    let reply = dispatch_inner(session, cmd, args).await;
+    {
+        let mut slot = session
+            .expected_version
+            .lock()
+            .expect("expected version");
+        *slot = None;
+    }
     session
         .stats
         .record_command(cmd, started.elapsed().as_micros() as u64);
     reply
 }
 
-fn dispatch_inner(session: &mut SessionState, cmd: &str, args: &[&str]) -> RedisReply {
+async fn dispatch_inner(session: &mut SessionState, cmd: &str, args: &[&str]) -> RedisReply {
     let upper = cmd.to_ascii_uppercase();
 
     // `017` US3: queue-time interception runs before classification so that a
@@ -523,9 +636,9 @@ fn dispatch_inner(session: &mut SessionState, cmd: &str, args: &[&str]) -> Redis
         }
         _ => {
             if session.profile == DialectProfile::CompleteProduct {
-                complete_dispatch(session, &upper, args)
+                complete_dispatch(session, &upper, args).await
             } else {
-                first_binary_dispatch(session, &upper, args)
+                first_binary_dispatch(session, &upper, args).await
             }
         }
     }
@@ -547,48 +660,48 @@ fn ping_in_subscribe_mode(args: &[&str]) -> RedisReply {
 /// `017` T012: the complete-product dispatch seam. Classification already ran
 /// in [`dispatch`]; here in-table commands lower onto the shared key-space entry
 /// model. Returns a protocol error (never `+OK`) for an unhandled verb.
-fn complete_dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisReply {
-    if let Some(reply) = txn::dispatch(session, upper, args) {
+async fn complete_dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisReply {
+    if let Some(reply) = txn::dispatch(session, upper, args).await {
         return reply;
     }
     if let Some(reply) = pubsub::dispatch(session, upper, args) {
         return reply;
     }
-    if let Some(reply) = server::dispatch(session, upper, args) {
+    if let Some(reply) = server::dispatch(session, upper, args).await {
         return reply;
     }
     if let Some(reply) = ss::dispatch(session, upper, args) {
         return reply;
     }
-    if let Some(reply) = strings::dispatch(session, upper, args) {
+    if let Some(reply) = strings::dispatch(session, upper, args).await {
         return reply;
     }
-    if let Some(reply) = hash::dispatch(session, upper, args) {
+    if let Some(reply) = hash::dispatch(session, upper, args).await {
         return reply;
     }
-    if let Some(reply) = list::dispatch(session, upper, args) {
+    if let Some(reply) = list::dispatch(session, upper, args).await {
         return reply;
     }
-    if let Some(reply) = set::dispatch(session, upper, args) {
+    if let Some(reply) = set::dispatch(session, upper, args).await {
         return reply;
     }
-    if let Some(reply) = zset::dispatch(session, upper, args) {
+    if let Some(reply) = zset::dispatch(session, upper, args).await {
         return reply;
     }
-    if let Some(reply) = bitmap::dispatch(session, upper, args) {
+    if let Some(reply) = bitmap::dispatch(session, upper, args).await {
         return reply;
     }
-    if let Some(reply) = hll::dispatch(session, upper, args) {
+    if let Some(reply) = hll::dispatch(session, upper, args).await {
         return reply;
     }
-    if let Some(reply) = stream::dispatch(session, upper, args) {
+    if let Some(reply) = stream::dispatch(session, upper, args).await {
         return reply;
     }
     render::unknown_command(upper)
 }
 
 /// `016` first-binary K/V string subset (unchanged).
-fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisReply {
+async fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> RedisReply {
     match upper {
         "SET" => {
             let Some(key) = args.first() else {
@@ -604,7 +717,7 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
             if let Err(e) = limits.check_value(val.len() as u64) {
                 return RedisReply::Error(format!("ERR {e}"));
             }
-            let id = match session.ensure_data() {
+            let id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
@@ -622,11 +735,14 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
                 }
                 i += 1;
             }
-            if let Err(e) = session.planner_exec(LogicalRequest::Object {
-                container: session.container.clone(),
-                key: (*key).into(),
-                bytes: val.as_bytes().to_vec(),
-            }) {
+            if let Err(e) = session
+                .planner_exec(LogicalRequest::Object {
+                    container: session.container.clone(),
+                    key: (*key).into(),
+                    bytes: val.as_bytes().to_vec(),
+                })
+                .await
+            {
                 return e;
             }
             if let Some(secs) = ex {
@@ -648,15 +764,18 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
             if let Err(e) = limits.check_key(key.len() as u64) {
                 return RedisReply::Error(format!("ERR {e}"));
             }
-            let id = match session.ensure_data() {
+            let id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
-            session.purge_if_expired(id, key);
-            match session.planner_exec(LogicalRequest::KeyGet {
-                container: session.container.clone(),
-                key: (*key).into(),
-            }) {
+            session.purge_if_expired(id, key).await;
+            match session
+                .planner_exec(LogicalRequest::KeyGet {
+                    container: session.container.clone(),
+                    key: (*key).into(),
+                })
+                .await
+            {
                 Ok(r) => match r.blob {
                     Some(bytes) => {
                         if let Err(e) = limits.check_result(bytes.len() as u64) {
@@ -674,19 +793,21 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
             if args.is_empty() {
                 return RedisReply::Error("ERR wrong number of arguments for 'del'".into());
             }
-            let id = match session.ensure_data() {
+            let id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
             let mut n = 0i64;
-            let mut ttls = session.ttls.write().expect("ttl");
             for key in args {
-                match session.planner_exec(LogicalRequest::KeyDelete {
-                    container: session.container.clone(),
-                    key: (*key).into(),
-                }) {
+                match session
+                    .planner_exec(LogicalRequest::KeyDelete {
+                        container: session.container.clone(),
+                        key: (*key).into(),
+                    })
+                    .await
+                {
                     Ok(r) if r.tag == "DELETE 1" => {
-                        ttls.clear(id, key);
+                        session.ttls.write().expect("ttl").clear(id, key);
                         n += 1;
                     }
                     Ok(_) => {}
@@ -696,14 +817,14 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
             RedisReply::Integer(n)
         }
         "EXISTS" => {
-            let id = match session.ensure_data() {
+            let id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
             let mut n = 0i64;
             for key in args {
-                session.purge_if_expired(id, key);
-                match session.entry_exists(id, key) {
+                session.purge_if_expired(id, key).await;
+                match session.entry_exists(id, key).await {
                     Ok(true) => n += 1,
                     Ok(false) => {}
                     Err(e) => return e,
@@ -730,16 +851,19 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
                     i += 1;
                 }
             }
-            let _id = match session.ensure_data() {
+            let _id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
-            match session.planner_exec(LogicalRequest::KeyScan {
-                container: session.container.clone(),
-                cursor,
-                count,
-                pattern,
-            }) {
+            match session
+                .planner_exec(LogicalRequest::KeyScan {
+                    container: session.container.clone(),
+                    cursor,
+                    count,
+                    pattern,
+                })
+                .await
+            {
                 Ok(r) => {
                     let keys: Vec<RedisReply> = r
                         .rows
@@ -762,11 +886,11 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
             let Some(secs) = args.get(1).and_then(|s| s.parse::<u64>().ok()) else {
                 return RedisReply::Error("ERR wrong number of arguments for 'expire'".into());
             };
-            let id = match session.ensure_data() {
+            let id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
-            match session.entry_exists(id, key) {
+            match session.entry_exists(id, key).await {
                 Ok(true) => {
                     session
                         .ttls
@@ -783,12 +907,12 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
             let Some(key) = args.first() else {
                 return RedisReply::Error("ERR wrong number of arguments for 'ttl'".into());
             };
-            let id = match session.ensure_data() {
+            let id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
-            session.purge_if_expired(id, key);
-            match session.entry_exists(id, key) {
+            session.purge_if_expired(id, key).await;
+            match session.entry_exists(id, key).await {
                 Ok(false) => RedisReply::Integer(-2),
                 Ok(true) => {
                     let t = session.ttls.read().expect("ttl").ttl_secs(id, key);
@@ -801,12 +925,12 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
             let Some(key) = args.first() else {
                 return RedisReply::Error("ERR wrong number of arguments for 'pttl'".into());
             };
-            let id = match session.ensure_data() {
+            let id = match session.ensure_data().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
-            session.purge_if_expired(id, key);
-            match session.entry_exists(id, key) {
+            session.purge_if_expired(id, key).await;
+            match session.entry_exists(id, key).await {
                 Ok(false) => RedisReply::Integer(-2),
                 Ok(true) => {
                     let t = session.ttls.read().expect("ttl").pttl_ms(id, key);
@@ -822,6 +946,7 @@ fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[&str])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lower::EntryPayload;
     use spacestorage_types::StorageModeChoice;
 
     #[test]
@@ -944,8 +1069,34 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn document_store_admin_create_blob_crud() {
+    #[tokio::test]
+    async fn legacy_raw_blob_decodes_as_bytes_entry() {
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo(catalog);
+        s.authenticated = true;
+        let id = s.keyspace_id().await.expect("key-space container");
+        // The pre-030 path wrote the client value as raw bytes (no canonical
+        // entry header). The decoder must interpret it as a `Bytes` entry
+        // rather than rejecting a value written by the old path (FR-021).
+        let raw = b"legacy raw value".to_vec();
+        s.planner_exec(LogicalRequest::Object {
+            container: s.container.clone(),
+            key: "legacy".into(),
+            bytes: raw.clone(),
+        })
+        .await
+        .expect("old-path raw blob write");
+        let entry = s
+            .load_entry(id, "legacy")
+            .await
+            .expect("load legacy blob")
+            .expect("legacy entry present");
+        assert_eq!(entry.payload, EntryPayload::Bytes(raw));
+        assert_eq!(entry.visible, crate::lower::RedisVisibleType::String);
+    }
+
+    #[tokio::test]
+    async fn document_store_admin_create_blob_crud() {
         let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
         catalog
             .write()
@@ -984,8 +1135,169 @@ mod tests {
         // ensure_blob: missing Document Store refuses without auto-create as Document Store
         s.container = "missing-docs".into();
         assert!(matches!(
-            s.ensure_blob(),
+            s.ensure_blob().await,
             Err(RedisReply::Error(e)) if e.contains("admin-create")
         ));
+    }
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use spacestorage_commit::{
+        CommitError, CommitService, Committed, CommittedVersion, Interim, ReadRequest, ReadResult,
+        ReplicaView,
+    };
+    use spacestorage_types::ContainerDefinitionRecord;
+
+    struct RecordingCommit {
+        requests: Mutex<Vec<spacestorage_commit::CommitRequest>>,
+    }
+
+    impl RecordingCommit {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take_requests(&self) -> Vec<spacestorage_commit::CommitRequest> {
+            std::mem::take(&mut *self.requests.lock().expect("requests"))
+        }
+    }
+
+    #[async_trait]
+    impl CommitService for RecordingCommit {
+        async fn commit(
+            &self,
+            req: spacestorage_commit::CommitRequest,
+        ) -> Result<Committed, CommitError> {
+            self.requests.lock().expect("requests").push(req.clone());
+            let tombstone = matches!(req.mutation, Mutation::Delete);
+            Ok(Committed {
+                container_id: spacestorage_types::container_id_for(&req.namespace, &req.container),
+                key: req.key,
+                version: CommittedVersion {
+                    op_id: uuid::Uuid::from_u128(1),
+                    hlc: spacestorage_commit::HlcStamp {
+                        domain_id: "lab".into(),
+                        physical_micros: 1,
+                        logical: 0,
+                        node_id: uuid::Uuid::from_u128(1),
+                    },
+                    tombstone,
+                    token: None,
+                },
+                durable_acks: 1,
+                required: 1,
+                non_durable_acks: 0,
+                applied_level: spacestorage_commit::QuorumLevel::One,
+                crash_durable: true,
+                interim: Interim::None,
+                idempotent_replay: false,
+                attempts: 1,
+            })
+        }
+
+        async fn read_point(&self, req: ReadRequest) -> Result<ReadResult, CommitError> {
+            Ok(ReadResult {
+                container_id: spacestorage_types::container_id_for(
+                    &req.namespace,
+                    &req.container,
+                ),
+                key: req.key,
+                value: None,
+                version: None,
+                tombstone: false,
+                durable_acks: 1,
+                required: 1,
+                non_durable_acks: 0,
+                applied_level: spacestorage_commit::QuorumLevel::One,
+                crash_durable: true,
+            })
+        }
+
+        async fn replica_view(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<ReplicaView, CommitError> {
+            Err(CommitError::PlacementUnsatisfiable)
+        }
+
+        async fn create_container(
+            &self,
+            _def: ContainerDefinitionRecord,
+        ) -> Result<spacestorage_types::ContainerId, CommitError> {
+            Err(CommitError::ContainerNotCommitted)
+        }
+
+        async fn drop_container(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<(), CommitError> {
+            Err(CommitError::ContainerNotCommitted)
+        }
+    }
+
+    fn committed_session(commit: Arc<RecordingCommit>) -> SessionState {
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
+        catalog
+            .write()
+            .expect("catalog")
+            .create(
+                "demo",
+                "redis",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .expect("container");
+        let mut s = SessionState::demo(catalog);
+        s.authenticated = true;
+        s.profile = DialectProfile::CompleteProduct;
+        s.commit = Some(commit);
+        s
+    }
+
+    #[tokio::test]
+    async fn committed_bytes_equal_projected_bytes() {
+        let commit = RecordingCommit::new();
+        let mut s = committed_session(Arc::clone(&commit));
+        let reply = dispatch_async(&mut s, "SET", &["k", "value"]).await;
+        assert_eq!(reply, RedisReply::Ok);
+        let requests = commit.take_requests();
+        assert_eq!(requests.len(), 1);
+        let Mutation::Put(committed) = &requests[0].mutation else {
+            panic!("SET must commit a Put: {:?}", requests[0].mutation);
+        };
+        let catalog = s.catalog.read().expect("catalog");
+        let container = catalog.describe("demo", "redis").expect("container");
+        let projected = catalog
+            .get(container.id, "k")
+            .expect("row map")
+            .expect("projected row")
+            .to_vec();
+        assert_eq!(*committed, projected, "committed byte string equals projected");
+        let decoded = crate::lower::decode_entry(Bytes::from_static(b"k"), committed)
+            .expect("committed blob is a canonical encoded entry");
+        assert_eq!(decoded.payload, EntryPayload::Bytes(b"value".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn set_nx_and_xx_commit_with_expected_version() {
+        let commit = RecordingCommit::new();
+        let mut s = committed_session(Arc::clone(&commit));
+        let reply = dispatch_async(&mut s, "SET", &["fresh", "v", "NX"]).await;
+        assert_eq!(reply, RedisReply::Ok);
+        let requests = commit.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].expected, Some(ExpectedVersion::Absent));
+
+        let reply = dispatch_async(&mut s, "SET", &["fresh", "v2", "XX"]).await;
+        assert_eq!(reply, RedisReply::Ok);
+        let requests = commit.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].expected, Some(ExpectedVersion::AnyPresent));
     }
 }

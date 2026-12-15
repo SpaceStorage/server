@@ -14,8 +14,8 @@ pub mod transform;
 pub use authz::AuthzContext;
 pub use backup::{BackupOrchestrator, BackupScope, BackupSpec, PitrPosition, RestoreSpec};
 pub use dual_write::{
-    CutoverGates, DualWriteRegistry, DualWriteRewrite, DualWriteWindow, apply_mapped,
-    incomplete_name,
+    CutoverGates, DualWriteRegistry, DualWriteRewrite, DualWriteWindow, PreparedSourceWrite,
+    apply_mapped, incomplete_name,
 };
 pub use error::MigrateError;
 pub use job::{JobId, JobKind, JobProgress, JobRecord, JobStatus, Strategy};

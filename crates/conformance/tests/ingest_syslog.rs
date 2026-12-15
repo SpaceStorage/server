@@ -20,8 +20,8 @@ fn fixtures_root() -> PathBuf {
     panic!("fixtures not found");
 }
 
-#[test]
-fn two_syslog_ports_isolated() {
+#[tokio::test]
+async fn two_syslog_ports_isolated() {
     let a = SyslogHandler::new(
         SyslogIngestBind {
             entrypoint: "s1".into(),
@@ -29,7 +29,7 @@ fn two_syslog_ports_isolated() {
             container: "events".into(),
             type_name: "log_stream".into(),
         },
-        Arc::new(|_| {}),
+        Arc::new(|_| Box::pin(async {}) as spacestorage_ingest::syslog::StoreFuture),
     )
     .unwrap();
     let b = SyslogHandler::new(
@@ -39,17 +39,17 @@ fn two_syslog_ports_isolated() {
             container: "other".into(),
             type_name: "log_stream".into(),
         },
-        Arc::new(|_| {}),
+        Arc::new(|_| Box::pin(async {}) as spacestorage_ingest::syslog::StoreFuture),
     )
     .unwrap();
     let line = r#"<34>1 2024-01-01T00:00:00Z host app - - - only-a"#;
-    assert_eq!(a.ingest_line(line), IngestOutcome::Ok);
+    assert_eq!(a.ingest_line(line).await, IngestOutcome::Ok);
     assert!(!b.stored.lock().iter().any(|r| r.message.contains("only-a")));
     assert!(a.stored.lock().iter().any(|r| r.message.contains("only-a")));
 }
 
-#[test]
-fn rfc5424_and_3164_stored() {
+#[tokio::test]
+async fn rfc5424_and_3164_stored() {
     let h = SyslogHandler::new(
         SyslogIngestBind {
             entrypoint: "s".into(),
@@ -57,15 +57,15 @@ fn rfc5424_and_3164_stored() {
             container: "events".into(),
             type_name: "log_stream".into(),
         },
-        Arc::new(|_| {}),
+        Arc::new(|_| Box::pin(async {}) as spacestorage_ingest::syslog::StoreFuture),
     )
     .unwrap();
     assert_eq!(
-        h.ingest_line(r#"<34>1 2024-01-01T00:00:00Z host app 1 mid - hello5424"#),
+        h.ingest_line(r#"<34>1 2024-01-01T00:00:00Z host app 1 mid - hello5424"#).await,
         IngestOutcome::Ok
     );
     assert_eq!(
-        h.ingest_line("<34>Oct 11 22:14:15 mymachine su: hello3164"),
+        h.ingest_line("<34>Oct 11 22:14:15 mymachine su: hello3164").await,
         IngestOutcome::Ok
     );
     let msgs: Vec<_> = h.stored.lock().iter().map(|r| r.message.clone()).collect();
@@ -73,8 +73,8 @@ fn rfc5424_and_3164_stored() {
     assert!(msgs.iter().any(|m| m.contains("hello3164")));
 }
 
-#[test]
-fn non_cluster_admin_bind_refused() {
+#[tokio::test]
+async fn non_cluster_admin_bind_refused() {
     let bind = SyslogIngestBind {
         entrypoint: "s".into(),
         namespace: "acme".into(),
@@ -88,8 +88,8 @@ fn non_cluster_admin_bind_refused() {
     );
 }
 
-#[test]
-fn missing_target_and_empty_brokers_fixtures() {
+#[tokio::test]
+async fn missing_target_and_empty_brokers_fixtures() {
     let root = fixtures_root();
     let text = std::fs::read_to_string(root.join("invalid/syslog-missing-target.conf")).unwrap();
     // Minimal wrapper — fixture may be a fragment; validate via complete_product opts with syslog known.
@@ -135,8 +135,8 @@ ingest kafka bad {
     );
 }
 
-#[test]
-fn slice11_reject_option_refuses_kafka_and_syslog() {
+#[tokio::test]
+async fn slice11_reject_option_refuses_kafka_and_syslog() {
     let root = fixtures_root();
     for name in [
         "invalid/kafka-on-first-binary.conf",

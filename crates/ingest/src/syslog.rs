@@ -45,7 +45,12 @@ impl RecvBuffer {
     }
 }
 
-pub type StoreFn = Arc<dyn Fn(LogRecord) + Send + Sync>;
+pub type StoreFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Sink for one parsed record. `030` T027/T028 made it asynchronous: the store
+/// now waits for a commit, so `ingest_line` awaits it instead of blocking a
+/// worker thread.
+pub type StoreFn = Arc<dyn Fn(LogRecord) -> StoreFuture + Send + Sync>;
 
 /// One dedicated listen entrypoint → one namespace/container (FR-008).
 pub struct SyslogHandler {
@@ -94,7 +99,7 @@ impl SyslogHandler {
     }
 
     /// Prefer 5424, fallback 3164; malformed → metric, listener not stalled.
-    pub fn ingest_line(&self, line: &str) -> IngestOutcome {
+    pub async fn ingest_line(&self, line: &str) -> IngestOutcome {
         if !self.accepting() {
             return IngestOutcome::Draining;
         }
@@ -118,7 +123,9 @@ impl SyslogHandler {
         self.buffer.release(bytes);
         match parsed {
             Ok((fmt, rec)) => {
-                (self.store)(rec.clone());
+                // Await the store: the commit decides, and no catalog guard is
+                // held here (`030` T028).
+                (self.store)(rec.clone()).await;
                 self.stored.lock().push(rec);
                 if let Some(rt) = &self.runtime {
                     rt.bump_record(

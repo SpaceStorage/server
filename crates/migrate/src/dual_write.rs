@@ -128,22 +128,19 @@ impl DualWriteRegistry {
         baseline.saturating_add(added)
     }
 
-    /// Coordinating write path: refuse offline-paused sources; when a window is
-    /// registered, apply the mapped write on the target (caller supplies quorum /
-    /// durable apply) before the source ack. Target failure → `Err` (caller must
-    /// not ack) and invokes `on_target_fail` (pause job with named error).
-    pub fn intercept_source_write<A, F>(
+    /// Gate, sequence and mapping for one dual-write source write, with **no**
+    /// target apply yet (`030` T019/T029).
+    ///
+    /// The caller must commit `target_id` with `key`/`value` and only then call
+    /// [`Self::complete_source_write`]. Splitting the two makes the commit
+    /// happen before the source projection instead of underneath the source
+    /// catalog lock, which is what a live writer is allowed to do.
+    pub fn prepare_source_write(
         &self,
         source_id: Uuid,
         key: &[u8],
         value: &[u8],
-        apply_target: A,
-        on_target_fail: F,
-    ) -> Result<Option<u64>, MigrateError>
-    where
-        A: FnOnce(Uuid, &[u8], &[u8]) -> Result<(), MigrateError>,
-        F: FnOnce(JobId, MigrateError),
-    {
+    ) -> Result<Option<PreparedSourceWrite>, MigrateError> {
         if self.writes_paused(source_id) {
             return Err(MigrateError::NotSupported {
                 what: "source writes while offline migration runs".into(),
@@ -164,20 +161,77 @@ impl DualWriteRegistry {
         } else {
             (key.to_vec(), value.to_vec())
         };
+        Ok(Some(PreparedSourceWrite {
+            job_id: window.job_id,
+            target_id: window.target_id,
+            seq,
+            key: mapped_key,
+            value: mapped_val,
+            source_bytes: (key.len() + value.len()) as u64,
+        }))
+    }
+
+    /// Record a target commit that already returned `Ok`: buffer the mapped
+    /// bytes for the runner / cutover drain and grow the source size accounting
+    /// (T076/T077). Never called on a failed commit.
+    pub fn complete_source_write(&self, source_id: Uuid, prepared: PreparedSourceWrite) {
+        self.buffer_target_put(prepared.target_id, prepared.key, prepared.value);
+        let mut added = self.live_added_bytes.write();
+        let entry = added.entry(source_id).or_insert(0);
+        *entry = entry.saturating_add(prepared.source_bytes);
+    }
+
+    /// Coordinating write path: refuse offline-paused sources; when a window is
+    /// registered, apply the mapped write on the target (caller supplies quorum /
+    /// durable apply) before the source ack. Target failure → `Err` (caller must
+    /// not ack) and invokes `on_target_fail` (pause job with named error).
+    ///
+    /// Synchronous by construction, so it is only usable from a path that has no
+    /// catalog lock held across the target apply. The node's live write path uses
+    /// [`Self::prepare_source_write`] + [`Self::complete_source_write`] around an
+    /// async commit instead (`030` FR-019).
+    pub fn intercept_source_write<A, F>(
+        &self,
+        source_id: Uuid,
+        key: &[u8],
+        value: &[u8],
+        apply_target: A,
+        on_target_fail: F,
+    ) -> Result<Option<u64>, MigrateError>
+    where
+        A: FnOnce(Uuid, &[u8], &[u8]) -> Result<(), MigrateError>,
+        F: FnOnce(JobId, MigrateError),
+    {
+        let Some(prepared) = self.prepare_source_write(source_id, key, value)? else {
+            return Ok(None);
+        };
         // Target apply at that container's write quorum / durable filter first.
-        if let Err(e) = apply_target(window.target_id, &mapped_key, &mapped_val) {
-            on_target_fail(window.job_id, e.clone());
+        if let Err(e) = apply_target(prepared.target_id, &prepared.key, &prepared.value) {
+            on_target_fail(prepared.job_id, e.clone());
             return Err(e);
         }
-        // Buffer mapped bytes for runner / cutover drain after a successful target apply.
-        self.buffer_target_put(window.target_id, mapped_key, mapped_val);
-        {
-            let mut added = self.live_added_bytes.write();
-            let entry = added.entry(source_id).or_insert(0);
-            *entry = entry.saturating_add((key.len() + value.len()) as u64);
-        }
+        let seq = prepared.seq;
+        self.complete_source_write(source_id, prepared);
         Ok(Some(seq))
     }
+}
+
+/// One source write mapped onto a dual target, before its target commit
+/// (`030` T019). Produced by [`DualWriteRegistry::prepare_source_write`].
+#[derive(Debug, Clone)]
+pub struct PreparedSourceWrite {
+    /// The migrate / transform job whose window owns this write.
+    pub job_id: JobId,
+    /// The container the mapped bytes must be committed to.
+    pub target_id: Uuid,
+    /// Dual-write sequence assigned to this source write.
+    pub seq: u64,
+    /// Rewritten key for the target (T076).
+    pub key: Vec<u8>,
+    /// Rewritten value for the target (T076).
+    pub value: Vec<u8>,
+    /// Bytes the acknowledged source put added (T077).
+    pub source_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]

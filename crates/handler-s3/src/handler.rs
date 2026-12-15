@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use bytes::BytesMut;
+use spacestorage_commit::CommitService;
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{
     ProtocolFamily, default_timeout, parse_http_request_line, peek_signature, split_target,
@@ -17,8 +18,9 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::{CredentialStore, check_session_token};
 use crate::dispatch::{
     ObjectReply, S3Reply, SessionState, abort_staged_chunks, append_upload_part_window,
-    apply_query_headers, commit_staged_object, copy_object, dispatch, finish_upload_part,
-    open_upload_part, put_object_with_meta, stage_object_chunk, upload_part_bytes,
+    apply_query_headers, commit_staged_object, copy_object, dispatch, dispatch_async,
+    finish_upload_part, open_upload_part, put_object_with_meta, stage_object_chunk,
+    upload_part_bytes,
 };
 use crate::meta::ObjectMeta;
 use crate::router::{route_http, route_subresource};
@@ -45,6 +47,8 @@ pub struct S3Handler {
     /// `021` T180: the one shared time-series handle every dialect addresses.
     /// `None` keeps the seam unwired (an honest refusal, never a silent success).
     pub timeseries: Option<SharedTimeseriesOps>,
+    /// `030` T042: wired commit service for committed container creation.
+    pub commit: Option<Arc<dyn CommitService>>,
 }
 
 impl S3Handler {
@@ -72,7 +76,13 @@ impl S3Handler {
                 crate::multipart::MultipartRegistry::default(),
             )),
             timeseries: None,
+            commit: None,
         }
+    }
+
+    pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 
     /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
@@ -146,6 +156,7 @@ impl S3Handler {
         session.multipart = Arc::clone(&self.multipart_registry);
         session.multipart_min_part = self.multipart_min_part;
         session.multipart_max_parts = self.multipart_max_parts;
+        session.commit = self.commit.clone();
         if let Ok(mut reg) = self.multipart_registry.write() {
             reg.set_idle(self.multipart_idle);
         }
@@ -218,6 +229,7 @@ impl S3Handler {
                                             &self.credentials,
                                             self.virtual_host_suffix.as_deref(),
                                         )
+                                        .await
                                     }
                                     Err(_) => break,
                                 }
@@ -1037,6 +1049,9 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(1);
     observe_s3("UPLOADPART");
+    if let Err(e) = session.prepare_upload_container().await {
+        return e;
+    }
     let opened = match open_upload_part(session, upload_id, part_number) {
         Ok(part) => part,
         Err(e) => return e,
@@ -1136,6 +1151,9 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         };
     };
     observe_s3("PUTOBJECT");
+    if let Err(e) = session.ensure_bucket_if_missing(&bucket, None).await {
+        return e;
+    }
     if let Err(e) = reject_if_none_match_star(session, &bucket, &key, &req.headers) {
         return e;
     }
@@ -1212,7 +1230,7 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
             return put_object_with_meta(session, &bucket, &key, held, meta);
         }
         let inline = req.with_body(held);
-        return handle_http(session, &inline, credentials, vhost_suffix);
+        return handle_http(session, &inline, credentials, vhost_suffix).await;
     }
     let mut meta = meta_from_headers(&req.headers);
     meta.etag = format!("\"{}\"", hex::encode(md5_raw.as_slice()));
@@ -1332,7 +1350,7 @@ fn bind_auth(
     Ok(())
 }
 
-fn handle_http(
+async fn handle_http(
     session: &mut SessionState,
     req: &ParsedHttpRequest,
     credentials: &CredentialStore,
@@ -1354,11 +1372,12 @@ fn handle_http(
     };
 
     if let Some(sub) = route_subresource(&req.method, &path, &query) {
-        return dispatch(
+        return dispatch_async(
             session,
             &sub.verb,
             &sub.args.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
+        )
+        .await;
     }
 
     if header_lookup(&req.headers, "x-amz-copy-source").is_some() && query.contains_key("uploadId")
@@ -1379,6 +1398,9 @@ fn handle_http(
         let (bucket, key) = split_bucket_key(&path);
         let b = bucket.as_deref().unwrap_or("bucket");
         let k = key.as_deref().unwrap_or("key");
+        if let Err(e) = session.ensure_bucket_if_missing(b, None).await {
+            return e;
+        }
         let directive = header_lookup(&req.headers, "x-amz-metadata-directive").unwrap_or("COPY");
         return copy_object(
             session,
@@ -1409,6 +1431,9 @@ fn handle_http(
             }
             let b = routed.args.first().map(String::as_str).unwrap_or("bucket");
             let k = routed.args.get(1).map(String::as_str).unwrap_or("key");
+            if let Err(e) = session.ensure_bucket_if_missing(b, None).await {
+                return e;
+            }
             if let Err(e) = reject_if_none_match_star(session, b, k, &req.headers) {
                 return e;
             }
@@ -1417,11 +1442,12 @@ fn handle_http(
         "COMPLETEMULTIPARTUPLOAD" => {
             let upload_id = routed.args.first().map(String::as_str).unwrap_or("");
             let xml = String::from_utf8_lossy(&body).into_owned();
-            dispatch(
+            dispatch_async(
                 session,
                 "COMPLETEMULTIPARTUPLOAD",
                 &[upload_id, xml.as_str()],
             )
+            .await
         }
         "UPLOADPART" => {
             if let Err(e) = crate::checksum::check_headers(&req.headers, &body) {
@@ -1437,16 +1463,16 @@ fn handle_http(
         "DELETEOBJECTS" => {
             let b = routed.args.first().map(String::as_str).unwrap_or("bucket");
             let text = String::from_utf8_lossy(&body).into_owned();
-            dispatch(session, "DELETEOBJECTS", &[b, &text])
+            dispatch_async(session, "DELETEOBJECTS", &[b, &text]).await
         }
         "GETOBJECT" | "HEADOBJECT" => {
             let args: Vec<&str> = routed.args.iter().map(String::as_str).collect();
-            let reply = dispatch(session, &routed.verb, &args);
+            let reply = dispatch_async(session, &routed.verb, &args).await;
             apply_get_modifiers(reply, &req.headers, &query, routed.verb == "HEADOBJECT")
         }
         _ => {
             let args: Vec<&str> = routed.args.iter().map(String::as_str).collect();
-            dispatch(session, &routed.verb, &args)
+            dispatch_async(session, &routed.verb, &args).await
         }
     }
 }
@@ -2173,6 +2199,7 @@ mod tests {
                         credentials: Arc::clone(&handler.credentials),
                         multipart_registry: Arc::clone(&handler.multipart_registry),
                         timeseries: handler.timeseries.clone(),
+                        commit: handler.commit.clone(),
                     };
                         let c = cancel.child_token();
                         tokio::spawn(async move { h.serve(sock, c).await });

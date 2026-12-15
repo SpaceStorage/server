@@ -33,3 +33,11 @@ anyhow = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
 spacestorage-columnar = { path = "../columnar" }
+spacestorage-types = { path = "../types" }
+spacestorage-query = { path = "../query" }
+spacestorage-commit = { path = "../commit" }
+uuid = { workspace = true }
+async-trait = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+pbkdf2 = { workspace = true }

@@ -28,14 +28,14 @@ const INFO_SECTIONS: &[&str] = &[
 ];
 
 /// `017` US4 T051–T055: the `server`/introspection command surface.
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
-        "INFO" => Some(cmd_info(session, args)),
-        "DBSIZE" => Some(cmd_dbsize(session)),
-        "TYPE" => Some(cmd_type(session, args)),
-        "RANDOMKEY" => Some(cmd_randomkey(session)),
-        "TOUCH" => Some(cmd_touch(session, args)),
-        "OBJECT" => Some(cmd_object(session, args)),
+        "INFO" => Some(cmd_info(session, args).await),
+        "DBSIZE" => Some(cmd_dbsize(session).await),
+        "TYPE" => Some(cmd_type(session, args).await),
+        "RANDOMKEY" => Some(cmd_randomkey(session).await),
+        "TOUCH" => Some(cmd_touch(session, args).await),
+        "OBJECT" => Some(cmd_object(session, args).await),
         "COMMAND" => Some(cmd_command(args)),
         "TIME" => Some(cmd_time()),
         "ECHO" => Some(cmd_echo(args)),
@@ -52,7 +52,7 @@ pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Optio
 // INFO
 // ---------------------------------------------------------------------------
 
-fn cmd_info(session: &SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_info(session: &SessionState, args: &[&str]) -> RedisReply {
     let mut requested: Vec<&'static str> = Vec::new();
     let mut include_commandstats = false;
     if args.is_empty() {
@@ -87,7 +87,7 @@ fn cmd_info(session: &SessionState, args: &[&str]) -> RedisReply {
 
     let mut out = String::new();
     for section in &requested {
-        render_info_section(session, section, &mut out);
+        render_info_section(session, section, &mut out).await;
     }
     if include_commandstats {
         render_commandstats(session, &mut out);
@@ -96,7 +96,7 @@ fn cmd_info(session: &SessionState, args: &[&str]) -> RedisReply {
 }
 
 /// `# Section\r\n` header + `field:value\r\n` lines + a trailing blank line.
-fn render_info_section(session: &SessionState, section: &str, out: &mut String) {
+async fn render_info_section(session: &SessionState, section: &str, out: &mut String) {
     out.push_str("# ");
     out.push_str(&section_title(section));
     out.push_str("\r\n");
@@ -105,7 +105,7 @@ fn render_info_section(session: &SessionState, section: &str, out: &mut String) 
         "clients" => render_clients(session, out),
         "memory" => render_memory(session, out),
         "stats" => render_stats(session, out),
-        "keyspace" => render_keyspace(session, out),
+        "keyspace" => render_keyspace(session, out).await,
         "replication" => render_replication(session, out),
         _ => {}
     }
@@ -179,8 +179,8 @@ fn render_stats(session: &SessionState, out: &mut String) {
     field(out, "keyspace_misses", snap.keyspace_misses);
 }
 
-fn render_keyspace(session: &SessionState, out: &mut String) {
-    let (live, expires) = scan_live_keys(session).unwrap_or((0, 0));
+async fn render_keyspace(session: &SessionState, out: &mut String) {
+    let (live, expires) = scan_live_keys(session).await.unwrap_or((0, 0));
     field(out, "db0", format!("keys={live},expires={expires},avg_ttl=0"));
 }
 
@@ -229,8 +229,8 @@ fn human_bytes(bytes: u64) -> String {
 /// Walk the namespace key-space and count live (non-expired) keys and how many
 /// of them carry a TTL. `load_entry` purges expired keys on read, so an expired
 /// key is neither counted nor reported (data-model §7).
-fn scan_live_keys(session: &SessionState) -> Result<(u64, u64), RedisReply> {
-    let id = session.keyspace_id()?;
+async fn scan_live_keys(session: &SessionState) -> Result<(u64, u64), RedisReply> {
+    let id = session.keyspace_id().await?;
     let mut cursor = 0u64;
     let mut live = 0u64;
     let mut expires = 0u64;
@@ -241,10 +241,10 @@ fn scan_live_keys(session: &SessionState) -> Result<(u64, u64), RedisReply> {
             cursor,
             count: 1000,
             pattern: None,
-        })?;
+        }).await?;
         for row in &r.rows {
             if let Some(k) = row.first().and_then(|k| k.clone()) {
-                match session.load_entry(id, &k) {
+                match session.load_entry(id, &k).await {
                     Ok(Some(entry)) => {
                         live += 1;
                         if entry.expire_at.is_some() {
@@ -269,30 +269,30 @@ fn scan_live_keys(session: &SessionState) -> Result<(u64, u64), RedisReply> {
     Ok((live, expires))
 }
 
-fn cmd_dbsize(session: &SessionState) -> RedisReply {
-    match scan_live_keys(session) {
+async fn cmd_dbsize(session: &SessionState) -> RedisReply {
+    match scan_live_keys(session).await {
         Ok((live, _)) => RedisReply::Integer(live as i64),
         Err(e) => e,
     }
 }
 
-fn cmd_type(session: &SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_type(session: &SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("type");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match session.load_entry(id, args[0]) {
+    match session.load_entry(id, args[0]).await {
         Ok(Some(entry)) => RedisReply::Simple(entry.visible.as_str().to_string()),
         Ok(None) => RedisReply::Simple("none".to_string()),
         Err(e) => e,
     }
 }
 
-fn cmd_randomkey(session: &SessionState) -> RedisReply {
-    let id = match session.keyspace_id() {
+async fn cmd_randomkey(session: &SessionState) -> RedisReply {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
@@ -301,13 +301,13 @@ fn cmd_randomkey(session: &SessionState) -> RedisReply {
         cursor: 0,
         count: 1000,
         pattern: None,
-    }) {
+    }).await {
         Ok(r) => r,
         Err(e) => return e,
     };
     for row in &r.rows {
         if let Some(k) = row.first().and_then(|k| k.clone()) {
-            match session.load_entry(id, &k) {
+            match session.load_entry(id, &k).await {
                 Ok(Some(_)) => return RedisReply::Bulk(Some(k.into_bytes())),
                 Ok(None) => continue,
                 Err(e) => return e,
@@ -317,17 +317,17 @@ fn cmd_randomkey(session: &SessionState) -> RedisReply {
     RedisReply::Bulk(None)
 }
 
-fn cmd_touch(session: &SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_touch(session: &SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("touch");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
     let mut n = 0i64;
     for key in args {
-        match session.load_entry(id, key) {
+        match session.load_entry(id, key).await {
             Ok(Some(_)) => n += 1,
             Ok(None) => {}
             Err(e) => return e,
@@ -338,7 +338,7 @@ fn cmd_touch(session: &SessionState, args: &[&str]) -> RedisReply {
 
 /// `OBJECT` subset: only `ENCODING` and `IDLETIME` are supported (contract
 /// R2). Any other subcommand is the Redis not-supported error form.
-fn cmd_object(session: &SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_object(session: &SessionState, args: &[&str]) -> RedisReply {
     let Some(sub) = args.first() else {
         return render::unknown_subcommand();
     };
@@ -347,11 +347,11 @@ fn cmd_object(session: &SessionState, args: &[&str]) -> RedisReply {
             if args.len() != 2 {
                 return render::unknown_subcommand();
             }
-            let id = match session.keyspace_id() {
+            let id = match session.keyspace_id().await {
                 Ok(id) => id,
                 Err(e) => return e,
             };
-            match session.load_entry(id, args[1]) {
+            match session.load_entry(id, args[1]).await {
                 Ok(Some(entry)) => {
                     if sub.eq_ignore_ascii_case("encoding") {
                         RedisReply::Bulk(Some(encoding_for(&entry.payload).as_bytes().to_vec()))
@@ -543,11 +543,11 @@ fn config_set(session: &mut SessionState, param: &str, value: &str) -> RedisRepl
     if param.eq_ignore_ascii_case("read_quorum") {
         let lower = value.to_ascii_lowercase();
         return match lower.as_str() {
-            "one" | "quorum" => {
+            "one" | "local_one" | "quorum" | "two" | "all" => {
                 session.read_quorum = lower;
                 RedisReply::Ok
             }
-            _ => render::error("ERR read_quorum must be one or quorum"),
+            _ => render::error("ERR read_quorum must be one, local_one, two, quorum or all"),
         };
     }
     render::error(format!("ERR Unsupported CONFIG parameter: {param}"))

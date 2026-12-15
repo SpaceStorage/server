@@ -9,7 +9,7 @@
 
 use crate::ui_components::{panel, skeleton};
 use crate::ui_time::rfc3339_now;
-use maud::{html, Markup};
+use maud::{Markup, html};
 use serde::{Deserialize, Serialize};
 
 pub const DEGRADED_CAP: usize = 20;
@@ -197,7 +197,8 @@ pub fn filter_overview_for_namespaces(input: &mut OverviewComposeInput, allowed:
     if allowed.is_empty() {
         return;
     }
-    input.lagging_named
+    input
+        .lagging_named
         .retain(|r| allowed.iter().any(|n| n == &r.namespace));
     input.replicas_lagging = input.lagging_named.len() as u64;
 }

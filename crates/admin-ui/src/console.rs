@@ -1,8 +1,9 @@
 //! Namespace/cluster console — authz here; execution via shared `005` / admin surfaces.
 
+use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -145,21 +146,23 @@ pub struct ConsoleCreateContainer {
     pub name: String,
     #[serde(rename = "type")]
     pub type_name: String,
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Shared `005` / `001`/`006`/`007` execution seam injected by the node.
+#[async_trait]
 pub trait ConsoleBackend: Send + Sync {
-    fn query(
-        &self,
-        authz: &ConsoleAuthz,
-        req: &ConsoleQueryRequest,
-    ) -> Result<Value, ConsoleError>;
+    fn query(&self, authz: &ConsoleAuthz, req: &ConsoleQueryRequest)
+    -> Result<Value, ConsoleError>;
     fn config(
         &self,
         authz: &ConsoleAuthz,
         req: &ConsoleConfigRequest,
     ) -> Result<Value, ConsoleError>;
-    fn create_container(
+    /// `030` T041: container creation commits through the async commit path
+    /// when one is wired, so it cannot be a synchronous trait method.
+    async fn create_container(
         &self,
         authz: &ConsoleAuthz,
         req: &ConsoleCreateContainer,
@@ -295,7 +298,11 @@ impl ConsoleService {
                     }
                 }
             }
-            _ => return Err(ConsoleError::Invalid("scope must be cluster|namespace".into())),
+            _ => {
+                return Err(ConsoleError::Invalid(
+                    "scope must be cluster|namespace".into(),
+                ));
+            }
         }
         if let Some(backend) = &self.backend {
             return backend.config(authz, &req);
@@ -309,14 +316,16 @@ impl ConsoleService {
             "namespace" => {
                 let ns = req.namespace.as_deref().unwrap();
                 let mut store = self.store.lock();
-                store.ns_settings.insert(ns.to_string(), req.settings.clone());
+                store
+                    .ns_settings
+                    .insert(ns.to_string(), req.settings.clone());
                 Ok(json!({ "ok": true, "scope": "namespace", "namespace": ns }))
             }
             _ => unreachable!(),
         }
     }
 
-    pub fn create_container(
+    pub async fn create_container(
         &self,
         authz: &ConsoleAuthz,
         body: &[u8],
@@ -327,7 +336,10 @@ impl ConsoleService {
         let req: ConsoleCreateContainer =
             serde_json::from_slice(body).map_err(|e| ConsoleError::Invalid(e.to_string()))?;
         let may_create = authz.cluster_admin
-            || (authz.namespace_admin.first().is_some_and(|n| n == &req.namespace)
+            || (authz
+                .namespace_admin
+                .first()
+                .is_some_and(|n| n == &req.namespace)
                 && verb_bit(authz, 1 << 4));
         if !may_create {
             return Err(ConsoleError::Forbidden);
@@ -337,16 +349,18 @@ impl ConsoleService {
             store.last_application = Some(crate::APPLICATION_UI.into());
         }
         if let Some(backend) = &self.backend {
-            let mut out = backend.create_container(authz, &req)?;
+            let mut out = backend.create_container(authz, &req).await?;
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("application".into(), json!(crate::APPLICATION_UI));
             }
             return Ok(out);
         }
         let mut store = self.store.lock();
-        store
-            .containers
-            .push((req.namespace.clone(), req.name.clone(), req.type_name.clone()));
+        store.containers.push((
+            req.namespace.clone(),
+            req.name.clone(),
+            req.type_name.clone(),
+        ));
         Ok(json!({
             "namespace": req.namespace,
             "name": req.name,

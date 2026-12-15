@@ -102,6 +102,11 @@ pub struct QueryOptions {
     /// and never once per shard. `None` means the documented initial default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_query: Option<bool>,
+    /// `030` T061: client idempotency token carried from `SET LOCAL` into each
+    /// commit request. Consumed after a successful write; no replay/conflict
+    /// behavior is implemented in phase 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency: Option<spacestorage_types::IdempotencyToken>,
 }
 
 impl Default for QueryOptions {
@@ -119,6 +124,7 @@ impl Default for QueryOptions {
             query_text: None,
             grants: None,
             initial_query: None,
+            idempotency: None,
         }
     }
 }

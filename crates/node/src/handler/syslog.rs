@@ -58,8 +58,18 @@ impl Handler for SyslogPortHandler {
         let ns = ing.namespace.clone();
         let container = ing.container.clone();
         let catalog = Arc::clone(&self.node.catalog);
+        let commit = self.node.commit.read().ok().and_then(|slot| slot.clone());
         let store_fn: spacestorage_ingest::syslog::StoreFn = Arc::new(move |rec| {
-            let _ = ingest_append::append_log_record(&catalog, &ns, &container, rec);
+            let catalog = Arc::clone(&catalog);
+            let commit = commit.clone();
+            let ns = ns.clone();
+            let container = container.clone();
+            // `030` T028: the commit is awaited by `ingest_line`; no `block_on`,
+            // and no catalog guard is held across the await.
+            Box::pin(async move {
+                let _ =
+                    ingest_append::append_log_record(&catalog, commit, &ns, &container, rec).await;
+            })
         });
         let Ok(handler) = spacestorage_ingest::SyslogHandler::new(
             spacestorage_ingest::SyslogIngestBind {
@@ -92,7 +102,7 @@ impl Handler for SyslogPortHandler {
                 r = read_syslog_frame(&mut reader) => {
                     match r {
                         Ok(Some(line)) => {
-                            match handler.ingest_line(&line) {
+                            match handler.ingest_line(&line).await {
                                 spacestorage_ingest::IngestOutcome::BufferFull => break,
                                 _ => {}
                             }
@@ -183,8 +193,15 @@ pub async fn serve_udp(
     let ns = ing.namespace.clone();
     let container = ing.container.clone();
     let catalog = Arc::clone(&node.catalog);
+    let commit = node.commit.read().ok().and_then(|slot| slot.clone());
     let store_fn: spacestorage_ingest::syslog::StoreFn = Arc::new(move |rec| {
-        let _ = ingest_append::append_log_record(&catalog, &ns, &container, rec);
+        let catalog = Arc::clone(&catalog);
+        let commit = commit.clone();
+        let ns = ns.clone();
+        let container = container.clone();
+        Box::pin(async move {
+            let _ = ingest_append::append_log_record(&catalog, commit, &ns, &container, rec).await;
+        })
     });
     let Ok(handler) = spacestorage_ingest::SyslogHandler::new(
         spacestorage_ingest::SyslogIngestBind {
@@ -219,7 +236,7 @@ pub async fn serve_udp(
                             let line = line.trim();
                             if !line.is_empty() {
                                 // UDP: drop on buffer_full (reject); keep listening.
-                                let _ = handler.ingest_line(line);
+                                let _ = handler.ingest_line(line).await;
                             }
                         }
                     }

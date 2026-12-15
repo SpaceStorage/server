@@ -41,6 +41,7 @@ use spacestorage_placement::{DescribeSnapshot, PlacementEvent, apply_placement_e
 use spacestorage_query::distributed::{DdlTaskStatus, DistributedDdlTaskView, ReplicatedPart};
 use spacestorage_tenancy::roles::{Role, RoleBinding};
 use spacestorage_tenancy::{NamespaceRecord, TenancyOp};
+use spacestorage_types::ContainerDefinitionRecord;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -59,6 +60,14 @@ pub struct MemberRecord {
     pub node_name: String,
     pub status: MemberStatus,
     pub labels: BTreeMap<String, String>,
+}
+
+/// Key-level leadership lease for a mutable collection key (`030`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyLease {
+    pub holder: Uuid,
+    pub term: u64,
+    pub expires_at_micros: u64,
 }
 
 /// Committed replica pin for one catalog container (`029`).
@@ -258,9 +267,15 @@ pub struct ClusterState {
     /// losing per-shard outcomes.
     #[serde(default)]
     pub distributed_ddl: BTreeMap<Uuid, DistributedDdlTaskView>,
+    /// Committed container definitions keyed by container id (`030`).
+    #[serde(default)]
+    pub containers: BTreeMap<Uuid, ContainerDefinitionRecord>,
     /// Per-container committed replica lists (`029`).
     #[serde(default)]
     pub placements: BTreeMap<Uuid, ContainerPlacement>,
+    /// Key-level leadership leases keyed by container id + key (`030`).
+    #[serde(default)]
+    pub key_leases: BTreeMap<(Uuid, Vec<u8>), KeyLease>,
     /// At most one active drain/rebalance plan per container (`029`).
     #[serde(default)]
     pub plans: BTreeMap<Uuid, ContainerPlan>,
@@ -319,7 +334,9 @@ impl ClusterState {
             cluster_topologies: BTreeMap::new(),
             replication_groups: BTreeMap::new(),
             distributed_ddl: BTreeMap::new(),
+            containers: BTreeMap::new(),
             placements: BTreeMap::new(),
+            key_leases: BTreeMap::new(),
             plans: BTreeMap::new(),
             voter_set,
             exclusive_data: false,
@@ -359,8 +376,7 @@ impl ClusterState {
                 if domain != quorum_domain {
                     return None;
                 }
-                if m
-                    .labels
+                if m.labels
                     .get("storage_mode")
                     .is_some_and(|s| s.eq_ignore_ascii_case("memory"))
                 {
@@ -400,7 +416,11 @@ impl ClusterState {
                 ContainerPlan::Drain { member_id, .. } => {
                     reserved.insert(*member_id);
                 }
-                ContainerPlan::Rebalance { target, replica_phase, .. } => {
+                ContainerPlan::Rebalance {
+                    target,
+                    replica_phase,
+                    ..
+                } => {
                     if matches!(
                         replica_phase,
                         RebalanceReplicaPhase::Copying | RebalanceReplicaPhase::Joined
@@ -540,8 +560,22 @@ pub enum ClusterOp {
         #[serde(default)]
         query_duration_ms: u64,
     },
-    /// Commit or bump the container replica list (`029`).
-    CommitReplicaList {
+    /// Create or replace one container definition and, on create, its
+    /// generation-1 replica list in the same fold (`030`).
+    UpsertContainer {
+        definition: ContainerDefinitionRecord,
+        initial_replicas: BTreeSet<Uuid>,
+        replication_factor: u32,
+        quorum_domain: String,
+    },
+    /// Remove one container definition, its placement row and its key leases.
+    DropContainer {
+        container_id: Uuid,
+    },
+    /// Commit or bump the container replica list (`029`), renamed in `030`.
+    /// The `029` name remains a serde alias so old logs decode.
+    #[serde(alias = "commit_replica_list")]
+    SetReplicaList {
         container_id: Uuid,
         namespace: String,
         container: String,
@@ -549,6 +583,20 @@ pub enum ClusterOp {
         replication_factor: u32,
         generation: u64,
         replicas: BTreeSet<Uuid>,
+    },
+    /// Take key-level leadership for a mutable collection key.
+    AcquireKeyLease {
+        container_id: Uuid,
+        key: Vec<u8>,
+        holder: Uuid,
+        term: u64,
+        expires_at_micros: u64,
+    },
+    /// Give up key-level leadership.
+    ReleaseKeyLease {
+        container_id: Uuid,
+        key: Vec<u8>,
+        holder: Uuid,
     },
     UpsertPlan {
         container_id: Uuid,
@@ -570,7 +618,7 @@ pub enum ClusterOp {
 fn is_replica_commit_op(op: &ClusterOp) -> bool {
     matches!(
         op,
-        ClusterOp::CommitReplicaList { .. }
+        ClusterOp::SetReplicaList { .. }
             | ClusterOp::UpsertPlan { .. }
             | ClusterOp::ClearPlan { .. }
             | ClusterOp::CommitRemoval { .. }
@@ -598,7 +646,7 @@ impl ClusterState {
 
     fn apply_replica_commit(&mut self, op: &ClusterOp) -> Result<(), ReplicaCommitError> {
         match op {
-            ClusterOp::CommitReplicaList {
+            ClusterOp::SetReplicaList {
                 container_id,
                 namespace,
                 container,
@@ -940,7 +988,78 @@ impl ClusterState {
                     }
                 }
             }
-            ClusterOp::CommitReplicaList { .. }
+            ClusterOp::UpsertContainer {
+                definition,
+                initial_replicas,
+                replication_factor,
+                quorum_domain,
+            } => {
+                let container_id = definition.container_id;
+                self.containers.insert(container_id, definition);
+                if !self.placements.contains_key(&container_id) {
+                    let record = self.containers.get(&container_id).expect("just inserted");
+                    self.placements.insert(
+                        container_id,
+                        ContainerPlacement {
+                            container_id,
+                            namespace: record.namespace.clone(),
+                            container: record.name.clone(),
+                            quorum_domain,
+                            replication_factor,
+                            generation: 1,
+                            replicas: initial_replicas,
+                        },
+                    );
+                }
+            }
+            ClusterOp::DropContainer { container_id } => {
+                self.containers.remove(&container_id);
+                self.placements.remove(&container_id);
+                self.key_leases.retain(|(id, _), _| *id != container_id);
+            }
+            ClusterOp::AcquireKeyLease {
+                container_id,
+                key,
+                holder,
+                term,
+                expires_at_micros,
+            } => {
+                let slot = self
+                    .key_leases
+                    .entry((container_id, key))
+                    .or_insert(KeyLease {
+                        holder,
+                        term,
+                        expires_at_micros,
+                    });
+                let accept = if slot.holder == holder {
+                    term >= slot.term
+                } else {
+                    term == slot.term + 1
+                };
+                if accept && (slot.holder != holder || term > slot.term) {
+                    slot.holder = holder;
+                    slot.term = term;
+                    slot.expires_at_micros = expires_at_micros;
+                } else if accept && slot.holder == holder && term == slot.term {
+                    // Same renewal: keep term, refresh expiry if later.
+                    slot.expires_at_micros = slot.expires_at_micros.max(expires_at_micros);
+                }
+            }
+            ClusterOp::ReleaseKeyLease {
+                container_id,
+                key,
+                holder,
+            } => {
+                if self
+                    .key_leases
+                    .get(&(container_id, key.clone()))
+                    .is_some_and(|lease| lease.holder == holder)
+                {
+                    self.key_leases.remove(&(container_id, key));
+                }
+            }
+            ClusterOp::SetReplicaList { .. }
             | ClusterOp::UpsertPlan { .. }
             | ClusterOp::ClearPlan { .. }
             | ClusterOp::CommitRemoval { .. } => {}
@@ -1295,5 +1414,281 @@ mod tests {
         assert_eq!(placement.generation, 3);
         assert_eq!(placement.replicas, target);
         assert!(!st.plans.contains_key(&cid));
+    }
+    fn sample_definition(ns: &str, name: &str) -> spacestorage_types::ContainerDefinitionRecord {
+        use spacestorage_types::{ContainerDefinition, StorageModeChoice, container_id_for};
+        spacestorage_types::ContainerDefinitionRecord::new(
+            ns,
+            name,
+            container_id_for(ns, name),
+            ContainerDefinition {
+                type_name: "kv_store".into(),
+                mode: StorageModeChoice::Persistent,
+                multi_active: false,
+                schema: None,
+                encryption: None,
+            },
+            "lab",
+        )
+    }
+
+    #[test]
+    fn upsert_container_writes_definition_and_generation_one_placement_in_one_fold() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let def = sample_definition("demo", "kv");
+        let replicas = BTreeSet::from([Uuid::from_u128(1), Uuid::from_u128(2)]);
+        st.try_apply(
+            ClusterOp::UpsertContainer {
+                definition: def.clone(),
+                initial_replicas: replicas.clone(),
+                replication_factor: 2,
+                quorum_domain: "lab".into(),
+            },
+            test_hlc(self_id),
+        )
+        .unwrap();
+        assert_eq!(st.containers.get(&def.container_id), Some(&def));
+        let placement = st.placements.get(&def.container_id).unwrap();
+        assert_eq!(placement.generation, 1);
+        assert_eq!(placement.replicas, replicas);
+        assert_eq!(placement.replication_factor, 2);
+        assert_eq!(placement.quorum_domain, "lab");
+        assert_eq!(placement.namespace, "demo");
+        assert_eq!(placement.container, "kv");
+    }
+
+    #[test]
+    fn second_upsert_with_same_set_is_noop_and_differing_set_does_not_change_placement() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let def = sample_definition("demo", "kv");
+        let replicas = BTreeSet::from([Uuid::from_u128(1)]);
+        st.apply(
+            ClusterOp::UpsertContainer {
+                definition: def.clone(),
+                initial_replicas: replicas.clone(),
+                replication_factor: 1,
+                quorum_domain: "lab".into(),
+            },
+            test_hlc(self_id),
+        );
+        let before = st.placements.get(&def.container_id).cloned().unwrap();
+        st.apply(
+            ClusterOp::UpsertContainer {
+                definition: def.clone(),
+                initial_replicas: replicas,
+                replication_factor: 1,
+                quorum_domain: "lab".into(),
+            },
+            test_hlc(self_id),
+        );
+        assert_eq!(st.placements.get(&def.container_id), Some(&before));
+        let different = BTreeSet::from([Uuid::from_u128(9)]);
+        st.apply(
+            ClusterOp::UpsertContainer {
+                definition: def.clone(),
+                initial_replicas: different,
+                replication_factor: 3,
+                quorum_domain: "lab".into(),
+            },
+            test_hlc(self_id),
+        );
+        let after = st.placements.get(&def.container_id).unwrap();
+        assert_eq!(after.generation, 1);
+        assert_eq!(after.replicas, before.replicas);
+        assert_eq!(after.replication_factor, before.replication_factor);
+    }
+
+    #[test]
+    fn drop_container_removes_definition_placement_and_all_key_leases() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let def = sample_definition("demo", "kv");
+        let cid = def.container_id;
+        st.apply(
+            ClusterOp::UpsertContainer {
+                definition: def,
+                initial_replicas: BTreeSet::from([Uuid::from_u128(1)]),
+                replication_factor: 1,
+                quorum_domain: "lab".into(),
+            },
+            test_hlc(self_id),
+        );
+        for key in [b"a".to_vec(), b"b".to_vec()] {
+            st.apply(
+                ClusterOp::AcquireKeyLease {
+                    container_id: cid,
+                    key,
+                    holder: Uuid::from_u128(5),
+                    term: 1,
+                    expires_at_micros: 10,
+                },
+                test_hlc(self_id),
+            );
+        }
+        st.key_leases.insert(
+            (Uuid::from_u128(99), b"other".to_vec()),
+            KeyLease {
+                holder: Uuid::from_u128(5),
+                term: 1,
+                expires_at_micros: 10,
+            },
+        );
+        st.apply(
+            ClusterOp::DropContainer { container_id: cid },
+            test_hlc(self_id),
+        );
+        assert!(!st.containers.contains_key(&cid));
+        assert!(!st.placements.contains_key(&cid));
+        assert!(st.key_leases.keys().all(|(id, _)| *id != cid));
+        assert!(
+            st.key_leases
+                .contains_key(&(Uuid::from_u128(99), b"other".to_vec()))
+        );
+    }
+
+    #[test]
+    fn set_replica_list_keeps_029_generation_rules_and_routes_through_apply_replica_commit() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(42);
+        let op = ClusterOp::SetReplicaList {
+            container_id: cid,
+            namespace: "demo".into(),
+            container: "redis".into(),
+            quorum_domain: "lab".into(),
+            replication_factor: 1,
+            generation: 1,
+            replicas: BTreeSet::from([Uuid::from_u128(1)]),
+        };
+        assert!(is_replica_commit_op(&op));
+        st.try_apply(op.clone(), test_hlc(self_id)).unwrap();
+        assert_eq!(st.placements.get(&cid).unwrap().generation, 1);
+        // Same generation and same replica set is a no-op.
+        st.try_apply(op, test_hlc(self_id)).unwrap();
+        // Skipping a generation is PlacementGenerationChanged.
+        let skip = ClusterOp::SetReplicaList {
+            container_id: cid,
+            namespace: "demo".into(),
+            container: "redis".into(),
+            quorum_domain: "lab".into(),
+            replication_factor: 1,
+            generation: 3,
+            replicas: BTreeSet::from([Uuid::from_u128(2)]),
+        };
+        assert_eq!(
+            st.try_apply(skip, test_hlc(self_id)).unwrap_err(),
+            ReplicaCommitError::PlacementGenerationChanged
+        );
+        let next = ClusterOp::SetReplicaList {
+            container_id: cid,
+            namespace: "demo".into(),
+            container: "redis".into(),
+            quorum_domain: "lab".into(),
+            replication_factor: 1,
+            generation: 2,
+            replicas: BTreeSet::from([Uuid::from_u128(2)]),
+        };
+        st.try_apply(next, test_hlc(self_id)).unwrap();
+        assert_eq!(st.placements.get(&cid).unwrap().generation, 2);
+    }
+
+    #[test]
+    fn serde_decodes_legacy_commit_replica_list_into_set_replica_list() {
+        let value = serde_json::json!({
+            "op": "commit_replica_list",
+            "container_id": Uuid::nil(),
+            "namespace": "demo",
+            "container": "redis",
+            "quorum_domain": "lab",
+            "replication_factor": 1,
+            "generation": 1,
+            "replicas": [Uuid::from_u128(1)],
+        });
+        let op: ClusterOp = serde_json::from_value(value).unwrap();
+        assert!(matches!(op, ClusterOp::SetReplicaList { .. }));
+    }
+
+    #[test]
+    fn acquire_key_lease_accepts_renewal_and_next_holder_only() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(1);
+        let p = Uuid::from_u128(2);
+        let q = Uuid::from_u128(3);
+        let acquire = |holder: Uuid, term: u64| ClusterOp::AcquireKeyLease {
+            container_id: cid,
+            key: b"k".to_vec(),
+            holder,
+            term,
+            expires_at_micros: 100,
+        };
+        st.apply(acquire(p, 1), test_hlc(self_id));
+        assert_eq!(st.key_leases.get(&(cid, b"k".to_vec())).unwrap().holder, p);
+        // Same holder renewal with term >= existing.
+        st.apply(acquire(p, 2), test_hlc(self_id));
+        assert_eq!(st.key_leases.get(&(cid, b"k".to_vec())).unwrap().term, 2);
+        // Lower term rejected: state unchanged.
+        st.apply(acquire(p, 1), test_hlc(self_id));
+        assert_eq!(st.key_leases.get(&(cid, b"k".to_vec())).unwrap().term, 2);
+        // Different holder at same term rejected.
+        st.apply(acquire(q, 2), test_hlc(self_id));
+        assert_eq!(st.key_leases.get(&(cid, b"k".to_vec())).unwrap().holder, p);
+        // Different holder skipping a term rejected.
+        st.apply(acquire(q, 4), test_hlc(self_id));
+        assert_eq!(st.key_leases.get(&(cid, b"k".to_vec())).unwrap().holder, p);
+        // Holder change only with existing + 1.
+        st.apply(acquire(q, 3), test_hlc(self_id));
+        assert_eq!(st.key_leases.get(&(cid, b"k".to_vec())).unwrap().holder, q);
+        assert_eq!(st.key_leases.get(&(cid, b"k".to_vec())).unwrap().term, 3);
+    }
+
+    #[test]
+    fn release_key_lease_with_mismatched_holder_is_noop() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let cid = Uuid::from_u128(1);
+        st.apply(
+            ClusterOp::AcquireKeyLease {
+                container_id: cid,
+                key: b"k".to_vec(),
+                holder: Uuid::from_u128(2),
+                term: 1,
+                expires_at_micros: 100,
+            },
+            test_hlc(self_id),
+        );
+        st.apply(
+            ClusterOp::ReleaseKeyLease {
+                container_id: cid,
+                key: b"k".to_vec(),
+                holder: Uuid::from_u128(3),
+            },
+            test_hlc(self_id),
+        );
+        assert!(st.key_leases.contains_key(&(cid, b"k".to_vec())));
+        st.apply(
+            ClusterOp::ReleaseKeyLease {
+                container_id: cid,
+                key: b"k".to_vec(),
+                holder: Uuid::from_u128(2),
+            },
+            test_hlc(self_id),
+        );
+        assert!(!st.key_leases.contains_key(&(cid, b"k".to_vec())));
+    }
+
+    #[test]
+    fn old_cluster_state_without_new_maps_decodes_into_empty_maps() {
+        let mut value =
+            serde_json::to_value(ClusterState::bootstrap(Uuid::nil(), "c", Uuid::nil(), "n1"))
+                .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("containers");
+        obj.remove("key_leases");
+        let decoded: ClusterState = serde_json::from_value(value).unwrap();
+        assert!(decoded.containers.is_empty());
+        assert!(decoded.key_leases.is_empty());
     }
 }

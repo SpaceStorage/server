@@ -1,6 +1,7 @@
 //! Console → shared `005` planner + `001`/`006`/`007` admin config surfaces (009 T050/T060).
 
 use crate::Node;
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use spacestorage_admin_ui::{
     APPLICATION_UI, ConsoleAuthz, ConsoleBackend, ConsoleConfigRequest, ConsoleCreateContainer,
@@ -26,8 +27,12 @@ impl CatalogConsoleBackend {
     }
 
     fn engine(&self) -> PlannerEngine {
-        PlannerEngine::with_distributed(Arc::clone(&self.node.catalog), true)
-            .with_tenancy(Arc::clone(&self.node.tenancy))
+        let engine = PlannerEngine::with_distributed(Arc::clone(&self.node.catalog), true)
+            .with_tenancy(Arc::clone(&self.node.tenancy));
+        match self.node.commit.read().ok().and_then(|slot| slot.clone()) {
+            Some(commit) => engine.with_commit(commit),
+            None => engine,
+        }
     }
 
     fn query_options(&self, authz: &ConsoleAuthz) -> spacestorage_query::QueryOptions {
@@ -166,6 +171,7 @@ impl CatalogConsoleBackend {
     }
 }
 
+#[async_trait]
 impl ConsoleBackend for CatalogConsoleBackend {
     fn query(
         &self,
@@ -306,25 +312,41 @@ impl ConsoleBackend for CatalogConsoleBackend {
         }
     }
 
-    fn create_container(
+    async fn create_container(
         &self,
         authz: &ConsoleAuthz,
         req: &ConsoleCreateContainer,
     ) -> Result<Value, ConsoleError> {
         let model = Self::model_for_type(&req.type_name);
-        self.engine()
-            .execute_blocking(
-                &req.namespace,
-                APPLICATION_UI,
-                APPLICATION_UI,
-                LogicalRequest::TypeOp {
-                    container: req.name.clone(),
-                    op: format!("ensure_{model}"),
-                },
-                self.query_options(authz),
-                CancelToken::new(),
-            )
-            .map_err(|e| ConsoleError::Invalid(e.to_string()))?;
+        let mode = match req.mode.as_deref() {
+            None => spacestorage_types::StorageModeChoice::Persistent,
+            Some(value) if value.eq_ignore_ascii_case("memory") => {
+                spacestorage_types::StorageModeChoice::Memory
+            }
+            Some(value) if value.eq_ignore_ascii_case("persistent") => {
+                spacestorage_types::StorageModeChoice::Persistent
+            }
+            Some(value) if value.eq_ignore_ascii_case("hybrid") => {
+                spacestorage_types::StorageModeChoice::Hybrid
+            }
+            Some(other) => {
+                return Err(ConsoleError::Invalid(format!(
+                    "unknown storage mode '{other}'"
+                )));
+            }
+        };
+        let commit = self.node.commit.read().ok().and_then(|slot| slot.clone());
+        let result = spacestorage_query::ensure_container_with_mode(
+            &self.node.catalog,
+            commit.as_ref(),
+            &req.namespace,
+            &req.name,
+            model,
+            mode,
+        )
+        .await
+        .map_err(|e| ConsoleError::Invalid(e.to_string()))?;
+        let _ = result;
         Ok(json!({
             "namespace": req.namespace,
             "name": req.name,

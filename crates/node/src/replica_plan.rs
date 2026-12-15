@@ -1,14 +1,14 @@
 //! Leader-side drain / rebalance copy workers (`029`).
 
-use crate::quorum;
 use crate::Node;
+use crate::quorum;
 use spacestorage_controlplane::{
-    ClusterOp, ContainerPlan, ContainerPlacement, DrainReplicaPhase, RebalanceReplicaPhase,
+    ClusterOp, ContainerPlacement, ContainerPlan, DrainReplicaPhase, RebalanceReplicaPhase,
 };
 use spacestorage_placement::QuorumLevel;
 use spacestorage_replication::{
-    coordinate_read_pinned, dial_replica, dial_replica_raw, InventoryResponse, InventoryRow,
-    QuorumError, ReplicationFrame,
+    InventoryResponse, InventoryRow, QuorumError, ReplicationFrame, coordinate_read_pinned,
+    dial_replica, dial_replica_raw,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -80,6 +80,9 @@ pub fn wake_supervisor(_node: Arc<Node>) {
 
 async fn supervisor_loop(node: Arc<Node>) {
     loop {
+        if let Some(cp) = node.controlplane.read().await.clone() {
+            let _ = crate::lifecycle::sync_from_cluster(&node, &cp.cluster_snapshot());
+        }
         let _ = reconcile_workers(&node).await;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
@@ -256,13 +259,8 @@ async fn run_rebalance_copy_worker(node: &Arc<Node>, container_id: Uuid) {
                 plan: ContainerPlan::Rebalance {
                     target: target.clone(),
                     replica_phase: RebalanceReplicaPhase::Joined,
-                    leaver: leaver.or_else(|| {
-                        placement
-                            .replicas
-                            .difference(&target)
-                            .next()
-                            .copied()
-                    }),
+                    leaver: leaver
+                        .or_else(|| placement.replicas.difference(&target).next().copied()),
                     keys_total: rows.len() as u64,
                     keys_copied: rows.len() as u64,
                 },
@@ -308,27 +306,20 @@ async fn run_rebalance_joined_worker(node: &Arc<Node>, container_id: Uuid) {
         else {
             return;
         };
-        let leaver = leaver.or_else(|| {
-            placement
-                .replicas
-                .difference(&target)
-                .next()
-                .copied()
-        });
+        let leaver = leaver.or_else(|| placement.replicas.difference(&target).next().copied());
         let Some(leaver) = leaver else {
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         };
-        let keys_worked = match rebalance_retire_pass(node, &snapshot, &placement, leaver, &target)
-            .await
-        {
-            Ok(n) => n,
-            Err(_) => {
-                clean_passes = 0;
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                continue;
-            }
-        };
+        let keys_worked =
+            match rebalance_retire_pass(node, &snapshot, &placement, leaver, &target).await {
+                Ok(n) => n,
+                Err(_) => {
+                    clean_passes = 0;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
         if keys_worked == 0 {
             clean_passes = clean_passes.saturating_add(1);
         } else {
@@ -733,6 +724,8 @@ fn row_to_frame(container_id: Uuid, row: &InventoryRow) -> Result<ReplicationFra
             storage_mode: row.storage_mode,
             domain: row.domain.clone(),
             placement_generation: row.placement_generation,
+            idempotency: None,
+            expected: None,
         })
     } else {
         Ok(ReplicationFrame::Put {
@@ -744,6 +737,8 @@ fn row_to_frame(container_id: Uuid, row: &InventoryRow) -> Result<ReplicationFra
             storage_mode: row.storage_mode,
             domain: row.domain.clone(),
             placement_generation: row.placement_generation,
+            idempotency: None,
+            expected: None,
         })
     }
 }
@@ -788,7 +783,10 @@ async fn node_id(node: &Arc<Node>) -> Uuid {
             return id;
         }
     }
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, node.config.load().node_name.as_bytes())
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        node.config.load().node_name.as_bytes(),
+    )
 }
 
 pub async fn scrub_container_if_retired(node: &Arc<Node>, container_id: Uuid) {

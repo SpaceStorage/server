@@ -2629,6 +2629,7 @@ dependencies = [
 name = "spacestorage-admin-ui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "bytes",
  "maud",
@@ -2750,6 +2751,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "spacestorage-commit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "spacestorage-clocks",
+ "spacestorage-placement",
+ "spacestorage-types",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "spacestorage-compat"
 version = "0.1.0"
 dependencies = [
@@ -2800,6 +2815,7 @@ dependencies = [
  "spacestorage-chsql",
  "spacestorage-codec",
  "spacestorage-columnar",
+ "spacestorage-commit",
  "spacestorage-compat",
  "spacestorage-config",
  "spacestorage-conformance",
@@ -2850,6 +2866,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spacestorage-clocks",
+ "spacestorage-compat",
  "spacestorage-internode",
  "spacestorage-membership",
  "spacestorage-observability",
@@ -2857,6 +2874,7 @@ dependencies = [
  "spacestorage-query",
  "spacestorage-storage",
  "spacestorage-tenancy",
+ "spacestorage-types",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2990,6 +3008,7 @@ dependencies = [
  "rand 0.8.8",
  "serde_json",
  "sha2",
+ "spacestorage-commit",
  "spacestorage-compat",
  "spacestorage-protocol-core",
  "spacestorage-query",
@@ -3031,6 +3050,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "serde_json",
+ "spacestorage-commit",
  "spacestorage-compat",
  "spacestorage-protocol-core",
  "spacestorage-query",
@@ -3040,6 +3060,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3054,6 +3075,7 @@ dependencies = [
  "quick-xml",
  "sha2",
  "spacestorage-authz",
+ "spacestorage-commit",
  "spacestorage-compat",
  "spacestorage-protocol-core",
  "spacestorage-query",
@@ -3075,6 +3097,7 @@ dependencies = [
  "quick-xml",
  "serde_json",
  "spacestorage-authz",
+ "spacestorage-commit",
  "spacestorage-compat",
  "spacestorage-handler-s3",
  "spacestorage-protocol-core",
@@ -3196,6 +3219,7 @@ dependencies = [
  "spacestorage-backup",
  "spacestorage-clocks",
  "spacestorage-columnar",
+ "spacestorage-commit",
  "spacestorage-compat",
  "spacestorage-config",
  "spacestorage-controlplane",
@@ -3293,6 +3317,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spacestorage-authz",
+ "spacestorage-commit",
  "spacestorage-compat",
  "spacestorage-placement",
  "spacestorage-tenancy",
@@ -3447,6 +3472,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "spacestorage-clocks",
  "spacestorage-compat",
  "thiserror",
  "tokio",
@@ -3498,15 +3524,23 @@ name = "spacestoraged"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "hmac",
+ "pbkdf2",
  "serde_json",
+ "sha2",
  "spacestorage-columnar",
+ "spacestorage-commit",
  "spacestorage-config",
  "spacestorage-node",
+ "spacestorage-query",
+ "spacestorage-types",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

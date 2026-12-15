@@ -12,8 +12,10 @@
 //!
 //! Reroute lives on the shard explorer (`T213`) and is not duplicated here.
 
-use crate::ui_components::{checkbox_field, dialog, drawer, json_editor, panel, skeleton, text_field};
-use maud::{html, Markup};
+use crate::ui_components::{
+    checkbox_field, dialog, drawer, json_editor, panel, skeleton, text_field,
+};
+use maud::{Markup, html};
 
 /// `/ui/settings`.
 pub fn os_settings_panel() -> Markup {

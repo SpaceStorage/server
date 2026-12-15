@@ -1,6 +1,9 @@
 //! Quorum vocabulary and product defaults (write TWO / read ONE; one-node ONE).
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QuorumLevel {
     One,
     LocalOne,

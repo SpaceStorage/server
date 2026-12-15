@@ -21,15 +21,16 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use spacestorage_conformance::boot_one_node;
+use spacestorage_search::SearchError;
 use spacestorage_search::index::{VersionType, WriteParams};
 use spacestorage_search::perf_corpus::{OsPerfCorpus, OsPerfProfile};
 use spacestorage_search::query::SearchRequest;
 use spacestorage_search::store::CrashPoint;
-use spacestorage_search::SearchError;
 
-use support::os_live::{encode_request, spawn_killed_live, OsLab};
+use support::os_live::{OsLab, encode_request, spawn_killed_live};
+use support::wal_reboot::commit_container;
 
 /// The engine-level scenarios (the live child covers the same names plus merge
 /// and snapshot).
@@ -48,7 +49,6 @@ const LIVE_SCENARIOS: &[(&str, CrashPoint)] = &[
     ("during_snapshot", CrashPoint::Snapshot),
     ("after_snapshot", CrashPoint::Snapshot),
 ];
-
 
 /// One `ACKED <id> <version> <seq_no> <primary_term>` line from the child.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +115,7 @@ async fn os_crash_child_process() {
         )
         .await
         .expect("create the crash index");
+    commit_container(&lab, "demo", "crash", "search_index").await;
 
     let stable = engine
         .index_document(
@@ -280,7 +281,12 @@ async fn os_crash_live_child() {
             // A snapshot captures committed segments: refresh first so the
             // acked documents are in the captured generation.
             let refreshed = lab.request("POST", "/crash_live/_refresh").await;
-            assert_eq!(refreshed.status, 200, "snapshot refresh: {}", refreshed.text());
+            assert_eq!(
+                refreshed.status,
+                200,
+                "snapshot refresh: {}",
+                refreshed.text()
+            );
             let repo = lab
                 .json(
                     "PUT",
@@ -408,7 +414,12 @@ async fn live_matrix(scenario: &str) {
     }
 
     let refreshed = lab.request("POST", "/crash_live/_refresh").await;
-    assert_eq!(refreshed.status, 200, "[{scenario}] refresh: {}", refreshed.text());
+    assert_eq!(
+        refreshed.status,
+        200,
+        "[{scenario}] refresh: {}",
+        refreshed.text()
+    );
     let counted = lab.request("GET", "/crash_live/_count").await;
     assert_eq!(
         counted.json()["count"].as_u64(),
@@ -425,7 +436,8 @@ async fn live_matrix(scenario: &str) {
         )
         .await;
     assert_eq!(
-        stale.status, 409,
+        stale.status,
+        409,
         "[{scenario}] a stale external version must be refused: {}",
         stale.text()
     );
@@ -433,7 +445,12 @@ async fn live_matrix(scenario: &str) {
     match scenario {
         "during_merge" | "after_merge" => {
             let refreshed = lab.request("POST", "/os_perf_0/_refresh").await;
-            assert_eq!(refreshed.status, 200, "merge corpus refresh: {}", refreshed.text());
+            assert_eq!(
+                refreshed.status,
+                200,
+                "merge corpus refresh: {}",
+                refreshed.text()
+            );
             let counted = lab.request("GET", "/os_perf_0/_count").await;
             assert_eq!(
                 counted.json()["count"].as_u64(),
@@ -705,4 +722,3 @@ async fn os_crash_live_during_snapshot() {
 async fn os_crash_live_after_snapshot() {
     live_matrix("after_snapshot").await;
 }
-

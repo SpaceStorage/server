@@ -11,7 +11,7 @@
 use crate::ui_components::{
     checkbox_field, dialog, drawer, json_editor, panel, select_field, skeleton, text_field,
 };
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// `/ui/data-streams` — data streams, templates, aliases and lifecycle.
 pub fn os_data_streams_panel() -> Markup {

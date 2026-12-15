@@ -554,11 +554,7 @@ pub fn eval_range_function(
             num += dt * (sample.value - mean_v);
             den += dt * dt;
         }
-        if den == 0.0 {
-            0.0
-        } else {
-            num / den * 1000.0
-        }
+        if den == 0.0 { 0.0 } else { num / den * 1000.0 }
     };
     Some(match name {
         "rate" => (last.value - first.value) / seconds,
@@ -728,11 +724,7 @@ pub fn rollup_reference(
 
 /// `absent_over_time`: 1 when the window holds no sample, 0 otherwise.
 pub fn absent_over_time(samples: &[Sample]) -> f64 {
-    if samples.is_empty() {
-        1.0
-    } else {
-        0.0
-    }
+    if samples.is_empty() { 1.0 } else { 0.0 }
 }
 
 /// `histogram_quantile` over cumulative `(upper_bound, count)` buckets.
@@ -769,11 +761,7 @@ pub fn histogram_count(buckets: &[(f64, f64)]) -> f64 {
 
 /// `histogram_avg` from an explicit sum and count.
 pub fn histogram_avg(sum: f64, count: f64) -> f64 {
-    if count == 0.0 {
-        f64::NAN
-    } else {
-        sum / count
-    }
+    if count == 0.0 { f64::NAN } else { sum / count }
 }
 
 /// `histogram_fraction(lower, upper, buckets)`.

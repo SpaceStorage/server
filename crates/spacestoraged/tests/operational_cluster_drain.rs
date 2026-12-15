@@ -8,7 +8,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use support::cluster::{roster_members, Admin, Cluster, NodePlan, BOOT_TIMEOUT};
+use support::cluster::{Admin, BOOT_TIMEOUT, Cluster, NodePlan, roster_members};
 use support::redis;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -39,10 +39,7 @@ fn three_process_replica_drain_drop_and_quorum_read() {
         }))
         .expect("drop request");
     assert_eq!(err.status, 409, "undrained drop: {}", err.text());
-    assert_eq!(
-        err.json()["code"].as_str(),
-        Some("replica_drain_required")
-    );
+    assert_eq!(err.json()["code"].as_str(), Some("replica_drain_required"));
     let after_refuse = admin
         .replica_drain_status("demo", "redis")
         .unwrap_or_else(|e| cluster.panic_with_logs(&e));
@@ -95,9 +92,7 @@ fn replica_undrain_before_drop_clears_plan() {
     let (cluster, ids) = boot_three(&root);
     let admin = cluster.admin(0);
     redis::set(cluster.redis_addr(0), "k", "v").expect("set");
-    admin
-        .replica_drain("demo", "redis", &ids.c)
-        .expect("drain");
+    admin.replica_drain("demo", "redis", &ids.c).expect("drain");
     admin
         .replica_undrain("demo", "redis", &ids.c)
         .expect("undrain");
@@ -126,10 +121,7 @@ fn replica_undrain_refused_after_drop() {
         }))
         .expect("undrain");
     assert_eq!(err.status, 409);
-    assert_eq!(
-        err.json()["code"].as_str(),
-        Some("replica_undrain_refused")
-    );
+    assert_eq!(err.json()["code"].as_str(), Some("replica_undrain_refused"));
 }
 
 #[test]
@@ -218,6 +210,8 @@ fn boot_three(root: &tempfile::TempDir) -> (Cluster, NodeIds) {
         "lab",
     );
     admin_a.set_voters(&[id_a.clone(), id_b.clone(), id_c.clone()]);
+    // `030` phase 3: committed destination container + generation-1 placement.
+    cluster.create_committed_container("demo", "redis", "kv", &[0, 1, 2]);
     (
         cluster,
         NodeIds {
@@ -237,11 +231,7 @@ fn replica_id_set(status: &serde_json::Value) -> BTreeSet<String> {
         .collect()
 }
 
-fn poll_drain_complete(
-    admin: &Admin,
-    cluster: &Cluster,
-    timeout: Duration,
-) -> serde_json::Value {
+fn poll_drain_complete(admin: &Admin, cluster: &Cluster, timeout: Duration) -> serde_json::Value {
     let deadline = Instant::now() + timeout;
     let mut last = String::new();
     loop {
@@ -255,9 +245,7 @@ fn poll_drain_complete(
             Err(e) => last = e,
         }
         if Instant::now() > deadline {
-            cluster.panic_with_logs(&format!(
-                "drain did not reach complete; last: {last}"
-            ));
+            cluster.panic_with_logs(&format!("drain did not reach complete; last: {last}"));
         }
         std::thread::sleep(Duration::from_millis(300));
     }

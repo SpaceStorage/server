@@ -7,7 +7,7 @@
 //! endpoint: this build has no saved-objects service, and the page says so.
 
 use crate::ui_components::{panel, select_field, skeleton, text_field};
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// `/ui/dashboards`.
 pub fn os_dashboards_panel() -> Markup {

@@ -11,8 +11,8 @@ use std::sync::{Arc, RwLock};
 
 use sha2::{Digest, Sha256};
 use spacestorage_handler_mongodb::auth::{base64_decode, base64_encode};
-use spacestorage_handler_mongodb::bson::{doc, Bson, Document};
-use spacestorage_handler_mongodb::{MongoDbAuth, MongoDbHandler, HEADER_LEN, OP_MSG};
+use spacestorage_handler_mongodb::bson::{Bson, Document, doc};
+use spacestorage_handler_mongodb::{HEADER_LEN, MongoDbAuth, MongoDbHandler, OP_MSG};
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

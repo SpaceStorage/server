@@ -106,12 +106,12 @@ pub fn intercept(session: &mut SessionState, upper: &str, args: &[&str]) -> Opti
 
 /// The connection-scoped transaction verbs (`017` T045). Returns `None` for
 /// every other command so the caller falls through to the data families.
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
         "MULTI" => Some(cmd_multi(session)),
-        "EXEC" => Some(cmd_exec(session)),
+        "EXEC" => Some(cmd_exec(session).await),
         "DISCARD" => Some(cmd_discard(session)),
-        "WATCH" => Some(cmd_watch(session, args)),
+        "WATCH" => Some(cmd_watch(session, args).await),
         "UNWATCH" => Some(cmd_unwatch(session)),
         _ => None,
     }
@@ -139,7 +139,7 @@ fn cmd_discard(session: &mut SessionState) -> RedisReply {
     RedisReply::Ok
 }
 
-fn cmd_watch(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_watch(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if matches!(session.txn.state(), TxnState::Queuing { .. }) {
         session.txn.mark_dirty();
         return render::error("ERR WATCH inside MULTI is not allowed");
@@ -148,8 +148,8 @@ fn cmd_watch(session: &mut SessionState, args: &[&str]) -> RedisReply {
         return render::arity("watch");
     }
     for key in args {
-        let version = match session.keyspace_id() {
-            Ok(id) => session.load_entry(id, key).ok().flatten().map(|e| e.version),
+        let version = match session.keyspace_id().await {
+            Ok(id) => session.load_entry(id, key).await.ok().flatten().map(|e| e.version),
             Err(_) => None,
         };
         session
@@ -165,7 +165,7 @@ fn cmd_unwatch(session: &mut SessionState) -> RedisReply {
     RedisReply::Ok
 }
 
-fn cmd_exec(session: &mut SessionState) -> RedisReply {
+async fn cmd_exec(session: &mut SessionState) -> RedisReply {
     if !matches!(session.txn.state(), TxnState::Queuing { .. }) {
         return render::error("ERR EXEC without MULTI");
     }
@@ -173,7 +173,7 @@ fn cmd_exec(session: &mut SessionState) -> RedisReply {
         session.txn.reset();
         return render::execabort();
     }
-    if !watch_ok(session) {
+    if !watch_ok(session).await {
         // WATCH conflict: RESP2 null array; the queue is discarded, nothing runs.
         session.txn.reset();
         return RedisReply::NullArray;
@@ -191,7 +191,7 @@ fn cmd_exec(session: &mut SessionState) -> RedisReply {
         let rest: Vec<&str> = rest_owned.iter().map(String::as_str).collect();
         // An execution error becomes one element; earlier writes stay, later
         // commands still run (no rollback).
-        replies.push(super::dispatch(session, &cmd, &rest));
+        replies.push(Box::pin(super::dispatch_async(session, &cmd, &rest)).await);
     }
     session.txn.state = Some(TxnState::Idle);
     session.txn.queue.clear();
@@ -200,17 +200,17 @@ fn cmd_exec(session: &mut SessionState) -> RedisReply {
 }
 
 /// Every watched key must still hold the recorded version (absent ⇒ `None`).
-fn watch_ok(session: &SessionState) -> bool {
+async fn watch_ok(session: &SessionState) -> bool {
     if session.txn.watched.is_empty() {
         return true;
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(_) => return false,
     };
     for (key, expected) in &session.txn.watched {
         let key_str = String::from_utf8_lossy(key).into_owned();
-        let current = match session.load_entry(id, &key_str) {
+        let current = match session.load_entry(id, &key_str).await {
             Ok(Some(e)) => Some(e.version),
             Ok(None) => None,
             Err(_) => return false,

@@ -19,7 +19,9 @@ pub use auth::{CredentialStore, S3Credential, check_session_token};
 pub use checksum::{
     checksum_crc32_base64, checksum_crc32c_base64, checksum_sha256_base64, content_md5_base64,
 };
-pub use dispatch::{S3Reply, SessionState, apply_query_headers, dispatch, put_object_bytes};
+pub use dispatch::{
+    S3Reply, SessionState, apply_query_headers, dispatch, dispatch_async, put_object_bytes,
+};
 pub use handler::S3Handler;
 pub use sigv4::{
     DEMO_ACCESS_KEY, DEMO_SECRET_KEY, SigV4Request, amz_from_unix, amz_now, chunk_string_to_sign,

@@ -9,7 +9,7 @@
 use crate::shell::{self, PageParams};
 use crate::ui_components::{panel, skeleton, text_field};
 use crate::ui_time::rfc3339_now;
-use maud::{html, Markup};
+use maud::{Markup, html};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]

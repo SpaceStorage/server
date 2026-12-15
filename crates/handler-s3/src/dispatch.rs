@@ -4,12 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use spacestorage_authz::Verb;
+use spacestorage_commit::CommitService;
 use spacestorage_compat::{
     ClassifyOutcome, CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId,
     classify_outcome, record_must_not,
 };
 use spacestorage_query::options::Sourced;
-use spacestorage_query::{CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult};
+use spacestorage_query::{
+    CancelToken, LogicalRequest, PlannerEngine, QueryEngine, QueryOptions, QueryResult,
+};
 use spacestorage_types::ContainerCatalog;
 
 use crate::etag::{multipart_etag, single_part_etag};
@@ -83,6 +86,9 @@ pub struct SessionState {
     pub requested_type: Option<String>,
     /// `x-spacestorage-opt-*` pairs for the next CreateBucket.
     pub requested_opts: Vec<(String, String)>,
+    /// `030` T042: wired commit service; when present, container creation is
+    /// committed asynchronously and the synchronous create path refuses.
+    pub commit: Option<Arc<dyn CommitService>>,
 }
 
 impl SessionState {
@@ -106,7 +112,13 @@ impl SessionState {
             grants: Verb::IMPLICIT_TENANT.bits(),
             requested_type: None,
             requested_opts: Vec::new(),
+            commit: None,
         }
+    }
+
+    pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 
     pub fn with_multipart_limits(mut self, min_part: u64, max_parts: u32) -> Self {
@@ -124,6 +136,9 @@ impl SessionState {
         let mut engine = PlannerEngine::new(Arc::clone(&self.catalog));
         if let Some(t) = &self.tenancy {
             engine = engine.with_tenancy(Arc::clone(t));
+        }
+        if let Some(commit) = &self.commit {
+            engine = engine.with_commit(Arc::clone(commit));
         }
         engine
     }
@@ -175,43 +190,124 @@ impl SessionState {
                 run()
             };
 
-        outcome.map_err(|e| {
-            let is_timeout = matches!(e, spacestorage_query::ExecError::Timeout);
-            let msg = e.to_string();
-            if is_timeout {
-                // A request that exceeds its timeout maps to the shared
-                // `RequestTimeout` cause (`504` on the wire) instead of a
-                // generic `InternalError`, so WebDAV/`019` S3 agree (FR-064).
-                S3Reply::Error {
-                    code: "RequestTimeout".into(),
-                    message: msg,
-                }
-            } else if msg.contains("quorum") || msg.contains("Quorum") {
-                S3Reply::Error {
-                    code: "QuorumUnsatisfiable".into(),
-                    message: msg,
-                }
-            } else if msg.contains("unknown_type") {
-                S3Reply::Error {
-                    code: "InvalidArgument".into(),
-                    message: msg,
-                }
-            } else {
-                S3Reply::Error {
-                    code: "InternalError".into(),
-                    message: msg,
-                }
-            }
-        })
+        outcome.map_err(map_exec_error)
     }
 
-    fn ensure_bucket(&self, bucket: &str, type_op: Option<&str>) -> Result<(), S3Reply> {
+    /// `030` T042: async create-or-describe. With a commit service wired, this
+    /// awaits `create_container` off the catalog guard; without one (the
+    /// first-binary profile / unit tests), the async engine falls back to the
+    /// local path.
+    pub async fn ensure_bucket(&self, bucket: &str, type_op: Option<&str>) -> Result<(), S3Reply> {
+        let op = type_op.unwrap_or(self.bucket_type_op.as_str());
+        let engine = self.engine();
+        engine
+            .execute(
+                &self.namespace,
+                "s3",
+                "s3",
+                LogicalRequest::TypeOp {
+                    container: bucket.into(),
+                    op: op.into(),
+                },
+                self.exec_opts(),
+                CancelToken::new(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(map_exec_error)
+    }
+
+    /// Synchronous create-or-describe used only when no commit service is
+    /// wired. With a commit service this refuses instead of creating locally.
+    fn ensure_bucket_sync(&self, bucket: &str, type_op: Option<&str>) -> Result<(), S3Reply> {
+        if self.commit.is_some() {
+            return Err(S3Reply::Error {
+                code: "InternalError".into(),
+                message: "commit_requires_async".into(),
+            });
+        }
         let op = type_op.unwrap_or(self.bucket_type_op.as_str());
         self.exec(LogicalRequest::TypeOp {
             container: bucket.into(),
             op: op.into(),
         })?;
         Ok(())
+    }
+
+    pub async fn ensure_bucket_if_missing(
+        &self,
+        bucket: &str,
+        type_op: Option<&str>,
+    ) -> Result<(), S3Reply> {
+        if self.bucket_exists(bucket) {
+            return Ok(());
+        }
+        self.ensure_bucket(bucket, type_op).await
+    }
+
+    pub(crate) async fn prepare_upload_container(&self) -> Result<(), S3Reply> {
+        self.ensure_bucket_if_missing(UPLOAD_CONTAINER, Some("ensure_object_collection"))
+            .await
+    }
+
+    pub async fn create_bucket_async(&mut self, bucket: &str) -> S3Reply {
+        if !s3_bucket_name_valid(bucket) {
+            return S3Reply::Error {
+                code: "InvalidBucketName".into(),
+                message: bucket.into(),
+            };
+        }
+        if self.bucket_exists(bucket) {
+            return S3Reply::Error {
+                code: "BucketAlreadyOwnedByYou".into(),
+                message: bucket.into(),
+            };
+        }
+        let requested = self.requested_type.take();
+        let opts = std::mem::take(&mut self.requested_opts);
+        let op = requested
+            .as_deref()
+            .map(map_type_op)
+            .unwrap_or_else(|| self.bucket_type_op.clone());
+        match self.ensure_bucket(bucket, Some(&op)).await {
+            Ok(()) => {
+                if !opts.is_empty() {
+                    store_bucket_opts(self, bucket, &opts);
+                }
+                S3Reply::Ok
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn create_bucket_sync(&mut self, bucket: &str) -> S3Reply {
+        if !s3_bucket_name_valid(bucket) {
+            return S3Reply::Error {
+                code: "InvalidBucketName".into(),
+                message: bucket.into(),
+            };
+        }
+        if self.bucket_exists(bucket) {
+            return S3Reply::Error {
+                code: "BucketAlreadyOwnedByYou".into(),
+                message: bucket.into(),
+            };
+        }
+        let requested = self.requested_type.take();
+        let opts = std::mem::take(&mut self.requested_opts);
+        let op = requested
+            .as_deref()
+            .map(map_type_op)
+            .unwrap_or_else(|| self.bucket_type_op.clone());
+        match self.ensure_bucket_sync(bucket, Some(&op)) {
+            Ok(()) => {
+                if !opts.is_empty() {
+                    store_bucket_opts(self, bucket, &opts);
+                }
+                S3Reply::Ok
+            }
+            Err(e) => e,
+        }
     }
 
     fn bucket_exists(&self, bucket: &str) -> bool {
@@ -281,6 +377,35 @@ impl SessionState {
                 code: "AccessDenied".into(),
                 message: "insufficient grants".into(),
             })
+        }
+    }
+}
+
+fn map_exec_error(e: spacestorage_query::ExecError) -> S3Reply {
+    let is_timeout = matches!(e, spacestorage_query::ExecError::Timeout);
+    let msg = e.to_string();
+    if is_timeout {
+        // A request that exceeds its timeout maps to the shared
+        // `RequestTimeout` cause (`504` on the wire) instead of a generic
+        // `InternalError`, so WebDAV/`019` S3 agree (FR-064).
+        S3Reply::Error {
+            code: "RequestTimeout".into(),
+            message: msg,
+        }
+    } else if msg.contains("quorum") || msg.contains("Quorum") {
+        S3Reply::Error {
+            code: "QuorumUnsatisfiable".into(),
+            message: msg,
+        }
+    } else if msg.contains("unknown_type") {
+        S3Reply::Error {
+            code: "InvalidArgument".into(),
+            message: msg,
+        }
+    } else {
+        S3Reply::Error {
+            code: "InternalError".into(),
+            message: msg,
         }
     }
 }
@@ -360,7 +485,7 @@ pub fn put_object_with_meta(
         };
     }
     if !session.bucket_exists(bucket) {
-        if let Err(e) = session.ensure_bucket(bucket, None) {
+        if let Err(e) = session.ensure_bucket_sync(bucket, None) {
             return e;
         }
     }
@@ -398,7 +523,7 @@ pub fn stage_object_chunk(
         });
     }
     if !session.bucket_exists(bucket) {
-        session.ensure_bucket(bucket, None)?;
+        session.ensure_bucket_sync(bucket, None)?;
     }
     let stored = meta::store_value(&ObjectMeta::default(), &bytes);
     session
@@ -661,7 +786,7 @@ fn persist_upload(session: &mut SessionState, upload_id: &str) -> Result<(), S3R
             message: upload_id.into(),
         });
     };
-    session.ensure_bucket(UPLOAD_CONTAINER, Some("ensure_object_collection"))?;
+    session.ensure_bucket_sync(UPLOAD_CONTAINER, Some("ensure_object_collection"))?;
     let meta_bytes = meta::store_value(
         &ObjectMeta::default(),
         &crate::multipart::MultipartRegistry::encode_meta(upload_id, &upload),
@@ -749,7 +874,7 @@ pub fn append_upload_part_window(
         return Ok(());
     }
     if index == 0 {
-        session.ensure_bucket(UPLOAD_CONTAINER, Some("ensure_object_collection"))?;
+        session.ensure_bucket_sync(UPLOAD_CONTAINER, Some("ensure_object_collection"))?;
     }
     let stored = meta::store_value(&ObjectMeta::default(), &window);
     session.exec(LogicalRequest::Object {
@@ -1044,7 +1169,11 @@ pub fn upload_part_bytes(
 
 /// Prefix listing over the container row map, exposed through the `object_layer`
 /// facade (022 R2). Hidden `\0`-prefixed control keys are excluded.
-pub fn list_keys(session: &SessionState, bucket: &str, prefix: &str) -> Result<Vec<String>, S3Reply> {
+pub fn list_keys(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+) -> Result<Vec<String>, S3Reply> {
     let keys = session.user_keys(bucket)?;
     Ok(keys
         .into_iter()
@@ -1414,6 +1543,42 @@ fn grant_for(op: &str) -> Verb {
     }
 }
 
+/// `030` T042: async dispatch for the handler. Bucket creation and the
+/// auto-create writes await `create_container`; the remaining verbs reuse the
+/// classified synchronous dispatcher.
+pub async fn dispatch_async(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Reply {
+    let upper = verb.to_ascii_uppercase().replace('-', "_");
+    match upper.as_str() {
+        "CREATEBUCKET" => {
+            let bucket = args.first().copied().unwrap_or("bucket");
+            session.create_bucket_async(bucket).await
+        }
+        "PUTOBJECT" => {
+            let bucket = args.first().copied().unwrap_or("bucket");
+            let key = args.get(1).copied().unwrap_or("key");
+            let body = args.get(2).copied().unwrap_or("").as_bytes().to_vec();
+            if let Err(e) = session.ensure_bucket_if_missing(bucket, None).await {
+                return e;
+            }
+            put_object_bytes(session, bucket, key, body)
+        }
+        "CREATEMULTIPARTUPLOAD" => {
+            let bucket = args.first().copied().unwrap_or("bucket");
+            if let Err(e) = session.ensure_bucket_if_missing(bucket, None).await {
+                return e;
+            }
+            if let Err(e) = session
+                .ensure_bucket_if_missing(UPLOAD_CONTAINER, Some("ensure_object_collection"))
+                .await
+            {
+                return e;
+            }
+            dispatch(session, verb, args)
+        }
+        _ => dispatch(session, verb, args),
+    }
+}
+
 pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Reply {
     let upper = verb.to_ascii_uppercase().replace('-', "_");
     match classify_outcome(session.profile, ProtocolId::S3, &upper) {
@@ -1476,33 +1641,7 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
         }
         "CREATEBUCKET" => {
             let bucket = args.first().copied().unwrap_or("bucket");
-            if !s3_bucket_name_valid(bucket) {
-                return S3Reply::Error {
-                    code: "InvalidBucketName".into(),
-                    message: bucket.into(),
-                };
-            }
-            if session.bucket_exists(bucket) {
-                return S3Reply::Error {
-                    code: "BucketAlreadyOwnedByYou".into(),
-                    message: bucket.into(),
-                };
-            }
-            let requested = session.requested_type.take();
-            let opts = std::mem::take(&mut session.requested_opts);
-            let op = requested
-                .as_deref()
-                .map(map_type_op)
-                .unwrap_or_else(|| session.bucket_type_op.clone());
-            match session.ensure_bucket(bucket, Some(&op)) {
-                Ok(()) => {
-                    if !opts.is_empty() {
-                        store_bucket_opts(session, bucket, &opts);
-                    }
-                    S3Reply::Ok
-                }
-                Err(e) => e,
-            }
+            session.create_bucket_sync(bucket)
         }
         "DELETEBUCKET" => {
             let bucket = args.first().copied().unwrap_or("bucket");
@@ -1697,7 +1836,7 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
         "CREATEMULTIPARTUPLOAD" => {
             let bucket = args.first().copied().unwrap_or("bucket");
             let key = args.get(1).copied().unwrap_or("key");
-            let _ = session.ensure_bucket(bucket, None);
+            let _ = session.ensure_bucket_sync(bucket, None);
             let upload_id = format!("mpu-{}", uuid_simple());
             {
                 session.multipart.write().expect("multipart").create(
@@ -2273,7 +2412,10 @@ mod tests {
         use spacestorage_query::options::Sourced;
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo(Arc::clone(&cat));
-        assert!(matches!(dispatch(&mut s, "CREATEBUCKET", &["bbb"]), S3Reply::Ok));
+        assert!(matches!(
+            dispatch(&mut s, "CREATEBUCKET", &["bbb"]),
+            S3Reply::Ok
+        ));
         s.query_options.timeout = Sourced::Session(std::time::Duration::ZERO);
         match dispatch(&mut s, "DELETEBUCKET", &["bbb"]) {
             S3Reply::Error { .. } => {}
@@ -2296,7 +2438,10 @@ mod tests {
         let body = "<Delete><Object><Key>k</Key></Object></Delete>";
         match dispatch(&mut s, "DELETEOBJECTS", &["bbb", body]) {
             S3Reply::Xml(x) => {
-                assert!(!x.contains("<Deleted>"), "failed key must not be listed deleted: {x}");
+                assert!(
+                    !x.contains("<Deleted>"),
+                    "failed key must not be listed deleted: {x}"
+                );
                 assert!(x.contains("<Error>"), "{x}");
                 assert!(x.contains("<Key>k</Key>"), "{x}");
             }
@@ -2314,7 +2459,10 @@ mod tests {
         use spacestorage_query::options::Sourced;
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo(Arc::clone(&cat)).with_multipart_limits(1, 100);
-        assert!(matches!(dispatch(&mut s, "CREATEBUCKET", &["bbb"]), S3Reply::Ok));
+        assert!(matches!(
+            dispatch(&mut s, "CREATEBUCKET", &["bbb"]),
+            S3Reply::Ok
+        ));
         let init = dispatch(&mut s, "CREATEMULTIPARTUPLOAD", &["bbb", "obj"]);
         let S3Reply::Xml(xml) = init else {
             panic!("{init:?}");
@@ -2346,7 +2494,10 @@ mod tests {
         use spacestorage_query::options::Sourced;
         let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
         let mut s = SessionState::demo(Arc::clone(&cat)).with_multipart_limits(1, 100);
-        assert!(matches!(dispatch(&mut s, "CREATEBUCKET", &["bbb"]), S3Reply::Ok));
+        assert!(matches!(
+            dispatch(&mut s, "CREATEBUCKET", &["bbb"]),
+            S3Reply::Ok
+        ));
         let init = dispatch(&mut s, "CREATEMULTIPARTUPLOAD", &["bbb", "obj"]);
         let S3Reply::Xml(xml) = init else {
             panic!("{init:?}");
@@ -2357,7 +2508,10 @@ mod tests {
             .and_then(|r| r.split("</UploadId>").next())
             .unwrap()
             .to_string();
-        s.multipart.write().unwrap().remove_for(&upload_id, &s.namespace);
+        s.multipart
+            .write()
+            .unwrap()
+            .remove_for(&upload_id, &s.namespace);
         s.query_options.quorum_read = Sourced::Session("TWO".into());
         match dispatch(&mut s, "LISTPARTS", &["bbb", "obj", &upload_id]) {
             S3Reply::Error { code, .. } => assert_eq!(code, "QuorumUnsatisfiable"),

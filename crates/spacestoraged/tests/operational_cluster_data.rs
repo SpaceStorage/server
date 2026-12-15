@@ -10,7 +10,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use support::cluster::{roster_members, Cluster, NodePlan, BOOT_TIMEOUT};
+use support::cluster::{BOOT_TIMEOUT, Cluster, NodePlan, roster_members};
 use support::redis;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -57,9 +57,7 @@ fn three_process_quorum_set_survives_coordinator_sigkill() {
             Err(e) => last = e,
         }
         if Instant::now() > deadline {
-            cluster.panic_with_logs(&format!(
-                "restarted coordinator must still read v1: {last}"
-            ));
+            cluster.panic_with_logs(&format!("restarted coordinator must still read v1: {last}"));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -80,10 +78,7 @@ fn three_process_two_fails_with_one_replica() {
     // With one process left, write TWO cannot be satisfied.
     let err = redis::set(cluster.redis_addr(0), "new", "no")
         .expect_err("SET at TWO with one replica must fail");
-    assert!(
-        !err.is_empty(),
-        "failed SET must surface an error: {err}"
-    );
+    assert!(!err.is_empty(), "failed SET must surface an error: {err}");
 
     let kept = redis::get(cluster.redis_addr(0), "keep")
         .unwrap_or_else(|e| cluster.panic_with_logs(&format!("GET keep: {e}")));
@@ -156,5 +151,8 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
         BTreeSet::from_iter(voters),
         BTreeSet::from([id_a, id_b, id_c])
     );
+    // `030` phase 3: the destination container and its placement are committed
+    // metadata; there is no starter-namespace fabrication branch.
+    cluster.create_committed_container("demo", "redis", "kv", &[0, 1, 2]);
     cluster
 }

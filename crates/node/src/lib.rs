@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod buffer;
+pub mod commit;
 pub mod effective;
 pub mod entrypoint;
 pub mod handler;
@@ -11,8 +12,8 @@ pub mod lifecycle;
 pub mod logging;
 pub mod namespace_catalog;
 pub mod quorum;
-pub mod replica_plan;
 pub mod reload;
+pub mod replica_plan;
 pub mod runtime;
 pub mod stats;
 
@@ -119,6 +120,31 @@ pub struct Node {
     pub drain_flag: Arc<AtomicBool>,
     /// Process-local connection / query admission counters (015 FR-011).
     pub session_counters: Arc<spacestorage_compat::SessionCounters>,
+    /// The node's one `030` commit service.
+    ///
+    /// `Some` for every release profile above `first-binary`, filled in
+    /// [`Node::boot`] after the `Arc<Node>` exists and before handlers register.
+    /// The service holds `Weak<Node>` and resolves the control plane lazily, so
+    /// it outlives the gap between boot and [`lifecycle::start_controlplane`].
+    /// The same injection shape as `with_engine_handle`: an `Arc`'d slot shared
+    /// with the handler, no global, no `OnceLock`.
+    pub commit: Arc<std::sync::RwLock<Option<Arc<dyn spacestorage_commit::CommitService>>>>,
+}
+
+/// Whether the daemon-built catalog is a **production** catalog (`030` FR-003).
+///
+/// This is the daemon's configuration seam: [`Node::new`] passes the result to
+/// [`ContainerCatalog::with_production`], so the decision is made once, where
+/// the process is built, and not by a build feature or a `storage {}` key that
+/// an operator could use to re-open a local acknowledgement path.
+///
+/// `030` T030 builds the daemon-set seam and the refusal; the flag itself is
+/// armed by T120 at the end of phase 8. It stays `false` until then because the
+/// six protocol handlers still write through the synchronous catalog until
+/// phases 4–8 convert them; arming it earlier would turn every protocol write
+/// into `commit_requires_async` while phases 3–7 are still landing.
+pub fn commit_path_production(_cfg: &NodeConfig) -> bool {
+    false
 }
 
 impl Node {
@@ -277,7 +303,13 @@ impl Node {
         // catalog carries the complete-product type set. `new()` is the
         // first-binary baseline and would refuse the `search_index`/
         // `vector_collection`/`timeseries` descriptors the wired engines create.
-        let catalog = Arc::new(RwLock::new(ContainerCatalog::complete_product()));
+        //
+        // `production` comes from the daemon configuration: a daemon-built
+        // catalog is a production catalog, and a production catalog refuses every
+        // synchronous row write (`030` FR-003, T030).
+        let catalog = Arc::new(RwLock::new(
+            ContainerCatalog::complete_product().with_production(commit_path_production(&cfg)),
+        ));
         let search_profile = spacestorage_release_profile::ReleaseProfile::parse(CLIENT_RELEASE)
             .expect("CLIENT_RELEASE names a release profile");
         let (search, search_refusal) = match decide_search_engine(
@@ -374,7 +406,17 @@ impl Node {
             threads_source,
             drain_flag: Arc::new(AtomicBool::new(false)),
             session_counters: Arc::new(spacestorage_compat::SessionCounters::new()),
+            commit: Arc::new(std::sync::RwLock::new(None)),
         });
+        // `030` T025: build the one commit service now, after `Arc<Node>` exists
+        // and before any handler can be registered. The backend resolves the
+        // control plane lazily, so the service is usable the moment
+        // `start_controlplane` fills the slot.
+        if let Some(service) = commit::service_for(search_profile, Arc::downgrade(&node)) {
+            if let Ok(mut slot) = node.commit.write() {
+                *slot = Some(service);
+            }
+        }
         {
             let mut reg = node.handlers.write().unwrap();
             reg.register(Arc::new(admin_tcp::AdminTcpHandler {
@@ -410,43 +452,43 @@ impl Node {
                     config.load().limits.limits.clone()
                 })
             };
+            let node_commit = node.commit.read().ok().and_then(|slot| slot.clone());
             // 020 T108: one shared vector engine, injected into every protocol
             // session so a collection created in one dialect is reachable in all
             // four (FR-133). It stays out of the first-binary release.
             let vector: spacestorage_query::capability::SharedVectorCapability =
                 Arc::new(spacestorage_vector::VectorEngine::new());
-            reg.register(Arc::new(
-                postgresql::PostgresqlPortHandler::with_namespace_control(
-                    Arc::clone(&node.catalog),
-                    CLIENT_RELEASE,
-                    limit_services.clone(),
-                    Arc::clone(&node.controlplane),
-                    Arc::clone(&node.tenancy),
-                )
-                .with_vector(Arc::clone(&vector)),
-            ))
-            .unwrap();
+            let mut pg_handler = postgresql::PostgresqlPortHandler::with_namespace_control(
+                Arc::clone(&node.catalog),
+                CLIENT_RELEASE,
+                limit_services.clone(),
+                Arc::clone(&node.controlplane),
+                Arc::clone(&node.tenancy),
+            )
+            .with_vector(Arc::clone(&vector));
+            if let Some(commit) = node_commit.clone() {
+                pg_handler = pg_handler.with_commit(commit);
+            }
+            reg.register(Arc::new(pg_handler)).unwrap();
             // `017` US4 T051/T054: real node facts for `INFO` and the configured
             // `max_block` cap for blocking commands.
             let redis_info: Arc<dyn spacestorage_handler_redis::NodeInfoProvider> = Arc::new(
                 redis::NodeRedisInfo::new(node.metrics.started, node.stats.workers()),
             );
             let redis_max_block = node.config.load().protocols.redis.max_block;
-            reg.register(Arc::new(
-                redis::RedisPortHandler::with_controlplane(
-                    Arc::clone(&node.catalog),
-                    limit_services.clone(),
-                    Arc::clone(&node.controlplane),
-                    Arc::clone(&node.tenancy),
-                )
-                .with_node_info(redis_info)
-                .with_max_block(redis_max_block)
-                .with_vector(Arc::clone(&vector))
-                .with_write_quorum(Arc::new(quorum::RedisWriteQuorum {
-                    node: Arc::downgrade(&node),
-                })),
-            ))
-            .unwrap();
+            let mut redis_handler = redis::RedisPortHandler::with_controlplane(
+                Arc::clone(&node.catalog),
+                limit_services.clone(),
+                Arc::clone(&node.controlplane),
+                Arc::clone(&node.tenancy),
+            )
+            .with_node_info(redis_info)
+            .with_max_block(redis_max_block)
+            .with_vector(Arc::clone(&vector));
+            if let Some(commit) = node_commit.clone() {
+                redis_handler = redis_handler.with_commit(commit);
+            }
+            reg.register(Arc::new(redis_handler)).unwrap();
             reg.register(Arc::new(
                 crate::handler::cassandra::CassandraPortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
@@ -505,23 +547,23 @@ impl Node {
             let clickhouse_http = clickhouse_http.with_auth(Arc::clone(&clickhouse_auth));
             reg.register(Arc::new(clickhouse_http)).unwrap();
             let s3_proto = node.config.load().protocols.s3.clone();
-            reg.register(Arc::new(
-                crate::handler::s3::S3PortHandler::with_tenancy_and_protocol(
-                    Arc::clone(&node.catalog),
-                    limit_services.clone(),
-                    Arc::clone(&node.tenancy),
-                    s3_proto,
-                ),
-            ))
-            .unwrap();
-            reg.register(Arc::new(
-                crate::handler::webdav::WebDavPortHandler::with_tenancy(
-                    Arc::clone(&node.catalog),
-                    limit_services.clone(),
-                    Arc::clone(&node.tenancy),
-                ),
-            ))
-            .unwrap();
+            let mut s3_handler = crate::handler::s3::S3PortHandler::with_tenancy_and_protocol(
+                Arc::clone(&node.catalog),
+                limit_services.clone(),
+                Arc::clone(&node.tenancy),
+                s3_proto,
+            );
+            let mut webdav_handler = crate::handler::webdav::WebDavPortHandler::with_tenancy(
+                Arc::clone(&node.catalog),
+                limit_services.clone(),
+                Arc::clone(&node.tenancy),
+            );
+            if let Some(commit) = node_commit {
+                s3_handler = s3_handler.with_commit(Arc::clone(&commit));
+                webdav_handler = webdav_handler.with_commit(commit);
+            }
+            reg.register(Arc::new(s3_handler)).unwrap();
+            reg.register(Arc::new(webdav_handler)).unwrap();
             reg.register(Arc::new(crate::handler::syslog::SyslogPortHandler {
                 node: Arc::clone(&node),
             }))

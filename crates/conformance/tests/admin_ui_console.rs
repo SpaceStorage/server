@@ -2,8 +2,8 @@
 
 use spacestorage_admin_ui::{APPLICATION_UI, ConsoleAuthz, ConsoleService};
 
-#[test]
-fn namespace_admin_create_insert_browse() {
+#[tokio::test]
+async fn namespace_admin_create_insert_browse() {
     let svc = ConsoleService::new(true);
     let mut authz = ConsoleAuthz {
         namespace_admin: vec!["acme".into()],
@@ -17,6 +17,7 @@ fn namespace_admin_create_insert_browse() {
             &authz,
             br#"{"namespace":"acme","name":"events","type":"log_stream"}"#,
         )
+        .await
         .unwrap();
     assert_eq!(created["application"], APPLICATION_UI);
     svc.insert_row("acme", "events", "1", serde_json::json!({"v":1}));

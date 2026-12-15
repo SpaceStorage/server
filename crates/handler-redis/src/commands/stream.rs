@@ -58,12 +58,12 @@ const MAX_ID: StreamId = StreamId {
 // Load / store
 // ---------------------------------------------------------------------------
 
-fn load_stream(
+async fn load_stream(
     session: &SessionState,
     id: ContainerId,
     key: &str,
 ) -> Result<Option<(RedisEntry, StreamValue)>, RedisReply> {
-    match session.load_entry(id, key)? {
+    match session.load_entry(id, key).await? {
         None => Ok(None),
         Some(mut e) => {
             if !matches!(e.payload, EntryPayload::Stream(_)) {
@@ -87,14 +87,14 @@ fn fresh_stream_entry(key: &str, order: StreamOrder, lease: Option<u64>) -> Redi
 }
 
 /// Streams are never dropped when empty (unlike lists/sets): always store.
-fn store_stream(
+async fn store_stream(
     session: &SessionState,
     id: ContainerId,
     entry: &mut RedisEntry,
     s: StreamValue,
 ) -> Result<(), RedisReply> {
     entry.replace(EntryPayload::Stream(s));
-    session.store_entry(id, entry)
+    session.store_entry(id, entry).await
 }
 
 /// Remove the PEL record for a deleted/trimmed id from every group (Redis 7.4
@@ -301,7 +301,7 @@ fn apply_trim(s: &mut StreamValue, spec: &TrimSpec) -> u64 {
 // XADD
 // ---------------------------------------------------------------------------
 
-fn cmd_xadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 4 {
         return render::arity("xadd");
     }
@@ -352,11 +352,11 @@ fn cmd_xadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
         return render::error("ERR wrong number of arguments for 'xadd'");
     }
 
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let existing = match load_stream(session, id, key) {
+    let existing = match load_stream(session, id, key).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -411,7 +411,7 @@ fn cmd_xadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if let Some(spec) = &trim {
         apply_trim(&mut stream, spec);
     }
-    if let Err(e) = store_stream(session, id, &mut entry, stream) {
+    if let Err(e) = store_stream(session, id, &mut entry, stream).await {
         return e;
     }
     id_bulk(new_id)
@@ -421,16 +421,16 @@ fn cmd_xadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
 // XDEL / XTRIM / XLEN
 // ---------------------------------------------------------------------------
 
-fn cmd_xdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("xdel");
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut stream) = match load_stream(session, id, key) {
+    let (mut entry, mut stream) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -446,14 +446,14 @@ fn cmd_xdel(session: &mut SessionState, args: &[&str]) -> RedisReply {
         }
     }
     if n > 0 {
-        if let Err(e) = store_stream(session, id, &mut entry, stream) {
+        if let Err(e) = store_stream(session, id, &mut entry, stream).await {
             return e;
         }
     }
     RedisReply::Integer(n)
 }
 
-fn cmd_xtrim(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xtrim(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("xtrim");
     }
@@ -461,33 +461,33 @@ fn cmd_xtrim(session: &mut SessionState, args: &[&str]) -> RedisReply {
     let Some((spec, _)) = parse_trim(args, 1) else {
         return render::error(INVALID_ID);
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut stream) = match load_stream(session, id, key) {
+    let (mut entry, mut stream) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
     };
     let removed = apply_trim(&mut stream, &spec);
     if removed > 0 {
-        if let Err(e) = store_stream(session, id, &mut entry, stream) {
+        if let Err(e) = store_stream(session, id, &mut entry, stream).await {
             return e;
         }
     }
     RedisReply::Integer(removed as i64)
 }
 
-fn cmd_xlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("xlen");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_stream(session, id, args[0]) {
+    match load_stream(session, id, args[0]).await {
         Ok(Some((_, s))) => RedisReply::Integer(s.entries.len() as i64),
         Ok(None) => RedisReply::Integer(0),
         Err(e) => e,
@@ -498,7 +498,7 @@ fn cmd_xlen(session: &mut SessionState, args: &[&str]) -> RedisReply {
 // XRANGE / XREVRANGE
 // ---------------------------------------------------------------------------
 
-fn cmd_xrange(session: &mut SessionState, args: &[&str], rev: bool) -> RedisReply {
+async fn cmd_xrange(session: &mut SessionState, args: &[&str], rev: bool) -> RedisReply {
     let name = if rev { "xrevrange" } else { "xrange" };
     if args.len() < 3 {
         return render::arity(name);
@@ -511,11 +511,11 @@ fn cmd_xrange(session: &mut SessionState, args: &[&str], rev: bool) -> RedisRepl
     let Some((end, e_excl)) = parse_range_bound(end_tok, false) else {
         return render::error(INVALID_ID);
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let stream = match load_stream(session, id, args[0]) {
+    let stream = match load_stream(session, id, args[0]).await {
         Ok(Some((_, s))) => s,
         Ok(None) => return RedisReply::Array(vec![]),
         Err(e) => return e,
@@ -623,17 +623,17 @@ fn parse_read_args(kind: BlockKind, args: &[&str]) -> Result<XReadSpec, RedisRep
 
 /// Resolve `$` id tokens to the stream's current `last_id` (stock once-at-park
 /// semantics). No-op for other tokens.
-pub fn resolve_dollar(session: &mut SessionState, req: &mut BlockRequest) {
+pub async fn resolve_dollar(session: &mut SessionState, req: &mut BlockRequest) {
     let Some(spec) = req.xread.as_mut() else {
         return;
     };
-    let Ok(id) = session.keyspace_id() else {
+    let Ok(id) = session.keyspace_id().await else {
         return;
     };
     for (k, tok) in spec.keys.iter().zip(spec.ids.iter_mut()) {
         if tok == "$" {
             let key = String::from_utf8_lossy(k).into_owned();
-            if let Ok(Some((_, s))) = load_stream(session, id, &key) {
+            if let Ok(Some((_, s))) = load_stream(session, id, &key).await {
                 *tok = fmt_id(s.last_id);
             } else {
                 *tok = fmt_id(MIN_ID);
@@ -643,13 +643,13 @@ pub fn resolve_dollar(session: &mut SessionState, req: &mut BlockRequest) {
 }
 
 /// Non-blocking `XREAD`. `Ok(None)` = no stream has new entries.
-fn do_xread(session: &mut SessionState, id: ContainerId, spec: &XReadSpec) -> Result<Option<RedisReply>, RedisReply> {
+async fn do_xread(session: &mut SessionState, id: ContainerId, spec: &XReadSpec) -> Result<Option<RedisReply>, RedisReply> {
     let mut streams_out = Vec::new();
     for (k, tok) in spec.keys.iter().zip(spec.ids.iter()) {
         let key = String::from_utf8_lossy(k).into_owned();
         // `$` in the sync path resolves to last id now; `>` is not valid for XREAD.
         let after = if tok == "$" {
-            match load_stream(session, id, &key)? {
+            match load_stream(session, id, &key).await? {
                 Some((_, s)) => s.last_id,
                 None => continue,
             }
@@ -663,7 +663,7 @@ fn do_xread(session: &mut SessionState, id: ContainerId, spec: &XReadSpec) -> Re
                 None => return Err(render::error(INVALID_ID)),
             }
         };
-        let (_, s) = match load_stream(session, id, &key)? {
+        let (_, s) = match load_stream(session, id, &key).await? {
             Some(v) => v,
             None => continue,
         };
@@ -691,7 +691,7 @@ fn do_xread(session: &mut SessionState, id: ContainerId, spec: &XReadSpec) -> Re
 }
 
 /// Non-blocking `XREADGROUP` (data-model §4: at-most-one-consumer delivery).
-fn do_xreadgroup(
+async fn do_xreadgroup(
     session: &mut SessionState,
     id: ContainerId,
     spec: &XReadSpec,
@@ -700,7 +700,7 @@ fn do_xreadgroup(
     let mut streams_out = Vec::new();
     for (k, tok) in spec.keys.iter().zip(spec.ids.iter()) {
         let key = String::from_utf8_lossy(k).into_owned();
-        let (mut entry, mut s) = match load_stream(session, id, &key)? {
+        let (mut entry, mut s) = match load_stream(session, id, &key).await? {
             Some(v) => v,
             None => return Err(no_group(&String::from_utf8_lossy(&group_name), &key)),
         };
@@ -749,7 +749,7 @@ fn do_xreadgroup(
                 }
             }
         }
-        if let Err(e) = store_stream(session, id, &mut entry, s) {
+        if let Err(e) = store_stream(session, id, &mut entry, s).await {
             return Err(e);
         }
         if !items.is_empty() {
@@ -766,19 +766,19 @@ fn do_xreadgroup(
     }
 }
 
-fn cmd_xread(session: &mut SessionState, args: &[&str], kind: BlockKind) -> RedisReply {
+async fn cmd_xread(session: &mut SessionState, args: &[&str], kind: BlockKind) -> RedisReply {
     let spec = match parse_read_args(kind, args) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
     let result = if matches!(kind, BlockKind::XReadGroup) {
-        do_xreadgroup(session, id, &spec)
+        do_xreadgroup(session, id, &spec).await
     } else {
-        do_xread(session, id, &spec)
+        do_xread(session, id, &spec).await
     };
     match result {
         Ok(Some(r)) => r,
@@ -791,17 +791,17 @@ fn cmd_xread(session: &mut SessionState, args: &[&str], kind: BlockKind) -> Redi
 // XACK / XPENDING / XCLAIM
 // ---------------------------------------------------------------------------
 
-fn cmd_xack(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xack(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("xack");
     }
     let key = args[0];
     let group_name = Bytes::from(args[1].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut s) = match load_stream(session, id, key) {
+    let (mut entry, mut s) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -819,24 +819,24 @@ fn cmd_xack(session: &mut SessionState, args: &[&str]) -> RedisReply {
         }
     }
     if n > 0 {
-        if let Err(e) = store_stream(session, id, &mut entry, s) {
+        if let Err(e) = store_stream(session, id, &mut entry, s).await {
             return e;
         }
     }
     RedisReply::Integer(n)
 }
 
-fn cmd_xpending(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xpending(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("xpending");
     }
     let key = args[0];
     let group_name = Bytes::from(args[1].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let s = match load_stream(session, id, key) {
+    let s = match load_stream(session, id, key).await {
         Ok(Some((_, s))) => s,
         Ok(None) => return empty_pending_summary(),
         Err(e) => return e,
@@ -920,7 +920,7 @@ fn pending_summary(g: &ConsumerGroup) -> RedisReply {
     ])
 }
 
-fn cmd_xclaim(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xclaim(session: &mut SessionState, args: &[&str]) -> RedisReply {
     // XCLAIM key group consumer min-idle-time id [id...] [options]
     if args.len() < 5 {
         return render::arity("xclaim");
@@ -977,11 +977,11 @@ fn cmd_xclaim(session: &mut SessionState, args: &[&str]) -> RedisReply {
         return render::error("ERR wrong number of arguments for 'xclaim'");
     }
 
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut s) = match load_stream(session, id, key) {
+    let (mut entry, mut s) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return no_group(&String::from_utf8_lossy(&group_name), key),
         Err(e) => return e,
@@ -1034,7 +1034,7 @@ fn cmd_xclaim(session: &mut SessionState, args: &[&str]) -> RedisReply {
             out.push(entry_reply(&body));
         }
     }
-    if let Err(e) = store_stream(session, id, &mut entry, s) {
+    if let Err(e) = store_stream(session, id, &mut entry, s).await {
         return e;
     }
     RedisReply::Array(out)
@@ -1044,7 +1044,7 @@ fn cmd_xclaim(session: &mut SessionState, args: &[&str]) -> RedisReply {
 // XGROUP
 // ---------------------------------------------------------------------------
 
-fn cmd_xgroup(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xgroup(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("xgroup");
     }
@@ -1064,16 +1064,16 @@ fn cmd_xgroup(session: &mut SessionState, args: &[&str]) -> RedisReply {
             .map(|s| RedisReply::Bulk(Some(s.as_bytes().to_vec())))
             .collect(),
         ),
-        "CREATE" => xgroup_create(session, &args[1..]),
-        "DESTROY" => xgroup_destroy(session, &args[1..]),
-        "SETID" => xgroup_setid(session, &args[1..]),
-        "DELCONSUMER" => xgroup_delconsumer(session, &args[1..]),
-        "CREATECONSUMER" => xgroup_createconsumer(session, &args[1..]),
+        "CREATE" => xgroup_create(session, &args[1..]).await,
+        "DESTROY" => xgroup_destroy(session, &args[1..]).await,
+        "SETID" => xgroup_setid(session, &args[1..]).await,
+        "DELCONSUMER" => xgroup_delconsumer(session, &args[1..]).await,
+        "CREATECONSUMER" => xgroup_createconsumer(session, &args[1..]).await,
         _ => render::unknown_subcommand(),
     }
 }
 
-fn xgroup_create(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xgroup_create(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("xgroup");
     }
@@ -1082,11 +1082,11 @@ fn xgroup_create(session: &mut SessionState, args: &[&str]) -> RedisReply {
     let id_tok = args[2];
     let mkstream = args[3..].iter().any(|a| a.eq_ignore_ascii_case("MKSTREAM"));
 
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let existing = match load_stream(session, id, key) {
+    let existing = match load_stream(session, id, key).await {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -1122,48 +1122,48 @@ fn xgroup_create(session: &mut SessionState, args: &[&str]) -> RedisReply {
     stream
         .groups
         .insert(group_name.clone(), ConsumerGroup::new(group_name, last));
-    match store_stream(session, id, &mut entry, stream) {
+    match store_stream(session, id, &mut entry, stream).await {
         Ok(()) => RedisReply::Ok,
         Err(e) => e,
     }
 }
 
-fn xgroup_destroy(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xgroup_destroy(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("xgroup");
     }
     let key = args[0];
     let group_name = Bytes::from(args[1].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut stream) = match load_stream(session, id, key) {
+    let (mut entry, mut stream) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
     };
     let removed = stream.groups.remove(&group_name).is_some();
     if removed {
-        if let Err(e) = store_stream(session, id, &mut entry, stream) {
+        if let Err(e) = store_stream(session, id, &mut entry, stream).await {
             return e;
         }
     }
     RedisReply::Integer(removed as i64)
 }
 
-fn xgroup_setid(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xgroup_setid(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("xgroup");
     }
     let key = args[0];
     let group_name = Bytes::from(args[1].as_bytes().to_vec());
     let id_tok = args[2];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut stream) = match load_stream(session, id, key) {
+    let (mut entry, mut stream) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return no_group(&String::from_utf8_lossy(&group_name), key),
         Err(e) => return e,
@@ -1181,24 +1181,24 @@ fn xgroup_setid(session: &mut SessionState, args: &[&str]) -> RedisReply {
         }
     };
     g.last_delivered = last;
-    match store_stream(session, id, &mut entry, stream) {
+    match store_stream(session, id, &mut entry, stream).await {
         Ok(()) => RedisReply::Ok,
         Err(e) => e,
     }
 }
 
-fn xgroup_delconsumer(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xgroup_delconsumer(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("xgroup");
     }
     let key = args[0];
     let group_name = Bytes::from(args[1].as_bytes().to_vec());
     let consumer = Bytes::from(args[2].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut stream) = match load_stream(session, id, key) {
+    let (mut entry, mut stream) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return no_group(&String::from_utf8_lossy(&group_name), key),
         Err(e) => return e,
@@ -1217,24 +1217,24 @@ fn xgroup_delconsumer(session: &mut SessionState, args: &[&str]) -> RedisReply {
         g.pending.remove(&k);
     }
     g.consumers.remove(&consumer);
-    if let Err(e) = store_stream(session, id, &mut entry, stream) {
+    if let Err(e) = store_stream(session, id, &mut entry, stream).await {
         return e;
     }
     RedisReply::Integer(n)
 }
 
-fn xgroup_createconsumer(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xgroup_createconsumer(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("xgroup");
     }
     let key = args[0];
     let group_name = Bytes::from(args[1].as_bytes().to_vec());
     let consumer = Bytes::from(args[2].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut stream) = match load_stream(session, id, key) {
+    let (mut entry, mut stream) = match load_stream(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return no_group(&String::from_utf8_lossy(&group_name), key),
         Err(e) => return e,
@@ -1243,7 +1243,7 @@ fn xgroup_createconsumer(session: &mut SessionState, args: &[&str]) -> RedisRepl
         return no_group(&String::from_utf8_lossy(&group_name), key);
     };
     let created = g.consumers.insert(consumer);
-    if let Err(e) = store_stream(session, id, &mut entry, stream) {
+    if let Err(e) = store_stream(session, id, &mut entry, stream).await {
         return e;
     }
     RedisReply::Integer(created as i64)
@@ -1253,7 +1253,7 @@ fn xgroup_createconsumer(session: &mut SessionState, args: &[&str]) -> RedisRepl
 // XINFO
 // ---------------------------------------------------------------------------
 
-fn cmd_xinfo(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_xinfo(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("xinfo");
     }
@@ -1270,22 +1270,22 @@ fn cmd_xinfo(session: &mut SessionState, args: &[&str]) -> RedisReply {
             .map(|s| RedisReply::Bulk(Some(s.as_bytes().to_vec())))
             .collect(),
         ),
-        "STREAM" => xinfo_stream(session, &args[1..]),
-        "GROUPS" => xinfo_groups(session, &args[1..]),
-        "CONSUMERS" => xinfo_consumers(session, &args[1..]),
+        "STREAM" => xinfo_stream(session, &args[1..]).await,
+        "GROUPS" => xinfo_groups(session, &args[1..]).await,
+        "CONSUMERS" => xinfo_consumers(session, &args[1..]).await,
         _ => render::unknown_subcommand(),
     }
 }
 
-fn xinfo_stream(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xinfo_stream(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("xinfo");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let s = match load_stream(session, id, args[0]) {
+    let s = match load_stream(session, id, args[0]).await {
         Ok(Some((_, s))) => s,
         Ok(None) => return render::error("ERR no such key"),
         Err(e) => return e,
@@ -1317,15 +1317,15 @@ fn xinfo_stream(session: &mut SessionState, args: &[&str]) -> RedisReply {
     RedisReply::Array(std::mem::take(&mut out))
 }
 
-fn xinfo_groups(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xinfo_groups(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("xinfo");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let s = match load_stream(session, id, args[0]) {
+    let s = match load_stream(session, id, args[0]).await {
         Ok(Some((_, s))) => s,
         Ok(None) => return render::error("ERR no such key"),
         Err(e) => return e,
@@ -1353,16 +1353,16 @@ fn xinfo_groups(session: &mut SessionState, args: &[&str]) -> RedisReply {
     RedisReply::Array(groups)
 }
 
-fn xinfo_consumers(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn xinfo_consumers(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("xinfo");
     }
     let group_name = Bytes::from(args[1].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let s = match load_stream(session, id, args[0]) {
+    let s = match load_stream(session, id, args[0]).await {
         Ok(Some((_, s))) => s,
         Ok(None) => return no_group(&String::from_utf8_lossy(&group_name), args[0]),
         Err(e) => return e,
@@ -1401,26 +1401,26 @@ fn xinfo_consumers(session: &mut SessionState, args: &[&str]) -> RedisReply {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     // Defensive: never let `XAUTOCLAIM` reach the stream struct (T041). The
     // compat matrix already classifies it MustNot, so this is belt-and-braces.
     if upper == "XAUTOCLAIM" {
         return Some(render::unknown_command("XAUTOCLAIM"));
     }
     match upper {
-        "XADD" => Some(cmd_xadd(session, args)),
-        "XLEN" => Some(cmd_xlen(session, args)),
-        "XRANGE" => Some(cmd_xrange(session, args, false)),
-        "XREVRANGE" => Some(cmd_xrange(session, args, true)),
-        "XDEL" => Some(cmd_xdel(session, args)),
-        "XTRIM" => Some(cmd_xtrim(session, args)),
-        "XREAD" => Some(cmd_xread(session, args, BlockKind::XRead)),
-        "XREADGROUP" => Some(cmd_xread(session, args, BlockKind::XReadGroup)),
-        "XGROUP" => Some(cmd_xgroup(session, args)),
-        "XACK" => Some(cmd_xack(session, args)),
-        "XPENDING" => Some(cmd_xpending(session, args)),
-        "XCLAIM" => Some(cmd_xclaim(session, args)),
-        "XINFO" => Some(cmd_xinfo(session, args)),
+        "XADD" => Some(cmd_xadd(session, args).await),
+        "XLEN" => Some(cmd_xlen(session, args).await),
+        "XRANGE" => Some(cmd_xrange(session, args, false).await),
+        "XREVRANGE" => Some(cmd_xrange(session, args, true).await),
+        "XDEL" => Some(cmd_xdel(session, args).await),
+        "XTRIM" => Some(cmd_xtrim(session, args).await),
+        "XREAD" => Some(cmd_xread(session, args, BlockKind::XRead).await),
+        "XREADGROUP" => Some(cmd_xread(session, args, BlockKind::XReadGroup).await),
+        "XGROUP" => Some(cmd_xgroup(session, args).await),
+        "XACK" => Some(cmd_xack(session, args).await),
+        "XPENDING" => Some(cmd_xpending(session, args).await),
+        "XCLAIM" => Some(cmd_xclaim(session, args).await),
+        "XINFO" => Some(cmd_xinfo(session, args).await),
         _ => None,
     }
 }
@@ -1428,16 +1428,16 @@ pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Optio
 /// Immediate attempt for a parked `XREAD`/`XREADGROUP … BLOCK` (`017` T036).
 /// `Some` when data is available or the command has an immediate error;
 /// `None` keeps the connection parked.
-pub fn try_block(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
+pub async fn try_block(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
     let spec = req.xread.as_ref()?;
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return Some(e),
     };
     let result = if matches!(req.kind, BlockKind::XReadGroup) {
-        do_xreadgroup(session, id, spec)
+        do_xreadgroup(session, id, spec).await
     } else {
-        do_xread(session, id, spec)
+        do_xread(session, id, spec).await
     };
     match result {
         Ok(Some(r)) => Some(r),

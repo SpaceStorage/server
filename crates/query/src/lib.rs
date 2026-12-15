@@ -44,7 +44,10 @@ pub use capability::{
     SharedTimeseriesOps, SharedVectorCapability, TimeseriesCapability, TimeseriesOps,
     VectorCapability,
 };
-pub use catalog_exec::{QueryResult, SharedCatalog, ensure_container, object_put, object_scan};
+pub use catalog_exec::{
+    QueryResult, SharedCatalog, ensure_container, ensure_container_local,
+    ensure_container_with_mode, object_put, object_scan,
+};
 pub use engine::{PlannerEngine, QueryEngine, lower_sql};
 pub use error::{ExecError, PartUnavailable};
 pub use local::LocalEngine;

@@ -58,6 +58,8 @@ impl VersionedValue {
                 storage_mode: self.storage_mode,
                 domain: self.domain.clone(),
                 placement_generation: self.placement_generation,
+                idempotency: None,
+                expected: None,
             }
         } else {
             ReplicationRecord::Put {
@@ -69,6 +71,8 @@ impl VersionedValue {
                 storage_mode: self.storage_mode,
                 domain: self.domain.clone(),
                 placement_generation: self.placement_generation,
+                idempotency: None,
+                expected: None,
             }
         }
     }
@@ -150,6 +154,8 @@ mod tests {
             storage_mode: StorageModeChoice::Persistent,
             domain: "lab".into(),
             placement_generation: 1,
+            idempotency: None,
+            expected: None,
         }
     }
 
@@ -162,6 +168,8 @@ mod tests {
             storage_mode: StorageModeChoice::Persistent,
             domain: "lab".into(),
             placement_generation: 1,
+            idempotency: None,
+            expected: None,
         }
     }
 

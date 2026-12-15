@@ -16,6 +16,7 @@ pub mod definition;
 pub mod descriptor;
 pub mod error;
 pub mod ident;
+pub mod idempotency;
 pub mod l0;
 pub mod schema;
 pub mod search_inventory;
@@ -34,8 +35,8 @@ pub use cassandra_inventory::{
     cassandra_keyspace_descriptor, cassandra_table_descriptor,
 };
 pub use catalog::{
-    Catalog, ContainerCatalog, DurableCreateHook, DurableDeleteHook, DurablePutHook, TypeCatalog,
-    WriteInterceptorHook,
+    Catalog, ContainerCatalog, DurableCreateHook, DurableDeleteHook, DurablePutHook,
+    RowMaterialization, TypeCatalog, WriteInterceptorHook,
 };
 pub use cdc::{CdcCatalog, CdcEvent, CdcOp, CdcStream, CdcStreamSummary, CdcSyncRow};
 pub use composition::{
@@ -50,8 +51,8 @@ pub use cql::{
 };
 pub use decimal::{DecimalValue, MAX_DECIMAL_PRECISION, compare_decimal_text};
 pub use definition::{
-    ContainerDefinition, EncryptionAlgorithm, EncryptionDeclaration, EncryptionScope,
-    StorageModeChoice,
+    ContainerDefinition, ContainerDefinitionRecord, EncryptionAlgorithm, EncryptionDeclaration,
+    EncryptionScope, StorageModeChoice,
 };
 pub use descriptor::{
     AnnDescriptor, CostClass, Kind, Level, OpKind, OperationSpec, Ordering, ProductVersion,
@@ -59,6 +60,7 @@ pub use descriptor::{
 };
 pub use error::TypeError;
 pub use ident::{ContainerId, ContainerName, NamespaceName, container_id_for, new_container_id};
+pub use idempotency::{ExpectedVersion, IdempotencyToken, IdempotencyTokenError};
 pub use l0::{
     HyperLogLog, L0_CREATABLE, L0_NOT_CREATABLE, L0Catalog, L0Container, L0ContainerSummary,
     L0CreateRequest, L0SyncRow, hll_hash64,
@@ -206,6 +208,8 @@ pub struct Container {
     pub schema: Option<ContainerSchema>,
     pub mode: StorageModeChoice,
     pub encryption: Option<EncryptionDeclaration>,
+    /// Source quorum domain carried by the committed definition (`030`).
+    pub quorum_domain: String,
 }
 
 #[cfg(test)]

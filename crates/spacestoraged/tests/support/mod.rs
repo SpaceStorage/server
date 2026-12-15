@@ -4,4 +4,5 @@
 //! not build this directory as its own test binary.
 
 pub mod cluster;
+pub mod postgresql;
 pub mod redis;

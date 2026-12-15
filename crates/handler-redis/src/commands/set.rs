@@ -8,12 +8,12 @@ use crate::lower::{EntryPayload, RedisEntry, SetValue};
 use crate::render;
 use super::{RedisReply, SessionState};
 
-fn load_set(
+async fn load_set(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     key: &str,
 ) -> Result<Option<(RedisEntry, SetValue)>, RedisReply> {
-    match session.load_entry(id, key)? {
+    match session.load_entry(id, key).await? {
         None => Ok(None),
         Some(mut e) => {
             if !matches!(e.payload, EntryPayload::Set(_)) {
@@ -35,7 +35,7 @@ fn fresh_set_entry(key: &str) -> RedisEntry {
     )
 }
 
-fn store_set(
+async fn store_set(
     session: &SessionState,
     id: spacestorage_types::ContainerId,
     entry: &mut RedisEntry,
@@ -44,44 +44,44 @@ fn store_set(
 ) -> Result<(), RedisReply> {
     if set.members.is_empty() {
         entry.replace(EntryPayload::Set(set));
-        session.delete_entry(id, key)?;
+        session.delete_entry(id, key).await?;
         Ok(())
     } else {
         entry.replace(EntryPayload::Set(set));
-        session.store_entry(id, entry)
+        session.store_entry(id, entry).await
     }
 }
 
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
-        "SADD" => Some(cmd_sadd(session, args)),
-        "SREM" => Some(cmd_srem(session, args)),
-        "SMEMBERS" => Some(cmd_smembers(session, args)),
-        "SISMEMBER" => Some(cmd_sismember(session, args)),
-        "SCARD" => Some(cmd_scard(session, args)),
-        "SPOP" => Some(cmd_spop(session, args)),
-        "SRANDMEMBER" => Some(cmd_srandmember(session, args)),
-        "SSCAN" => Some(cmd_sscan(session, args)),
-        "SINTER" => Some(cmd_setop(session, args, SetOp::Inter)),
-        "SUNION" => Some(cmd_setop(session, args, SetOp::Union)),
-        "SDIFF" => Some(cmd_setop(session, args, SetOp::Diff)),
-        "SINTERSTORE" => Some(cmd_setop_store(session, args, SetOp::Inter)),
-        "SUNIONSTORE" => Some(cmd_setop_store(session, args, SetOp::Union)),
-        "SDIFFSTORE" => Some(cmd_setop_store(session, args, SetOp::Diff)),
+        "SADD" => Some(cmd_sadd(session, args).await),
+        "SREM" => Some(cmd_srem(session, args).await),
+        "SMEMBERS" => Some(cmd_smembers(session, args).await),
+        "SISMEMBER" => Some(cmd_sismember(session, args).await),
+        "SCARD" => Some(cmd_scard(session, args).await),
+        "SPOP" => Some(cmd_spop(session, args).await),
+        "SRANDMEMBER" => Some(cmd_srandmember(session, args).await),
+        "SSCAN" => Some(cmd_sscan(session, args).await),
+        "SINTER" => Some(cmd_setop(session, args, SetOp::Inter).await),
+        "SUNION" => Some(cmd_setop(session, args, SetOp::Union).await),
+        "SDIFF" => Some(cmd_setop(session, args, SetOp::Diff).await),
+        "SINTERSTORE" => Some(cmd_setop_store(session, args, SetOp::Inter).await),
+        "SUNIONSTORE" => Some(cmd_setop_store(session, args, SetOp::Union).await),
+        "SDIFFSTORE" => Some(cmd_setop_store(session, args, SetOp::Diff).await),
         _ => None,
     }
 }
 
-fn cmd_sadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_sadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("sadd");
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut set) = match load_set(session, id, key) {
+    let (mut entry, mut set) = match load_set(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => (fresh_set_entry(key), SetValue::default()),
         Err(e) => return e,
@@ -92,22 +92,22 @@ fn cmd_sadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
             added += 1;
         }
     }
-    if let Err(e) = store_set(session, id, &mut entry, set, key) {
+    if let Err(e) = store_set(session, id, &mut entry, set, key).await {
         return e;
     }
     RedisReply::Integer(added)
 }
 
-fn cmd_srem(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_srem(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("srem");
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut set) = match load_set(session, id, key) {
+    let (mut entry, mut set) = match load_set(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -119,22 +119,22 @@ fn cmd_srem(session: &mut SessionState, args: &[&str]) -> RedisReply {
         }
     }
     if n > 0 {
-        if let Err(e) = store_set(session, id, &mut entry, set, key) {
+        if let Err(e) = store_set(session, id, &mut entry, set, key).await {
             return e;
         }
     }
     RedisReply::Integer(n)
 }
 
-fn cmd_smembers(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_smembers(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("smembers");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_set(session, id, args[0]) {
+    match load_set(session, id, args[0]).await {
         Ok(Some((_, s))) => RedisReply::Array(
             s.members
                 .into_iter()
@@ -146,15 +146,15 @@ fn cmd_smembers(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_sismember(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_sismember(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("sismember");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_set(session, id, args[0]) {
+    match load_set(session, id, args[0]).await {
         Ok(Some((_, s))) => RedisReply::Integer(if s.members.contains(args[1].as_bytes()) {
             1
         } else {
@@ -165,22 +165,22 @@ fn cmd_sismember(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_scard(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_scard(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("scard");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_set(session, id, args[0]) {
+    match load_set(session, id, args[0]).await {
         Ok(Some((_, s))) => RedisReply::Integer(s.members.len() as i64),
         Ok(None) => RedisReply::Integer(0),
         Err(e) => e,
     }
 }
 
-fn cmd_spop(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_spop(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("spop");
     }
@@ -189,11 +189,11 @@ fn cmd_spop(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() > 1 && count.is_none() {
         return render::error("ERR value is not an integer or out of range");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut set) = match load_set(session, id, key) {
+    let (mut entry, mut set) = match load_set(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => {
             return match count {
@@ -208,7 +208,7 @@ fn cmd_spop(session: &mut SessionState, args: &[&str]) -> RedisReply {
         let member = set.members.iter().next().cloned();
         if let Some(m) = &member {
             set.members.remove(m);
-            if let Err(e) = store_set(session, id, &mut entry, set, key) {
+            if let Err(e) = store_set(session, id, &mut entry, set, key).await {
                 return e;
             }
         }
@@ -219,7 +219,7 @@ fn cmd_spop(session: &mut SessionState, args: &[&str]) -> RedisReply {
     for m in &chosen {
         set.members.remove(m);
     }
-    if let Err(e) = store_set(session, id, &mut entry, set, key) {
+    if let Err(e) = store_set(session, id, &mut entry, set, key).await {
         return e;
     }
     RedisReply::Array(
@@ -230,15 +230,15 @@ fn cmd_spop(session: &mut SessionState, args: &[&str]) -> RedisReply {
     )
 }
 
-fn cmd_srandmember(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_srandmember(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.is_empty() {
         return render::arity("srandmember");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let members: Vec<Bytes> = match load_set(session, id, args[0]) {
+    let members: Vec<Bytes> = match load_set(session, id, args[0]).await {
         Ok(Some((_, s))) => s.members.into_iter().collect(),
         Ok(None) => Vec::new(),
         Err(e) => return e,
@@ -259,7 +259,7 @@ fn cmd_srandmember(session: &mut SessionState, args: &[&str]) -> RedisReply {
     )
 }
 
-fn cmd_sscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_sscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("sscan");
     }
@@ -282,11 +282,11 @@ fn cmd_sscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
             _ => i += 1,
         }
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let members: Vec<Bytes> = match load_set(session, id, args[0]) {
+    let members: Vec<Bytes> = match load_set(session, id, args[0]).await {
         Ok(Some((_, s))) => s.members.into_iter().collect(),
         Ok(None) => Vec::new(),
         Err(e) => return e,
@@ -314,10 +314,10 @@ enum SetOp {
     Diff,
 }
 
-fn collect(session: &SessionState, id: spacestorage_types::ContainerId, keys: &[&str]) -> Result<Vec<BTreeSet<Bytes>>, RedisReply> {
+async fn collect(session: &SessionState, id: spacestorage_types::ContainerId, keys: &[&str]) -> Result<Vec<BTreeSet<Bytes>>, RedisReply> {
     let mut out = Vec::new();
     for k in keys {
-        match load_set(session, id, k) {
+        match load_set(session, id, k).await {
             Ok(Some((_, s))) => out.push(s.members),
             // A missing key behaves as the empty set for all three ops.
             Ok(None) => out.push(BTreeSet::new()),
@@ -342,15 +342,15 @@ fn compute(sets: &[BTreeSet<Bytes>], op: &SetOp) -> BTreeSet<Bytes> {
     acc
 }
 
-fn cmd_setop(session: &mut SessionState, args: &[&str], op: SetOp) -> RedisReply {
+async fn cmd_setop(session: &mut SessionState, args: &[&str], op: SetOp) -> RedisReply {
     if args.is_empty() {
         return render::arity("setop");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let sets = match collect(session, id, args) {
+    let sets = match collect(session, id, args).await {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -363,23 +363,23 @@ fn cmd_setop(session: &mut SessionState, args: &[&str], op: SetOp) -> RedisReply
     )
 }
 
-fn cmd_setop_store(session: &mut SessionState, args: &[&str], op: SetOp) -> RedisReply {
+async fn cmd_setop_store(session: &mut SessionState, args: &[&str], op: SetOp) -> RedisReply {
     if args.len() < 2 {
         return render::arity("setopstore");
     }
     let dest = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let sets = match collect(session, id, &args[1..]) {
+    let sets = match collect(session, id, &args[1..]).await {
         Ok(s) => s,
         Err(e) => return e,
     };
     let result = compute(&sets, &op);
     let n = result.len() as i64;
     let mut entry = fresh_set_entry(dest);
-    if let Err(e) = store_set(session, id, &mut entry, SetValue { members: result }, dest) {
+    if let Err(e) = store_set(session, id, &mut entry, SetValue { members: result }, dest).await {
         return e;
     }
     RedisReply::Integer(n)

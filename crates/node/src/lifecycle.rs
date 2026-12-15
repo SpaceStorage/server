@@ -81,6 +81,43 @@ impl Default for NodeStateMachine {
     }
 }
 
+fn storage_mode_from_choice(
+    mode: spacestorage_types::StorageModeChoice,
+) -> spacestorage_storage::StorageMode {
+    match mode {
+        spacestorage_types::StorageModeChoice::Memory => spacestorage_storage::StorageMode::Memory,
+        spacestorage_types::StorageModeChoice::Persistent => {
+            spacestorage_storage::StorageMode::Persistent
+        }
+        spacestorage_types::StorageModeChoice::Hybrid => spacestorage_storage::StorageMode::Hybrid,
+    }
+}
+
+/// Apply committed container definitions from the applied cluster snapshot to
+/// the local catalog projection (`030` T043).
+///
+/// The cluster log is the authority for which containers exist. Committed
+/// placements are read directly from `ClusterState.placements` by `pin_replicas`
+/// on the commit path, so nothing is projected or fabricated here.
+pub fn sync_from_cluster(
+    node: &Node,
+    state: &spacestorage_controlplane::ClusterState,
+) -> Result<(), String> {
+    let records: Vec<spacestorage_types::ContainerDefinitionRecord> =
+        state.containers.values().cloned().collect();
+    let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
+    for record in &records {
+        if let Err(error) = cat.install_committed(record) {
+            warn!(
+                container_id = %record.container_id,
+                %error,
+                "committed definition could not be projected into the catalog"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Open drive WALs, restore catalog + content, retain engine on the node (013 US2 / T061).
 pub async fn restore_storage(node: &Node) -> Result<(), String> {
     let cfg = node.config.load();
@@ -117,41 +154,29 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
         )
         .await
         .map_err(|e| e.to_string())?;
-    // Catalog restore: disk definitions (if present) + in-memory Node catalog modes.
-    let mut catalog_entries = spacestorage_storage::restore::restore_catalog(data_dir.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(dir) = data_dir.as_ref() {
-        if let Ok(defs) = spacestorage_storage::load_definitions(dir).await {
-            for d in defs {
-                if !catalog_entries.iter().any(|e| e.container_id == d.id) {
-                    catalog_entries.push(spacestorage_storage::restore::CatalogEntry {
-                        container_id: d.id,
-                        mode: d.mode,
-                        key_ref: None,
-                    });
-                }
-            }
-        }
-    }
+    // Catalog authority is committed cluster metadata (`ClusterState.containers`).
+    // `definitions.jsonl` is a fast-start cache only: a cache-only definition is
+    // never installed and never creates a container (`030` FR-012).
+    let committed_records: Vec<spacestorage_types::ContainerDefinitionRecord> =
+        match node.controlplane.read().await.as_ref() {
+            Some(cp) => cp.cluster_snapshot().containers.values().cloned().collect(),
+            None => Vec::new(),
+        };
+    let mut catalog_entries: Vec<spacestorage_storage::restore::CatalogEntry> = committed_records
+        .iter()
+        .map(|record| spacestorage_storage::restore::CatalogEntry {
+            container_id: record.container_id,
+            mode: storage_mode_from_choice(record.mode()),
+            key_ref: record.encryption().map(|enc| enc.key_ref.clone()),
+        })
+        .collect();
     {
         let cat = node.catalog.read().map_err(|e| e.to_string())?;
         for c in cat.list() {
-            let mode = match c.mode {
-                spacestorage_types::StorageModeChoice::Memory => {
-                    spacestorage_storage::StorageMode::Memory
-                }
-                spacestorage_types::StorageModeChoice::Persistent => {
-                    spacestorage_storage::StorageMode::Persistent
-                }
-                spacestorage_types::StorageModeChoice::Hybrid => {
-                    spacestorage_storage::StorageMode::Hybrid
-                }
-            };
             if !catalog_entries.iter().any(|e| e.container_id == c.id) {
                 catalog_entries.push(spacestorage_storage::restore::CatalogEntry {
                     container_id: c.id,
-                    mode,
+                    mode: storage_mode_from_choice(c.mode),
                     key_ref: None,
                 });
             }
@@ -186,83 +211,69 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
     }
     *node.storage.write().await = Some(Arc::clone(&engine));
 
-    // Wire sync durable hooks so client puts wait for WAL fsync (constitution II / G6 residual).
+    // Wire the durable hooks the daemon path keeps (`030` T015).
+    //
+    // A production catalog gets the container-definition cache hook only: a
+    // client row write is committed through the asynchronous commit path, so a
+    // row hook would be dead code and a `put` is refused by name instead.
+    //
+    // While the daemon catalog is **not** production (until T120 arms the flag
+    // at the end of phase 8), the row hooks stay installed: the phases between
+    // here and the last protocol conversion still acknowledge through the
+    // synchronous `put`, and dropping their WAL fsync would turn that into a
+    // lie. T120 removes the non-production branch.
     if let Some(dir) = data_dir.clone() {
-        let dir_create = dir.clone();
-        // Sync durable append + fsync on a blocking region: no nested
-        // `Handle::block_on`, and no runtime timer/IO-driver dependency, so a put
-        // that holds the catalog `std::sync::RwLock` cannot wedge the scheduler.
-        let put_hook: spacestorage_types::DurablePutHook = engine.durable_put_hook();
-        let create_hook: spacestorage_types::DurableCreateHook =
-            Arc::new(move |id, ns, name, model, mode| {
-                let dir = dir_create.clone();
-                let ns = ns.to_string();
-                let name = name.to_string();
-                let smode = match mode {
-                    spacestorage_types::StorageModeChoice::Memory => {
-                        spacestorage_storage::StorageMode::Memory
-                    }
-                    spacestorage_types::StorageModeChoice::Persistent => {
-                        spacestorage_storage::StorageMode::Persistent
-                    }
-                    spacestorage_types::StorageModeChoice::Hybrid => {
-                        spacestorage_storage::StorageMode::Hybrid
-                    }
-                };
-                let def = spacestorage_storage::PersistedDefinition {
-                    id,
-                    namespace: ns,
-                    name,
-                    model,
-                    mode: smode,
-                };
+        let create_hook: spacestorage_types::DurableCreateHook = Arc::new(
+            move |record: &spacestorage_types::ContainerDefinitionRecord| {
+                let def = spacestorage_storage::PersistedDefinition::from(record);
+                let dir = dir.clone();
                 spacestorage_storage::run_blocking(move || {
                     spacestorage_storage::append_definition_blocking(&dir, &def)
                         .map_err(|e| e.to_string())
                 })
-            });
+            },
+        );
         {
             let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
-            cat.set_durable_hooks(Some(put_hook), Some(create_hook));
-            cat.set_durable_delete_hook(Some(engine.durable_delete_hook()));
+            install_daemon_durable_hooks(&mut cat, Some(&engine), Some(create_hook));
         }
     }
 
-    // Hydrate live catalog from persisted definitions + WAL content.
-    if let Some(dir) = data_dir.as_ref() {
-        let defs = spacestorage_storage::load_definitions(dir)
-            .await
-            .map_err(|e| e.to_string())?;
-        if !defs.is_empty() {
-            let content = engine.content.read().await;
-            let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
-            for d in &defs {
-                let mode = match d.mode {
-                    spacestorage_storage::StorageMode::Memory => {
-                        spacestorage_types::StorageModeChoice::Memory
-                    }
-                    spacestorage_storage::StorageMode::Persistent => {
-                        spacestorage_types::StorageModeChoice::Persistent
-                    }
-                    spacestorage_storage::StorageMode::Hybrid => {
-                        spacestorage_types::StorageModeChoice::Hybrid
-                    }
-                };
-                let _ = cat.restore_container(d.id, &d.namespace, &d.name, d.model, mode, None);
-                let exported = content.export_durable(d.id);
-                let mut rows = std::collections::HashMap::new();
-                for (k, v) in exported {
-                    let key = String::from_utf8_lossy(&k).into_owned();
-                    rows.insert(key, v);
-                }
-                let _ = cat.replace_rows(d.id, rows);
+    // `030` T043: project committed container definitions into the local catalog.
+    // `definitions.jsonl` is only a fast-start cache and has no authority here.
+    if !committed_records.is_empty() {
+        let content = engine.content.read().await;
+        let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
+        for record in &committed_records {
+            if let Err(error) = cat.restore_committed(record) {
+                warn!(
+                    container_id = %record.container_id,
+                    %error,
+                    "committed definition could not be projected during restore"
+                );
+                continue;
             }
+            let exported = content.export_durable(record.container_id);
+            let mut rows = std::collections::HashMap::new();
+            for (k, v) in exported {
+                let key = String::from_utf8_lossy(&k).into_owned();
+                rows.insert(key, v);
+            }
+            let _ = cat.replace_rows(
+                record.container_id,
+                rows,
+                spacestorage_types::RowMaterialization::Hydration,
+            );
         }
     }
 
     let clock_dir = data_dir
         .clone()
         .or_else(|| drives.first().map(|(_, path)| path.clone()));
+    let current_cp = node.controlplane.read().await.clone();
+    if let Some(cp) = current_cp {
+        let _ = sync_from_cluster(node, &cp.cluster_snapshot());
+    }
     if let Some(dir) = clock_dir.as_ref() {
         let version_path = dir.join("replication").join("versions.jsonl");
         engine
@@ -273,6 +284,39 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Install the durable hooks the daemon path keeps after `030` phase 2.
+///
+/// The container-definition cache hook only. A row write or delete is committed
+/// through the asynchronous commit path, so no row hook is installed and
+/// `put`/`put_mirrored`/`delete_row` refuse with `commit_requires_async`
+/// instead of silently falling back to a local fsync (FR-003, T015/T030).
+///
+/// Kept as a named seam so the daemon-path test asserts exactly what the daemon
+/// installs rather than re-deriving it.
+pub(crate) fn install_daemon_durable_hooks(
+    catalog: &mut spacestorage_types::ContainerCatalog,
+    engine: Option<&Arc<spacestorage_storage::StorageEngine>>,
+    create: Option<spacestorage_types::DurableCreateHook>,
+) {
+    if catalog.is_production() {
+        catalog.set_durable_hooks(None, create);
+        catalog.set_durable_delete_hook(None);
+        return;
+    }
+    // Non-production catalog: used until T120 arms the production flag at the
+    // end of phase 8. The row hooks stay installed so the phases in between do
+    // not acknowledge `durable: true` from a synchronous `put` without an fsync.
+    let (put, delete) = match engine {
+        Some(engine) => (
+            Some(engine.durable_put_hook()),
+            Some(engine.durable_delete_hook()),
+        ),
+        None => (None, None),
+    };
+    catalog.set_durable_hooks(put, create);
+    catalog.set_durable_delete_hook(delete);
 }
 
 /// Before ready, the domain clock floor is `max(clock file, WAL / version-log HLC)`.
@@ -1229,5 +1273,122 @@ mod columnar_recovery_tests {
         let config = columnar_engine_config(&decl);
         assert_eq!(config.sort_max_bytes, 11 * 1024 * 1024);
         assert_eq!(config.read_result_max_bytes, 12 * 1024 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod daemon_hook_tests {
+    use super::*;
+    use spacestorage_types::{ContainerCatalog, DurableCreateHook, L3Model, StorageModeChoice};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `030` T015 (FR-003): the daemon path installs the container-definition
+    /// hook only. A production catalog therefore has **no** row put or delete
+    /// hook, and a synchronous row write is refused by name instead of falling
+    /// back to a local fsync.
+    #[test]
+    fn a_daemon_production_catalog_installs_no_row_hook() {
+        let mut catalog = ContainerCatalog::complete_product().with_production(true);
+        let id = catalog
+            .create(
+                "ns",
+                "rows",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .expect("create before hooks are installed");
+
+        let creates = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&creates);
+        let create: DurableCreateHook = Arc::new(move |_record| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        install_daemon_durable_hooks(&mut catalog, None, Some(create));
+
+        assert!(
+            !catalog.has_durable_put_hook(),
+            "the daemon installed a synchronous put hook on a production catalog"
+        );
+        assert!(
+            !catalog.has_durable_delete_hook(),
+            "the daemon installed a synchronous delete hook on a production catalog"
+        );
+
+        let err = catalog.put(id, "k", b"v".to_vec()).unwrap_err();
+        assert_eq!(err.to_string(), "commit_requires_async");
+        assert_eq!(catalog.uncommitted_put_count(), 1);
+
+        // The definition-cache hook is installed and still runs: a container
+        // definition is a fast-start cache entry, not a client row write.
+        catalog
+            .create(
+                "ns",
+                "second",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .expect("create runs the installed hook");
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+    }
+
+    /// `030` T040 (FR-012): `definitions.jsonl` is written from the full
+    /// committed record, and a definition present only in that cache never
+    /// creates a catalog container.
+    #[tokio::test]
+    async fn cache_is_written_from_committed_record_and_cache_only_does_not_create() {
+        use spacestorage_types::{
+            ContainerDefinition, ContainerDefinitionRecord, container_id_for,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = ContainerCatalog::complete_product();
+        let hook_dir = dir.path().to_path_buf();
+        let hook: DurableCreateHook = Arc::new(move |record| {
+            let def = spacestorage_storage::PersistedDefinition::from(record);
+            let hook_dir = hook_dir.clone();
+            spacestorage_storage::run_blocking(move || {
+                spacestorage_storage::append_definition_blocking(&hook_dir, &def)
+                    .map_err(|e| e.to_string())
+            })
+        });
+        catalog.set_durable_hooks(None, Some(hook));
+        let record = ContainerDefinitionRecord::new(
+            "demo",
+            "kv",
+            container_id_for("demo", "kv"),
+            ContainerDefinition {
+                type_name: "kv_store".into(),
+                mode: StorageModeChoice::Persistent,
+                multi_active: false,
+                schema: None,
+                encryption: None,
+            },
+            "lab",
+        );
+        catalog
+            .install_committed(&record)
+            .expect("committed install");
+
+        let defs = spacestorage_storage::load_definitions(dir.path())
+            .await
+            .expect("cache load");
+        assert_eq!(defs.len(), 1, "the committed record wrote the cache");
+        assert_eq!(defs[0].to_record(), record);
+
+        // A cache-only file alone never creates a catalog container.
+        let fresh = ContainerCatalog::complete_product();
+        assert!(
+            fresh.describe("demo", "kv").is_err(),
+            "cache-only definition must not create a container"
+        );
+        assert!(
+            !fresh
+                .list()
+                .any(|container| container.id == record.container_id)
+        );
     }
 }

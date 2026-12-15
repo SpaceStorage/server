@@ -13,12 +13,12 @@ use super::{RedisReply, SessionState};
 
 type ContainerId = spacestorage_types::ContainerId;
 
-fn load_list(
+async fn load_list(
     session: &SessionState,
     id: ContainerId,
     key: &str,
 ) -> Result<Option<(RedisEntry, ListValue)>, RedisReply> {
-    match session.load_entry(id, key)? {
+    match session.load_entry(id, key).await? {
         None => Ok(None),
         Some(mut e) => {
             if !matches!(e.payload, EntryPayload::List(_)) {
@@ -41,7 +41,7 @@ fn fresh_list_entry(key: &str) -> RedisEntry {
 }
 
 /// An empty list is removed from the key space (Redis drops empty list keys).
-fn store_list(
+async fn store_list(
     session: &SessionState,
     id: ContainerId,
     entry: &mut RedisEntry,
@@ -51,35 +51,35 @@ fn store_list(
     let empty = list.elements.is_empty();
     entry.replace(EntryPayload::List(list));
     if empty {
-        session.delete_entry(id, key)?;
+        session.delete_entry(id, key).await?;
         Ok(())
     } else {
-        session.store_entry(id, entry)
+        session.store_entry(id, entry).await
     }
 }
 
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
-        "LPUSH" => Some(cmd_push(session, args, true, false)),
-        "RPUSH" => Some(cmd_push(session, args, false, false)),
-        "LPUSHX" => Some(cmd_push(session, args, true, true)),
-        "RPUSHX" => Some(cmd_push(session, args, false, true)),
-        "LPOP" => Some(cmd_pop(session, args, true)),
-        "RPOP" => Some(cmd_pop(session, args, false)),
-        "LLEN" => Some(cmd_llen(session, args)),
-        "LRANGE" => Some(cmd_lrange(session, args)),
-        "LINDEX" => Some(cmd_lindex(session, args)),
-        "LSET" => Some(cmd_lset(session, args)),
-        "LREM" => Some(cmd_lrem(session, args)),
-        "LTRIM" => Some(cmd_ltrim(session, args)),
-        "LINSERT" => Some(cmd_linsert(session, args)),
-        "RPOPLPUSH" => Some(cmd_rpoplpush(session, args)),
-        "LMOVE" => Some(cmd_lmove(session, args)),
+        "LPUSH" => Some(cmd_push(session, args, true, false).await),
+        "RPUSH" => Some(cmd_push(session, args, false, false).await),
+        "LPUSHX" => Some(cmd_push(session, args, true, true).await),
+        "RPUSHX" => Some(cmd_push(session, args, false, true).await),
+        "LPOP" => Some(cmd_pop(session, args, true).await),
+        "RPOP" => Some(cmd_pop(session, args, false).await),
+        "LLEN" => Some(cmd_llen(session, args).await),
+        "LRANGE" => Some(cmd_lrange(session, args).await),
+        "LINDEX" => Some(cmd_lindex(session, args).await),
+        "LSET" => Some(cmd_lset(session, args).await),
+        "LREM" => Some(cmd_lrem(session, args).await),
+        "LTRIM" => Some(cmd_ltrim(session, args).await),
+        "LINSERT" => Some(cmd_linsert(session, args).await),
+        "RPOPLPUSH" => Some(cmd_rpoplpush(session, args).await),
+        "LMOVE" => Some(cmd_lmove(session, args).await),
         _ => None,
     }
 }
 
-fn cmd_push(session: &mut SessionState, args: &[&str], left: bool, only_if_exists: bool) -> RedisReply {
+async fn cmd_push(session: &mut SessionState, args: &[&str], left: bool, only_if_exists: bool) -> RedisReply {
     let name = match (left, only_if_exists) {
         (true, false) => "lpush",
         (false, false) => "rpush",
@@ -90,11 +90,11 @@ fn cmd_push(session: &mut SessionState, args: &[&str], left: bool, only_if_exist
         return render::arity(name);
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, key) {
+    let (mut entry, mut list) = match load_list(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => {
             if only_if_exists {
@@ -113,13 +113,13 @@ fn cmd_push(session: &mut SessionState, args: &[&str], left: bool, only_if_exist
         }
     }
     let len = list.elements.len() as i64;
-    if let Err(e) = store_list(session, id, &mut entry, list, key) {
+    if let Err(e) = store_list(session, id, &mut entry, list, key).await {
         return e;
     }
     RedisReply::Integer(len)
 }
 
-fn cmd_pop(session: &mut SessionState, args: &[&str], left: bool) -> RedisReply {
+async fn cmd_pop(session: &mut SessionState, args: &[&str], left: bool) -> RedisReply {
     let name = if left { "lpop" } else { "rpop" };
     if args.is_empty() {
         return render::arity(name);
@@ -132,11 +132,11 @@ fn cmd_pop(session: &mut SessionState, args: &[&str], left: bool) -> RedisReply 
             Err(_) => return render::error("ERR value is not an integer or out of range"),
         },
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, key) {
+    let (mut entry, mut list) = match load_list(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => {
             return match count {
@@ -152,7 +152,7 @@ fn cmd_pop(session: &mut SessionState, args: &[&str], left: bool) -> RedisReply 
         } else {
             list.elements.pop_back()
         };
-        if let Err(e) = store_list(session, id, &mut entry, list, key) {
+        if let Err(e) = store_list(session, id, &mut entry, list, key).await {
             return e;
         }
         return RedisReply::Bulk(v.map(|b| b.to_vec()));
@@ -170,21 +170,21 @@ fn cmd_pop(session: &mut SessionState, args: &[&str], left: bool) -> RedisReply 
             None => break,
         }
     }
-    if let Err(e) = store_list(session, id, &mut entry, list, key) {
+    if let Err(e) = store_list(session, id, &mut entry, list, key).await {
         return e;
     }
     RedisReply::Array(out)
 }
 
-fn cmd_llen(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_llen(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("llen");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_list(session, id, args[0]) {
+    match load_list(session, id, args[0]).await {
         Ok(Some((_, l))) => RedisReply::Integer(l.elements.len() as i64),
         Ok(None) => RedisReply::Integer(0),
         Err(e) => e,
@@ -215,18 +215,18 @@ pub(crate) fn norm_for_rank(len: i64, start: i64, stop: i64) -> Option<(usize, u
     norm_range(start, stop, len)
 }
 
-fn cmd_lrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_lrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("lrange");
     }
     let (Some(start), Some(stop)) = (args[1].parse::<i64>().ok(), args[2].parse::<i64>().ok()) else {
         return render::error("ERR value is not an integer or out of range");
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_list(session, id, args[0]) {
+    match load_list(session, id, args[0]).await {
         Ok(Some((_, l))) => {
             let len = l.elements.len() as i64;
             let out = match norm_range(start, stop, len) {
@@ -258,18 +258,18 @@ fn at_index(len: usize, index: i64) -> Option<usize> {
     }
 }
 
-fn cmd_lindex(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_lindex(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("lindex");
     }
     let Some(index) = args[1].parse::<i64>().ok() else {
         return render::error("ERR value is not an integer or out of range");
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_list(session, id, args[0]) {
+    match load_list(session, id, args[0]).await {
         Ok(Some((_, l))) => match at_index(l.elements.len(), index) {
             Some(i) => RedisReply::Bulk(Some(l.elements[i].to_vec())),
             None => RedisReply::Bulk(None),
@@ -279,7 +279,7 @@ fn cmd_lindex(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_lset(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_lset(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("lset");
     }
@@ -287,11 +287,11 @@ fn cmd_lset(session: &mut SessionState, args: &[&str]) -> RedisReply {
         return render::error("ERR value is not an integer or out of range");
     };
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, key) {
+    let (mut entry, mut list) = match load_list(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return render::error("ERR no such key"),
         Err(e) => return e,
@@ -300,13 +300,13 @@ fn cmd_lset(session: &mut SessionState, args: &[&str]) -> RedisReply {
         return render::error("ERR index out of range");
     };
     list.elements[i] = Bytes::from(args[2].as_bytes().to_vec());
-    match store_list(session, id, &mut entry, list, key) {
+    match store_list(session, id, &mut entry, list, key).await {
         Ok(()) => RedisReply::Ok,
         Err(e) => e,
     }
 }
 
-fn cmd_lrem(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_lrem(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("lrem");
     }
@@ -315,11 +315,11 @@ fn cmd_lrem(session: &mut SessionState, args: &[&str]) -> RedisReply {
     };
     let key = args[0];
     let value = args[2].as_bytes();
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, key) {
+    let (mut entry, mut list) = match load_list(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -348,14 +348,14 @@ fn cmd_lrem(session: &mut SessionState, args: &[&str]) -> RedisReply {
         }
     }
     if removed > 0 {
-        if let Err(e) = store_list(session, id, &mut entry, list, key) {
+        if let Err(e) = store_list(session, id, &mut entry, list, key).await {
             return e;
         }
     }
     RedisReply::Integer(removed)
 }
 
-fn cmd_ltrim(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_ltrim(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("ltrim");
     }
@@ -363,11 +363,11 @@ fn cmd_ltrim(session: &mut SessionState, args: &[&str]) -> RedisReply {
         return render::error("ERR value is not an integer or out of range");
     };
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, key) {
+    let (mut entry, mut list) = match load_list(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Ok,
         Err(e) => return e,
@@ -377,13 +377,13 @@ fn cmd_ltrim(session: &mut SessionState, args: &[&str]) -> RedisReply {
         None => VecDeque::new(),
     };
     list.elements = kept;
-    match store_list(session, id, &mut entry, list, key) {
+    match store_list(session, id, &mut entry, list, key).await {
         Ok(()) => RedisReply::Ok,
         Err(e) => e,
     }
 }
 
-fn cmd_linsert(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_linsert(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 4 {
         return render::arity("linsert");
     }
@@ -395,11 +395,11 @@ fn cmd_linsert(session: &mut SessionState, args: &[&str]) -> RedisReply {
     let key = args[0];
     let pivot = args[2].as_bytes();
     let value = Bytes::from(args[3].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, key) {
+    let (mut entry, mut list) = match load_list(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -410,7 +410,7 @@ fn cmd_linsert(session: &mut SessionState, args: &[&str]) -> RedisReply {
             let insert_at = if before { i } else { i + 1 };
             list.elements.insert(insert_at, value);
             let len = list.elements.len() as i64;
-            if let Err(e) = store_list(session, id, &mut entry, list, key) {
+            if let Err(e) = store_list(session, id, &mut entry, list, key).await {
                 return e;
             }
             RedisReply::Integer(len)
@@ -436,31 +436,31 @@ fn push_side(list: &mut ListValue, value: Bytes, left: bool) {
 }
 
 /// Load destination list (or create), push, store. `WRONGTYPE` when not a list.
-fn push_into(
+async fn push_into(
     session: &SessionState,
     id: ContainerId,
     dest: &str,
     value: Bytes,
     left: bool,
 ) -> Result<(), RedisReply> {
-    let (mut entry, mut list) = match load_list(session, id, dest)? {
+    let (mut entry, mut list) = match load_list(session, id, dest).await? {
         Some(v) => v,
         None => (fresh_list_entry(dest), ListValue::default()),
     };
     push_side(&mut list, value, left);
-    store_list(session, id, &mut entry, list, dest)
+    store_list(session, id, &mut entry, list, dest).await
 }
 
-fn cmd_rpoplpush(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_rpoplpush(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("rpoplpush");
     }
     let (src, dest) = (args[0], args[1]);
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, src) {
+    let (mut entry, mut list) = match load_list(session, id, src).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Bulk(None),
         Err(e) => return e,
@@ -468,16 +468,16 @@ fn cmd_rpoplpush(session: &mut SessionState, args: &[&str]) -> RedisReply {
     let Some(value) = pop_side(&mut list, false) else {
         return RedisReply::Bulk(None);
     };
-    if let Err(e) = store_list(session, id, &mut entry, list, src) {
+    if let Err(e) = store_list(session, id, &mut entry, list, src).await {
         return e;
     }
-    if let Err(e) = push_into(session, id, dest, value.clone(), true) {
+    if let Err(e) = push_into(session, id, dest, value.clone(), true).await {
         return e;
     }
     RedisReply::Bulk(Some(value.to_vec()))
 }
 
-fn cmd_lmove(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_lmove(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 4 {
         return render::arity("lmove");
     }
@@ -492,11 +492,11 @@ fn cmd_lmove(session: &mut SessionState, args: &[&str]) -> RedisReply {
         _ => return render::error("ERR syntax error"),
     };
     let (src, dest) = (args[0], args[1]);
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut list) = match load_list(session, id, src) {
+    let (mut entry, mut list) = match load_list(session, id, src).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Bulk(None),
         Err(e) => return e,
@@ -504,10 +504,10 @@ fn cmd_lmove(session: &mut SessionState, args: &[&str]) -> RedisReply {
     let Some(value) = pop_side(&mut list, from_left) else {
         return RedisReply::Bulk(None);
     };
-    if let Err(e) = store_list(session, id, &mut entry, list, src) {
+    if let Err(e) = store_list(session, id, &mut entry, list, src).await {
         return e;
     }
-    if let Err(e) = push_into(session, id, dest, value.clone(), to_left) {
+    if let Err(e) = push_into(session, id, dest, value.clone(), to_left).await {
         return e;
     }
     RedisReply::Bulk(Some(value.to_vec()))
@@ -515,15 +515,15 @@ fn cmd_lmove(session: &mut SessionState, args: &[&str]) -> RedisReply {
 
 /// `017` T027: immediate attempt for `BLPOP`/`BRPOP`. `Some` when an element was
 /// available (or the key held the wrong type); `None` parks the connection.
-pub fn try_block_pop(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
+pub async fn try_block_pop(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
     let left = matches!(req.kind, BlockKind::BlPop);
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return Some(e),
     };
     for k in &req.keys {
         let key = String::from_utf8_lossy(k).into_owned();
-        let (mut entry, mut list) = match load_list(session, id, &key) {
+        let (mut entry, mut list) = match load_list(session, id, &key).await {
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(e) => return Some(e),
@@ -531,7 +531,7 @@ pub fn try_block_pop(session: &mut SessionState, req: &BlockRequest) -> Option<R
         let Some(value) = pop_side(&mut list, left) else {
             continue;
         };
-        if let Err(e) = store_list(session, id, &mut entry, list, &key) {
+        if let Err(e) = store_list(session, id, &mut entry, list, &key).await {
             return Some(e);
         }
         return Some(RedisReply::Array(vec![
@@ -543,16 +543,16 @@ pub fn try_block_pop(session: &mut SessionState, req: &BlockRequest) -> Option<R
 }
 
 /// `017` T027: immediate attempt for `BRPOPLPUSH`/`BLMOVE`.
-pub fn try_block_move(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
+pub async fn try_block_move(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
     let src = String::from_utf8_lossy(&req.keys[0]).into_owned();
     let Some(dest) = req.dest.as_ref().map(|d| String::from_utf8_lossy(d).into_owned()) else {
         return None;
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return Some(e),
     };
-    let (mut entry, mut list) = match load_list(session, id, &src) {
+    let (mut entry, mut list) = match load_list(session, id, &src).await {
         Ok(Some(v)) => v,
         Ok(None) => return None,
         Err(e) => return Some(e),
@@ -560,10 +560,10 @@ pub fn try_block_move(session: &mut SessionState, req: &BlockRequest) -> Option<
     let Some(value) = pop_side(&mut list, req.from_left) else {
         return None;
     };
-    if let Err(e) = store_list(session, id, &mut entry, list, &src) {
+    if let Err(e) = store_list(session, id, &mut entry, list, &src).await {
         return Some(e);
     }
-    if let Err(e) = push_into(session, id, &dest, value.clone(), req.to_left) {
+    if let Err(e) = push_into(session, id, &dest, value.clone(), req.to_left).await {
         return Some(e);
     }
     Some(RedisReply::Bulk(Some(value.to_vec())))

@@ -24,12 +24,12 @@ fn fmt_score(f: f64) -> Vec<u8> {
     }
 }
 
-fn load_zset(
+async fn load_zset(
     session: &SessionState,
     id: ContainerId,
     key: &str,
 ) -> Result<Option<(RedisEntry, ZSetValue)>, RedisReply> {
-    match session.load_entry(id, key)? {
+    match session.load_entry(id, key).await? {
         None => Ok(None),
         Some(mut e) => {
             if !matches!(e.payload, EntryPayload::ZSet(_)) {
@@ -51,7 +51,7 @@ fn fresh_zset_entry(key: &str) -> RedisEntry {
     )
 }
 
-fn store_zset(
+async fn store_zset(
     session: &SessionState,
     id: ContainerId,
     entry: &mut RedisEntry,
@@ -61,10 +61,10 @@ fn store_zset(
     let empty = z.by_member.is_empty();
     entry.replace(EntryPayload::ZSet(z));
     if empty {
-        session.delete_entry(id, key)?;
+        session.delete_entry(id, key).await?;
         Ok(())
     } else {
-        session.store_entry(id, entry)
+        session.store_entry(id, entry).await
     }
 }
 
@@ -75,33 +75,33 @@ fn ordered(z: &ZSetValue) -> Vec<(Bytes, f64)> {
     v
 }
 
-pub fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
+pub async fn dispatch(session: &mut SessionState, upper: &str, args: &[&str]) -> Option<RedisReply> {
     match upper {
-        "ZADD" => Some(cmd_zadd(session, args)),
-        "ZREM" => Some(cmd_zrem(session, args)),
-        "ZCARD" => Some(cmd_zcard(session, args)),
-        "ZSCORE" => Some(cmd_zscore(session, args)),
-        "ZMSCORE" => Some(cmd_zmscore(session, args)),
-        "ZCOUNT" => Some(cmd_zcount(session, args)),
-        "ZRANK" => Some(cmd_zrank(session, args, false)),
-        "ZREVRANK" => Some(cmd_zrank(session, args, true)),
-        "ZINCRBY" => Some(cmd_zincrby(session, args)),
-        "ZRANGE" => Some(cmd_zrange(session, args)),
-        "ZREVRANGE" => Some(cmd_zrevrange(session, args)),
-        "ZRANGEBYSCORE" => Some(cmd_zrangebyscore(session, args, false)),
-        "ZREVRANGEBYSCORE" => Some(cmd_zrangebyscore(session, args, true)),
-        "ZPOPMIN" => Some(cmd_zpop(session, args, false)),
-        "ZPOPMAX" => Some(cmd_zpop(session, args, true)),
-        "ZREMRANGEBYSCORE" => Some(cmd_zremrangebyscore(session, args)),
-        "ZREMRANGEBYRANK" => Some(cmd_zremrangebyrank(session, args)),
-        "ZRANGESTORE" => Some(cmd_zrangestore(session, args)),
-        "ZUNION" => Some(zsetop_impl(session, args, SetOp::Union, false)),
-        "ZINTER" => Some(zsetop_impl(session, args, SetOp::Inter, false)),
-        "ZDIFF" => Some(zsetop_impl(session, args, SetOp::Diff, false)),
-        "ZUNIONSTORE" => Some(zsetop_impl(session, args, SetOp::Union, true)),
-        "ZINTERSTORE" => Some(zsetop_impl(session, args, SetOp::Inter, true)),
-        "ZDIFFSTORE" => Some(zsetop_impl(session, args, SetOp::Diff, true)),
-        "ZSCAN" => Some(cmd_zscan(session, args)),
+        "ZADD" => Some(cmd_zadd(session, args).await),
+        "ZREM" => Some(cmd_zrem(session, args).await),
+        "ZCARD" => Some(cmd_zcard(session, args).await),
+        "ZSCORE" => Some(cmd_zscore(session, args).await),
+        "ZMSCORE" => Some(cmd_zmscore(session, args).await),
+        "ZCOUNT" => Some(cmd_zcount(session, args).await),
+        "ZRANK" => Some(cmd_zrank(session, args, false).await),
+        "ZREVRANK" => Some(cmd_zrank(session, args, true).await),
+        "ZINCRBY" => Some(cmd_zincrby(session, args).await),
+        "ZRANGE" => Some(cmd_zrange(session, args).await),
+        "ZREVRANGE" => Some(cmd_zrevrange(session, args).await),
+        "ZRANGEBYSCORE" => Some(cmd_zrangebyscore(session, args, false).await),
+        "ZREVRANGEBYSCORE" => Some(cmd_zrangebyscore(session, args, true).await),
+        "ZPOPMIN" => Some(cmd_zpop(session, args, false).await),
+        "ZPOPMAX" => Some(cmd_zpop(session, args, true).await),
+        "ZREMRANGEBYSCORE" => Some(cmd_zremrangebyscore(session, args).await),
+        "ZREMRANGEBYRANK" => Some(cmd_zremrangebyrank(session, args).await),
+        "ZRANGESTORE" => Some(cmd_zrangestore(session, args).await),
+        "ZUNION" => Some(zsetop_impl(session, args, SetOp::Union, false).await),
+        "ZINTER" => Some(zsetop_impl(session, args, SetOp::Inter, false).await),
+        "ZDIFF" => Some(zsetop_impl(session, args, SetOp::Diff, false).await),
+        "ZUNIONSTORE" => Some(zsetop_impl(session, args, SetOp::Union, true).await),
+        "ZINTERSTORE" => Some(zsetop_impl(session, args, SetOp::Inter, true).await),
+        "ZDIFFSTORE" => Some(zsetop_impl(session, args, SetOp::Diff, true).await),
+        "ZSCAN" => Some(cmd_zscan(session, args).await),
         _ => None,
     }
 }
@@ -110,7 +110,7 @@ fn parse_score(s: &str) -> Option<f64> {
     s.parse::<f64>().ok()
 }
 
-fn cmd_zadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("zadd");
     }
@@ -144,11 +144,11 @@ fn cmd_zadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if incr && rest.len() != 2 {
         return render::error("ERR INCR option supports a single increment-element pair");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut z) = match load_zset(session, id, key) {
+    let (mut entry, mut z) = match load_zset(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => (fresh_zset_entry(key), ZSetValue::default()),
         Err(e) => return e,
@@ -204,7 +204,7 @@ fn cmd_zadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
             incr_reply = Some(RedisReply::Bulk(Some(fmt_score(new_score))));
         }
     }
-    if let Err(e) = store_zset(session, id, &mut entry, z, key) {
+    if let Err(e) = store_zset(session, id, &mut entry, z, key).await {
         return e;
     }
     if incr {
@@ -213,16 +213,16 @@ fn cmd_zadd(session: &mut SessionState, args: &[&str]) -> RedisReply {
     RedisReply::Integer(if ch { changed } else { added })
 }
 
-fn cmd_zrem(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zrem(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("zrem");
     }
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut z) = match load_zset(session, id, key) {
+    let (mut entry, mut z) = match load_zset(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -234,37 +234,37 @@ fn cmd_zrem(session: &mut SessionState, args: &[&str]) -> RedisReply {
         }
     }
     if n > 0 {
-        if let Err(e) = store_zset(session, id, &mut entry, z, key) {
+        if let Err(e) = store_zset(session, id, &mut entry, z, key).await {
             return e;
         }
     }
     RedisReply::Integer(n)
 }
 
-fn cmd_zcard(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zcard(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 1 {
         return render::arity("zcard");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_zset(session, id, args[0]) {
+    match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => RedisReply::Integer(z.by_member.len() as i64),
         Ok(None) => RedisReply::Integer(0),
         Err(e) => e,
     }
 }
 
-fn cmd_zscore(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zscore(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 2 {
         return render::arity("zscore");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_zset(session, id, args[0]) {
+    match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => match z.by_member.get(args[1].as_bytes()) {
             Some(s) => RedisReply::Bulk(Some(fmt_score(*s))),
             None => RedisReply::Bulk(None),
@@ -274,15 +274,15 @@ fn cmd_zscore(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_zmscore(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zmscore(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("zmscore");
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let z = match load_zset(session, id, args[0]) {
+    let z = match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => Some(z),
         Ok(None) => None,
         Err(e) => return e,
@@ -322,18 +322,18 @@ fn score_in(score: f64, lo: ScoreBound, hi: ScoreBound) -> bool {
     lo_ok && hi_ok
 }
 
-fn cmd_zcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("zcount");
     }
     let (Some(lo), Some(hi)) = (parse_score_bound(args[1]), parse_score_bound(args[2])) else {
         return render::error("ERR min or max is not a float");
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_zset(session, id, args[0]) {
+    match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => {
             let n = z.by_member.values().filter(|s| score_in(**s, lo, hi)).count() as i64;
             RedisReply::Integer(n)
@@ -343,15 +343,15 @@ fn cmd_zcount(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_zrank(session: &mut SessionState, args: &[&str], rev: bool) -> RedisReply {
+async fn cmd_zrank(session: &mut SessionState, args: &[&str], rev: bool) -> RedisReply {
     if args.len() != 2 {
         return render::arity(if rev { "zrevrank" } else { "zrank" });
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    match load_zset(session, id, args[0]) {
+    match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => {
             let order = ordered(&z);
             let pos = order.iter().position(|(m, _)| m.as_ref() == args[1].as_bytes());
@@ -369,7 +369,7 @@ fn cmd_zrank(session: &mut SessionState, args: &[&str], rev: bool) -> RedisReply
     }
 }
 
-fn cmd_zincrby(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zincrby(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("zincrby");
     }
@@ -381,11 +381,11 @@ fn cmd_zincrby(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
     let key = args[0];
     let member = Bytes::from(args[2].as_bytes().to_vec());
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut z) = match load_zset(session, id, key) {
+    let (mut entry, mut z) = match load_zset(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => (fresh_zset_entry(key), ZSetValue::default()),
         Err(e) => return e,
@@ -395,7 +395,7 @@ fn cmd_zincrby(session: &mut SessionState, args: &[&str]) -> RedisReply {
         return render::error("ERR resulting score is not a number (NaN)");
     }
     z.by_member.insert(member, next);
-    if let Err(e) = store_zset(session, id, &mut entry, z, key) {
+    if let Err(e) = store_zset(session, id, &mut entry, z, key).await {
         return e;
     }
     RedisReply::Bulk(Some(fmt_score(next)))
@@ -567,7 +567,7 @@ fn render_scored(items: Vec<(Bytes, f64)>, withscores: bool) -> RedisReply {
     RedisReply::Array(out)
 }
 
-fn cmd_zrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("zrange");
     }
@@ -575,11 +575,11 @@ fn cmd_zrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
         Ok(o) => o,
         Err(e) => return e,
     };
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let z = match load_zset(session, id, args[0]) {
+    let z = match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => z,
         Ok(None) => return RedisReply::Array(vec![]),
         Err(e) => return e,
@@ -590,16 +590,16 @@ fn cmd_zrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_zrevrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zrevrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 3 {
         return render::arity("zrevrange");
     }
     let withscores = args[3..].iter().any(|a| a.eq_ignore_ascii_case("WITHSCORES"));
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let z = match load_zset(session, id, args[0]) {
+    let z = match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => z,
         Ok(None) => return RedisReply::Array(vec![]),
         Err(e) => return e,
@@ -610,7 +610,7 @@ fn cmd_zrevrange(session: &mut SessionState, args: &[&str]) -> RedisReply {
     }
 }
 
-fn cmd_zrangebyscore(session: &mut SessionState, args: &[&str], rev: bool) -> RedisReply {
+async fn cmd_zrangebyscore(session: &mut SessionState, args: &[&str], rev: bool) -> RedisReply {
     let name = if rev { "zrevrangebyscore" } else { "zrangebyscore" };
     if args.len() < 3 {
         return render::arity(name);
@@ -635,11 +635,11 @@ fn cmd_zrangebyscore(session: &mut SessionState, args: &[&str], rev: bool) -> Re
         }
         i += 1;
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let z = match load_zset(session, id, args[0]) {
+    let z = match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => z,
         Ok(None) => return RedisReply::Array(vec![]),
         Err(e) => return e,
@@ -650,7 +650,7 @@ fn cmd_zrangebyscore(session: &mut SessionState, args: &[&str], rev: bool) -> Re
     }
 }
 
-fn cmd_zpop(session: &mut SessionState, args: &[&str], max: bool) -> RedisReply {
+async fn cmd_zpop(session: &mut SessionState, args: &[&str], max: bool) -> RedisReply {
     let name = if max { "zpopmax" } else { "zpopmin" };
     if args.is_empty() {
         return render::arity(name);
@@ -663,11 +663,11 @@ fn cmd_zpop(session: &mut SessionState, args: &[&str], max: bool) -> RedisReply 
         },
     };
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut z) = match load_zset(session, id, key) {
+    let (mut entry, mut z) = match load_zset(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Array(vec![]),
         Err(e) => return e,
@@ -683,13 +683,13 @@ fn cmd_zpop(session: &mut SessionState, args: &[&str], max: bool) -> RedisReply 
         out.push(RedisReply::Bulk(Some(m.to_vec())));
         out.push(RedisReply::Bulk(Some(fmt_score(s))));
     }
-    if let Err(e) = store_zset(session, id, &mut entry, z, key) {
+    if let Err(e) = store_zset(session, id, &mut entry, z, key).await {
         return e;
     }
     RedisReply::Array(out)
 }
 
-fn cmd_zremrangebyscore(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zremrangebyscore(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("zremrangebyscore");
     }
@@ -697,11 +697,11 @@ fn cmd_zremrangebyscore(session: &mut SessionState, args: &[&str]) -> RedisReply
         return render::error("ERR min or max is not a float");
     };
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut z) = match load_zset(session, id, key) {
+    let (mut entry, mut z) = match load_zset(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -717,14 +717,14 @@ fn cmd_zremrangebyscore(session: &mut SessionState, args: &[&str]) -> RedisReply
         z.by_member.remove(&m);
     }
     if n > 0 {
-        if let Err(e) = store_zset(session, id, &mut entry, z, key) {
+        if let Err(e) = store_zset(session, id, &mut entry, z, key).await {
             return e;
         }
     }
     RedisReply::Integer(n)
 }
 
-fn cmd_zremrangebyrank(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zremrangebyrank(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() != 3 {
         return render::arity("zremrangebyrank");
     }
@@ -732,11 +732,11 @@ fn cmd_zremrangebyrank(session: &mut SessionState, args: &[&str]) -> RedisReply 
         return render::error("ERR value is not an integer or out of range");
     };
     let key = args[0];
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let (mut entry, mut z) = match load_zset(session, id, key) {
+    let (mut entry, mut z) = match load_zset(session, id, key).await {
         Ok(Some(v)) => v,
         Ok(None) => return RedisReply::Integer(0),
         Err(e) => return e,
@@ -751,14 +751,14 @@ fn cmd_zremrangebyrank(session: &mut SessionState, args: &[&str]) -> RedisReply 
         z.by_member.remove(&m);
     }
     if n > 0 {
-        if let Err(e) = store_zset(session, id, &mut entry, z, key) {
+        if let Err(e) = store_zset(session, id, &mut entry, z, key).await {
             return e;
         }
     }
     RedisReply::Integer(n)
 }
 
-fn cmd_zrangestore(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zrangestore(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 4 {
         return render::arity("zrangestore");
     }
@@ -786,11 +786,11 @@ fn cmd_zrangestore(session: &mut SessionState, args: &[&str]) -> RedisReply {
         }
         i += 1;
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let z = match load_zset(session, id, args[1]) {
+    let z = match load_zset(session, id, args[1]).await {
         Ok(Some((_, z))) => z,
         Ok(None) => ZSetValue::default(),
         Err(e) => return e,
@@ -805,7 +805,7 @@ fn cmd_zrangestore(session: &mut SessionState, args: &[&str]) -> RedisReply {
         result.by_member.insert(m, s);
     }
     let mut entry = fresh_zset_entry(dest);
-    if let Err(e) = store_zset(session, id, &mut entry, result, dest) {
+    if let Err(e) = store_zset(session, id, &mut entry, result, dest).await {
         return e;
     }
     RedisReply::Integer(n)
@@ -824,7 +824,7 @@ enum Aggregate {
     Max,
 }
 
-fn zsetop_impl(session: &mut SessionState, args: &[&str], op: SetOp, store: bool) -> RedisReply {
+async fn zsetop_impl(session: &mut SessionState, args: &[&str], op: SetOp, store: bool) -> RedisReply {
     let name = match op {
         SetOp::Union => "zunion",
         SetOp::Inter => "zinter",
@@ -874,13 +874,13 @@ fn zsetop_impl(session: &mut SessionState, args: &[&str], op: SetOp, store: bool
             _ => return render::error("ERR syntax error"),
         }
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
     let mut sets: Vec<ZSetValue> = Vec::new();
     for k in &keys {
-        match load_zset(session, id, k) {
+        match load_zset(session, id, k).await {
             Ok(Some((_, z))) => sets.push(z),
             Ok(None) => sets.push(ZSetValue::default()),
             Err(e) => return e,
@@ -947,7 +947,7 @@ fn zsetop_impl(session: &mut SessionState, args: &[&str], op: SetOp, store: bool
         let n = acc.len() as i64;
         let mut entry = fresh_zset_entry(dest);
         let value = ZSetValue { by_member: acc };
-        if let Err(e) = store_zset(session, id, &mut entry, value, dest) {
+        if let Err(e) = store_zset(session, id, &mut entry, value, dest).await {
             return e;
         }
         RedisReply::Integer(n)
@@ -958,7 +958,7 @@ fn zsetop_impl(session: &mut SessionState, args: &[&str], op: SetOp, store: bool
     }
 }
 
-fn cmd_zscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
+async fn cmd_zscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
     if args.len() < 2 {
         return render::arity("zscan");
     }
@@ -980,11 +980,11 @@ fn cmd_zscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
             _ => i += 1,
         }
     }
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return e,
     };
-    let z = match load_zset(session, id, args[0]) {
+    let z = match load_zset(session, id, args[0]).await {
         Ok(Some((_, z))) => z,
         Ok(None) => ZSetValue::default(),
         Err(e) => return e,
@@ -1012,15 +1012,15 @@ fn cmd_zscan(session: &mut SessionState, args: &[&str]) -> RedisReply {
 }
 
 /// `017` T027: immediate attempt for `BZPOPMIN`/`BZPOPMAX`.
-pub fn try_block_pop(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
+pub async fn try_block_pop(session: &mut SessionState, req: &BlockRequest) -> Option<RedisReply> {
     let max = matches!(req.kind, BlockKind::BzPopMax);
-    let id = match session.keyspace_id() {
+    let id = match session.keyspace_id().await {
         Ok(id) => id,
         Err(e) => return Some(e),
     };
     for k in &req.keys {
         let key = String::from_utf8_lossy(k).into_owned();
-        let (mut entry, mut z) = match load_zset(session, id, &key) {
+        let (mut entry, mut z) = match load_zset(session, id, &key).await {
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(e) => return Some(e),
@@ -1033,7 +1033,7 @@ pub fn try_block_pop(session: &mut SessionState, req: &BlockRequest) -> Option<R
             continue;
         };
         z.by_member.remove(&member);
-        if let Err(e) = store_zset(session, id, &mut entry, z, &key) {
+        if let Err(e) = store_zset(session, id, &mut entry, z, &key).await {
             return Some(e);
         }
         return Some(RedisReply::Array(vec![

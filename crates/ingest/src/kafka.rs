@@ -89,8 +89,13 @@ pub struct AppendAck {
     pub durable: bool,
 }
 
+/// The future an [`AppendFn`] returns. `030` T027 made the append asynchronous:
+/// an ingest acknowledgement now waits for a commit, which is not a synchronous
+/// call any more.
+pub type AppendFuture = std::pin::Pin<Box<dyn std::future::Future<Output = AppendAck> + Send>>;
+
 /// Sink for durable log_stream.append (injected by node / tests).
-pub type AppendFn = Arc<dyn Fn(LogRecord) -> AppendAck + Send + Sync>;
+pub type AppendFn = Arc<dyn Fn(LogRecord) -> AppendFuture + Send + Sync>;
 
 pub struct KafkaConsumer {
     pub decl: KafkaIngest,
@@ -144,22 +149,19 @@ impl KafkaConsumer {
         self
     }
 
-    /// Sync poll for FakeKafkaBroker (ALO unit tests).
+    /// Sync-only façade for a fake broker with an immediately-ready append.
+    ///
+    /// A real append is asynchronous (`030` T027), so this is a test helper: it
+    /// panics rather than blocking a worker thread on a pending append.
     pub fn poll_one(&self) -> Result<bool, String> {
-        match &self.broker {
-            KafkaBrokerBackend::Fake(b) => {
-                let Some(msg) = b.fetch() else {
-                    return Ok(false);
-                };
-                self.handle_message(msg, |m| b.produce(m), |p, o| b.commit(p, o))
-            }
-            KafkaBrokerBackend::Live(_) => Err(
-                "poll_one is FakeKafka-only; use poll_one_async for live brokers".into(),
-            ),
-        }
+        Err("poll_one is a sync test façade; use poll_one_async".into())
     }
 
     /// Async poll: Fake or live broker.
+    ///
+    /// `030` T027: `handle_message` awaits the injected append, so there is no
+    /// synchronous sibling — a blocking `block_on` façade would put a commit on
+    /// the caller's worker thread.
     pub async fn poll_one_async(&self) -> Result<bool, String> {
         match &self.broker {
             KafkaBrokerBackend::Fake(b) => {
@@ -167,6 +169,7 @@ impl KafkaConsumer {
                     return Ok(false);
                 };
                 self.handle_message(msg, |m| b.produce(m), |p, o| b.commit(p, o))
+                    .await
             }
             KafkaBrokerBackend::Live(live) => {
                 let msg = match live.fetch_one().await {
@@ -182,13 +185,15 @@ impl KafkaConsumer {
                 };
                 let live_requeue = Arc::clone(live);
                 let pending_commit = Mutex::new(None::<(i32, i64)>);
-                let outcome = self.handle_message(
-                    msg,
-                    |m| live_requeue.requeue(m),
-                    |p, o| {
-                        *pending_commit.lock() = Some((p, o));
-                    },
-                )?;
+                let outcome = self
+                    .handle_message(
+                        msg,
+                        |m| live_requeue.requeue(m),
+                        |p, o| {
+                            *pending_commit.lock() = Some((p, o));
+                        },
+                    )
+                    .await?;
                 if let Some((p, o)) = pending_commit.into_inner() {
                     match live.commit(p, o).await {
                         Ok(()) => {}
@@ -204,7 +209,7 @@ impl KafkaConsumer {
         }
     }
 
-    fn handle_message(
+    async fn handle_message(
         &self,
         msg: KafkaMessage,
         requeue: impl Fn(KafkaMessage),
@@ -259,7 +264,7 @@ impl KafkaConsumer {
                 Ok(false)
             }
             Ok(rec) => {
-                let ack = (self.append)(rec.clone());
+                let ack = (self.append)(rec.clone()).await;
                 if !ack.durable {
                     requeue(msg);
                     return Ok(false);

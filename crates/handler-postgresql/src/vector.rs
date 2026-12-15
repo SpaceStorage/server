@@ -25,7 +25,7 @@
 //! - Index access methods: `USING hnsw` / `USING ivfflat` with the pgvector ops
 //!   classes (`vector_l2_ops`/`vector_cosine_ops`/`vector_ip_ops`/`vector_l1_ops`).
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use spacestorage_protocol_core::DialectElementRefusal;
 use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_query::catalog_exec::QueryResult;
@@ -84,7 +84,13 @@ fn describe_vectors(
     container: &str,
 ) -> Option<Vec<Value>> {
     let out = vector
-        .dispatch(namespace, container, "vector_collection", "vector_describe", "{}")
+        .dispatch(
+            namespace,
+            container,
+            "vector_collection",
+            "vector_describe",
+            "{}",
+        )
         .ok()?;
     let blob = out.blob?;
     let envelope: Value = serde_json::from_slice(&blob).ok()?;
@@ -96,7 +102,12 @@ fn describe_vectors(
 fn vector_metric(vectors: &[Value], name: &str) -> Option<String> {
     vectors
         .iter()
-        .find(|v| v.get("name").and_then(Value::as_str).map(|n| n.eq_ignore_ascii_case(name)) == Some(true))
+        .find(|v| {
+            v.get("name")
+                .and_then(Value::as_str)
+                .map(|n| n.eq_ignore_ascii_case(name))
+                == Some(true)
+        })
         .and_then(|v| v.get("metric").and_then(Value::as_str))
         .map(str::to_string)
 }
@@ -156,7 +167,12 @@ fn create_table(
         if let Some((kind, dim, metric)) = find_vector_type(&def) {
             let (name, _) = take_token(&def);
             if !name.is_empty() {
-                cols.push(VectorColumn { name, kind, dim, metric });
+                cols.push(VectorColumn {
+                    name,
+                    kind,
+                    dim,
+                    metric,
+                });
             }
         }
     }
@@ -338,7 +354,7 @@ fn select(
         Some(declared) => {
             return Some(Err(refuse(format!(
                 "operator `{op}` (collection metric `{declared}`)"
-            ))))
+            ))));
         }
         None => return Some(Err(refuse(format!("vector column `{col}`")))),
     }
@@ -378,8 +394,13 @@ fn select(
         }
     }
 
-    let out = match vector.dispatch(namespace, &table, "vector_collection", "knn", &body.to_string())
-    {
+    let out = match vector.dispatch(
+        namespace,
+        &table,
+        "vector_collection",
+        "knn",
+        &body.to_string(),
+    ) {
         Ok(o) => o,
         Err(e) => return Some(Err(cap_error(e))),
     };
@@ -419,9 +440,7 @@ fn parse_equality_filter(cond: &str) -> Result<Value, ExecError> {
     if cond.is_empty() {
         return Err(refuse("WHERE"));
     }
-    if cond.to_ascii_lowercase().contains(" and ")
-        || cond.to_ascii_lowercase().contains(" or ")
-    {
+    if cond.to_ascii_lowercase().contains(" and ") || cond.to_ascii_lowercase().contains(" or ") {
         return Err(refuse("WHERE (compound predicate)"));
     }
     let Some(eq) = cond.find('=') else {
@@ -533,7 +552,7 @@ fn create_index(
                             Some(declared) => {
                                 return Some(Err(refuse(format!(
                                     "index ops class `{ops}` (collection metric `{declared}`)"
-                                ))))
+                                ))));
                             }
                             None => return Some(Err(refuse(format!("index ops class `{ops}`")))),
                         }
@@ -565,7 +584,10 @@ fn drop_table(
     let (table, _) = take_token(rest);
     describe_vectors(vector, namespace, &table)?;
     let _ = vector.dispatch(namespace, &table, "vector_collection", "vector_drop", "{}");
-    let _ = catalog.write().expect("catalog").drop_container(namespace, &table);
+    let _ = catalog
+        .write()
+        .expect("catalog")
+        .drop_container(namespace, &table);
     Some(Ok(ExecResult {
         tag: "DROP TABLE".into(),
         columns: vec![],

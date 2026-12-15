@@ -39,6 +39,8 @@ pub struct PostgresqlHandler {
     /// the pgvector surface is not reachable and every statement keeps the
     /// ordinary SQL path.
     pub vector: Option<spacestorage_query::capability::SharedVectorCapability>,
+    /// Wired `030` commit service for committed PostgreSQL document rows.
+    pub commit: Option<Arc<dyn spacestorage_commit::CommitService>>,
 }
 
 impl PostgresqlHandler {
@@ -68,6 +70,7 @@ impl PostgresqlHandler {
             namespace_control: Arc::new(PermissiveNamespaceControl::default()),
             tenancy: None,
             vector: None,
+            commit: None,
         }
     }
 
@@ -88,6 +91,12 @@ impl PostgresqlHandler {
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
         self.tenancy = Some(tenancy);
+        self
+    }
+
+    /// Wire the node's shared `030` commit service (`030` T063).
+    pub fn with_commit(mut self, commit: Arc<dyn spacestorage_commit::CommitService>) -> Self {
+        self.commit = Some(commit);
         self
     }
 
@@ -128,6 +137,7 @@ impl PostgresqlHandler {
             Arc::clone(&self.namespace_control),
             self.tenancy.clone(),
             self.vector.clone(),
+            self.commit.clone(),
         )
         .await;
     }
@@ -146,9 +156,16 @@ impl PostgresqlHandler {
         session: &str,
         sql: &str,
     ) -> Result<(), (String, String)> {
-        sql::execute_sql_session(self.profile, &self.catalog, namespace, session, sql)
-            .map(|_| ())
-            .map_err(|e| (e.sqlstate, e.message))
+        sql::execute_sql_session_with_commit(
+            self.profile,
+            &self.catalog,
+            namespace,
+            session,
+            sql,
+            self.commit.as_ref(),
+        )
+        .map(|_| ())
+        .map_err(|e| (e.sqlstate, e.message))
     }
 
     /// Execute on the pgvector-capable path and return the full result (rows and
@@ -160,7 +177,8 @@ impl PostgresqlHandler {
         session: &str,
         sql: &str,
     ) -> Result<ExecResult, (String, String)> {
-        sql::execute_sql_vector(
+        let mut settings = sql::SqlSessionSettings::default();
+        sql::execute_sql_vector_sync(
             self.profile,
             &self.catalog,
             namespace,
@@ -171,6 +189,8 @@ impl PostgresqlHandler {
             self.tenancy.as_ref(),
             None,
             self.vector.as_ref(),
+            self.commit.as_ref(),
+            &mut settings,
         )
         .map_err(|e| (e.sqlstate, e.message))
     }

@@ -6,9 +6,10 @@ use crate::capability::{
     ColumnarOp, SharedColumnarOps, SharedTimeseriesCapability, SharedVectorCapability,
 };
 use crate::catalog_exec::{
-    QueryResult, SharedCatalog, copy_in, copy_out, ensure_container, execute_adhoc_sql, key_delete,
-    key_get, key_scan, object_delete, object_get, object_put, object_scan,
-    parse_set_transaction_isolation,
+    QueryResult, SharedCatalog, copy_in, copy_out, ensure_container, ensure_container_local,
+    execute_adhoc_sql, execute_adhoc_sql_async, key_delete, key_delete_async, key_get,
+    key_get_async, key_scan, object_delete, object_delete_async, object_get, object_get_async,
+    object_put, object_put_async, object_scan, parse_set_transaction_isolation,
 };
 use crate::error::ExecError;
 use crate::options::{IsolationLevel, QueryOptions};
@@ -19,6 +20,7 @@ use crate::schedule;
 use crate::subscribe::{JobRegistry, SharedJobRegistry};
 use crate::txn::{SharedTxnRegistry, TxnRegistry, commit_distributed};
 use parking_lot::Mutex;
+use spacestorage_commit::CommitService;
 use spacestorage_compat::{ClassifyOutcome, DialectProfile};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -90,6 +92,10 @@ pub struct PlannerEngine {
     /// behavior and makes a relational request an honest
     /// [`ExecError::NotSupportedByType`].
     columnar: Option<SharedColumnarOps>,
+    /// Optional `030` commit service. When wired, container creation is
+    /// committed through `create_container` and the synchronous create path is
+    /// refused on this engine.
+    commit: Option<Arc<dyn CommitService>>,
 }
 
 /// State a statement accumulates between [`PlannerEngine::prepare`] and
@@ -135,7 +141,14 @@ impl PlannerEngine {
             vector: None,
             timeseries: None,
             columnar: None,
+            commit: None,
         }
+    }
+
+    /// Wire the `030` commit service used by async create-or-describe.
+    pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 
     pub fn with_tenancy(mut self, tenancy: Arc<spacestorage_tenancy::Tenancy>) -> Self {
@@ -188,6 +201,109 @@ impl PlannerEngine {
             Err(ExecError::NotSupported(format!(
                 "{feature} requires query-distributed / complete-product"
             )))
+        }
+    }
+
+    /// `030` T058: when a commit service is wired, the synchronous executor may
+    /// not acknowledge a persistent/hybrid row write. It refuses by the contract
+    /// name before any catalog write or durable hook runs. Memory writes and
+    /// local DDL/CREATE/DROP keep working for the first-binary/quickstart path.
+    fn refuse_sync_persistent_write(
+        &self,
+        namespace: &str,
+        session: &str,
+        request: &LogicalRequest,
+    ) -> Result<(), ExecError> {
+        if self.commit.is_none() {
+            return Ok(());
+        }
+        let refuse = || Err(ExecError::NotSupported("commit_requires_async".into()));
+        match request {
+            LogicalRequest::AdHocSql { sql } => {
+                // A write buffered inside an open transaction is executed at
+                // COMMIT; the COMMIT arm refuses it there.
+                if self
+                    .txns
+                    .get(session)
+                    .is_some_and(|txn| txn.state == crate::txn::TxnState::Open)
+                    && is_dml_verb(sql)
+                {
+                    return Ok(());
+                }
+                if self.sql_targets_persistent(namespace, sql, None) {
+                    return refuse();
+                }
+                Ok(())
+            }
+            LogicalRequest::Ddl { sql, container } => {
+                if self.sql_targets_persistent(namespace, sql, container.as_deref()) {
+                    return refuse();
+                }
+                Ok(())
+            }
+            LogicalRequest::Mutate { container, op, sql } => {
+                if op.eq_ignore_ascii_case("delete") && !sql.to_ascii_uppercase().contains("FROM") {
+                    if self.container_is_persistent(namespace, container) {
+                        return refuse();
+                    }
+                    return Ok(());
+                }
+                if self.sql_targets_persistent(namespace, sql, Some(container)) {
+                    return refuse();
+                }
+                Ok(())
+            }
+            LogicalRequest::Object { container, .. }
+            | LogicalRequest::KeyDelete { container, .. } => {
+                if self.container_is_persistent(namespace, container) {
+                    return refuse();
+                }
+                Ok(())
+            }
+            LogicalRequest::CopyIn {
+                container, rows, ..
+            } => {
+                if !rows.is_empty() && self.container_is_persistent(namespace, container) {
+                    return refuse();
+                }
+                Ok(())
+            }
+            LogicalRequest::TxnCommit => {
+                if let Some(txn) = self.txns.get(session) {
+                    for write in &txn.buffered {
+                        if self.sql_targets_persistent(&write.namespace, &write.sql, None) {
+                            return refuse();
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn container_is_persistent(&self, namespace: &str, container: &str) -> bool {
+        let cat = self.catalog.read().expect("catalog");
+        cat.describe(namespace, container)
+            .map(|c| {
+                matches!(
+                    c.mode,
+                    spacestorage_types::StorageModeChoice::Persistent
+                        | spacestorage_types::StorageModeChoice::Hybrid
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    fn sql_targets_persistent(&self, namespace: &str, sql: &str, fallback: Option<&str>) -> bool {
+        if !is_dml_verb(sql) {
+            return false;
+        }
+        let upper = sql.to_ascii_uppercase();
+        let table = extract_table_from_dml(&upper, sql).or_else(|| fallback.map(str::to_string));
+        match table {
+            Some(table) => self.container_is_persistent(namespace, &table),
+            None => false,
         }
     }
 
@@ -315,6 +431,11 @@ impl PlannerEngine {
 
         let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
 
+        if let Err(error) = self.refuse_sync_persistent_write(namespace, session, &request) {
+            self.finish(prepared, Some(&error));
+            return Err(error);
+        }
+
         let result = self.dispatch(
             namespace,
             session,
@@ -392,9 +513,7 @@ impl PlannerEngine {
                         let amount = match spec.unit {
                             spacestorage_tenancy::QuotaUnit::Bytes if bytes > 0 => bytes,
                             spacestorage_tenancy::QuotaUnit::Objects if objects > 0 => objects,
-                            spacestorage_tenancy::QuotaUnit::OpsPerSec
-                                if consumes_ops(request) =>
-                            {
+                            spacestorage_tenancy::QuotaUnit::OpsPerSec if consumes_ops(request) => {
                                 1
                             }
                             _ => return None,
@@ -520,9 +639,7 @@ impl PlannerEngine {
         cancel: CancelToken,
     ) -> Result<QueryResult, ExecError> {
         let typed = self
-            .execute_relational_typed(
-                namespace, session, protocol, plan, options, cancel, None,
-            )
+            .execute_relational_typed(namespace, session, protocol, plan, options, cancel, None)
             .await?;
         Ok(QueryResult {
             tag: typed.tag,
@@ -549,16 +666,15 @@ impl PlannerEngine {
         let deadline = *options.timeout.value();
         let request = LogicalRequest::Relational(Box::new(plan.clone()));
         let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
-        let result = crate::document_scan::execute_document_rows(&plan, &self.catalog).and_then(
-            |rows| {
+        let result =
+            crate::document_scan::execute_document_rows(&plan, &self.catalog).and_then(|rows| {
                 // The node-tree executor does not stop mid-node; the command
                 // deadline is enforced once the plan has run, so an expired
                 // deadline is a named timeout rather than a partial result
                 // (FR-MDB-045).
                 check_deadline(start, deadline, &cancel)?;
                 Ok(rows)
-            },
-        );
+            });
         self.finish(prepared, result.as_ref().err());
         result
     }
@@ -594,12 +710,7 @@ impl PlannerEngine {
         // (plan.md Query, research R5).
         if crate::document_scan::plan_is_document_store(&plan, &self.catalog) {
             let result = crate::document_scan::execute_document_scan(
-                namespace,
-                session,
-                protocol,
-                &plan,
-                &options,
-                &cancel,
+                namespace, session, protocol, &plan, &options, &cancel,
             );
             self.finish(prepared, result.as_ref().err());
             return result;
@@ -856,8 +967,11 @@ impl PlannerEngine {
             LogicalRequest::TypeOp { container, op } => {
                 let o = op.to_ascii_lowercase();
                 if o.starts_with("ensure") {
+                    if self.commit.is_some() {
+                        return Err(ExecError::NotSupported("commit_requires_async".into()));
+                    }
                     let model = o.strip_prefix("ensure_").unwrap_or("table");
-                    ensure_container(&self.catalog, namespace, &container, model)
+                    ensure_container_local(&self.catalog, namespace, &container, model)
                 } else if o == "drop" {
                     execute_adhoc_sql(
                         &self.catalog,
@@ -1201,7 +1315,9 @@ fn relational_usage(plan: &crate::relational::RelationalPlan) -> (u64, u64) {
             RelationalNode::TableFunction(function) => {
                 let count = match function.args.as_slice() {
                     [LiteralValue::UInt(count)] if function.function == "generateRandom" => *count,
-                    [_, LiteralValue::UInt(count), _] if function.function.starts_with("numbers") => {
+                    [_, LiteralValue::UInt(count), _]
+                        if function.function.starts_with("numbers") =>
+                    {
                         *count
                     }
                     _ => function.rows.len() as u64,
@@ -1273,6 +1389,220 @@ fn relational_usage(plan: &crate::relational::RelationalPlan) -> (u64, u64) {
     (bytes, rows)
 }
 
+impl PlannerEngine {
+    async fn dispatch_async(
+        &self,
+        namespace: &str,
+        session: &str,
+        protocol: &str,
+        request: LogicalRequest,
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> Result<QueryResult, ExecError> {
+        match request {
+            LogicalRequest::Batch { requests } => {
+                let mut last = QueryResult::default();
+                for r in requests {
+                    last = QueryEngine::execute(
+                        self,
+                        namespace,
+                        session,
+                        protocol,
+                        r,
+                        options.clone(),
+                        cancel.clone(),
+                    )
+                    .await?;
+                }
+                Ok(last)
+            }
+            LogicalRequest::AdHocSql { sql } => {
+                cancel.check()?;
+                if let Some(txn) = self.txns.get(session) {
+                    if txn.state == crate::txn::TxnState::Open {
+                        if txn.isolation == IsolationLevel::Snapshot {
+                            self.ensure_snapshot_for_sql(namespace, session, &sql)?;
+                        }
+                        let verb = sql
+                            .trim_start()
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_uppercase();
+                        if matches!(verb.as_str(), "INSERT" | "UPDATE" | "DELETE") {
+                            self.txns.with_mut(session, |t| {
+                                t.buffered.push(crate::txn::BufferedWrite {
+                                    namespace: namespace.into(),
+                                    sql: sql.clone(),
+                                });
+                                Ok(())
+                            })?;
+                            return Ok(QueryResult {
+                                tag: format!("{verb} 0"),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                if let Some(snap) = self.snapshot_select(namespace, session, &sql) {
+                    return snap;
+                }
+                execute_adhoc_sql_async(
+                    &self.catalog,
+                    self.commit.as_ref(),
+                    namespace,
+                    &sql,
+                    &options,
+                )
+                .await
+            }
+            LogicalRequest::TxnCommit => {
+                self.require_distributed("COMMIT")?;
+                let mut txn = self
+                    .txns
+                    .take(session)
+                    .ok_or_else(|| ExecError::Msg("no_active_txn".into()))?;
+                txn.clear_portals();
+                for write in txn.buffered.clone() {
+                    execute_adhoc_sql_async(
+                        &self.catalog,
+                        self.commit.as_ref(),
+                        &write.namespace,
+                        &write.sql,
+                        &options,
+                    )
+                    .await?;
+                }
+                commit_distributed(&mut txn, |_| true)?;
+                Ok(QueryResult {
+                    tag: "COMMIT".into(),
+                    ..Default::default()
+                })
+            }
+            LogicalRequest::Ddl { sql, .. } => {
+                execute_adhoc_sql_async(
+                    &self.catalog,
+                    self.commit.as_ref(),
+                    namespace,
+                    &sql,
+                    &options,
+                )
+                .await
+            }
+            LogicalRequest::Mutate { container, op, sql } => {
+                if op.eq_ignore_ascii_case("delete") && !sql.to_ascii_uppercase().contains("FROM") {
+                    object_delete_async(
+                        &self.catalog,
+                        self.commit.as_ref(),
+                        namespace,
+                        &container,
+                        &sql,
+                        &options,
+                    )
+                    .await
+                } else {
+                    execute_adhoc_sql_async(
+                        &self.catalog,
+                        self.commit.as_ref(),
+                        namespace,
+                        &sql,
+                        &options,
+                    )
+                    .await
+                }
+            }
+            LogicalRequest::Object {
+                container,
+                key,
+                bytes,
+            } => {
+                object_put_async(
+                    &self.catalog,
+                    self.commit.as_ref(),
+                    namespace,
+                    &container,
+                    &key,
+                    bytes,
+                    &options,
+                )
+                .await
+            }
+            LogicalRequest::KeyGet { container, key } => {
+                key_get_async(
+                    &self.catalog,
+                    self.commit.as_ref(),
+                    namespace,
+                    &container,
+                    &key,
+                    &options,
+                )
+                .await
+            }
+            LogicalRequest::KeyDelete { container, key } => {
+                key_delete_async(
+                    &self.catalog,
+                    self.commit.as_ref(),
+                    namespace,
+                    &container,
+                    &key,
+                    &options,
+                )
+                .await
+            }
+            LogicalRequest::Point { container, key } => {
+                if protocol == "postgresql" {
+                    let sql = format!("SELECT * FROM {container} WHERE id = '{key}'");
+                    execute_adhoc_sql_async(
+                        &self.catalog,
+                        self.commit.as_ref(),
+                        namespace,
+                        &sql,
+                        &options,
+                    )
+                    .await
+                } else {
+                    object_get_async(
+                        &self.catalog,
+                        self.commit.as_ref(),
+                        namespace,
+                        &container,
+                        &key,
+                        &options,
+                    )
+                    .await
+                }
+            }
+            LogicalRequest::TypeOp { container, op } => {
+                let o = op.to_ascii_lowercase();
+                if o.starts_with("ensure") {
+                    let model = o.strip_prefix("ensure_").unwrap_or("table");
+                    ensure_container(
+                        &self.catalog,
+                        self.commit.as_ref(),
+                        namespace,
+                        &container,
+                        model,
+                    )
+                    .await
+                } else if o == "drop" {
+                    execute_adhoc_sql_async(
+                        &self.catalog,
+                        self.commit.as_ref(),
+                        namespace,
+                        &format!("DROP TABLE IF EXISTS {container}"),
+                        &options,
+                    )
+                    .await
+                } else {
+                    let request = LogicalRequest::TypeOp { container, op };
+                    self.dispatch(namespace, session, protocol, request, options, &cancel)
+                }
+            }
+            request => self.dispatch(namespace, session, protocol, request, options, &cancel),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl QueryEngine for PlannerEngine {
     async fn execute(
@@ -1284,7 +1614,43 @@ impl QueryEngine for PlannerEngine {
         options: QueryOptions,
         cancel: CancelToken,
     ) -> Result<QueryResult, ExecError> {
-        self.execute_blocking(namespace, session, protocol, request, options, cancel)
+        if matches!(request, LogicalRequest::Relational(_)) {
+            return Err(ExecError::NotSupported("relational:execute_async".into()));
+        }
+        let start = Instant::now();
+        let deadline = *options.timeout.value();
+        if let LogicalRequest::Explain { inner } = &request {
+            let mut rec = ExecutionRecord::new(namespace, &self.coordinator);
+            rec.isolation_applied = Some(*options.isolation.value());
+            rec.concurrency_applied = *options.concurrency.value();
+            rec.set_stage(ExecutionStage::Bound);
+            let (lp, pp) = planner::plan((**inner).clone(), options.clone())?;
+            rec.plan_id = Some(lp.id);
+            rec.set_stage(ExecutionStage::Planned);
+            rec.set_stage(ExecutionStage::Done);
+            rec.elapsed = start.elapsed();
+            let text = explain_text(&lp, &pp);
+            self.push_record(rec);
+            return Ok(QueryResult {
+                tag: "EXPLAIN".into(),
+                columns: vec!["QUERY PLAN".into()],
+                rows: text.lines().map(|l| vec![Some(l.to_string())]).collect(),
+                ..Default::default()
+            });
+        }
+        let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
+        let result = self
+            .dispatch_async(
+                namespace,
+                session,
+                protocol,
+                request,
+                options.clone(),
+                cancel,
+            )
+            .await;
+        self.finish(prepared, result.as_ref().err());
+        result
     }
 
     fn cancel(&self, exec_id: Uuid) -> bool {
@@ -1299,6 +1665,17 @@ impl QueryEngine for PlannerEngine {
 }
 
 /// Lower SQL text to LogicalRequest for the active dialect profile.
+fn is_dml_verb(sql: &str) -> bool {
+    let verb = sql
+        .trim_start()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(';')
+        .to_ascii_uppercase();
+    matches!(verb.as_str(), "INSERT" | "UPDATE" | "DELETE")
+}
+
 pub fn lower_sql(
     profile: spacestorage_compat::DialectProfile,
     sql: &str,
@@ -2294,5 +2671,346 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code(), "not_supported");
         assert!(err.to_string().contains("type_op:totally_unknown"), "{err}");
+    }
+
+    // ---- 030 phase 5 (T057, T059) ----
+
+    struct RecordingCommit {
+        calls: std::sync::Mutex<Vec<spacestorage_commit::CommitRequest>>,
+        reads: std::sync::Mutex<Vec<spacestorage_commit::ReadRequest>>,
+        read_value: Option<Vec<u8>>,
+        fail_writes: bool,
+    }
+
+    impl RecordingCommit {
+        fn new(fail_writes: bool, read_value: Option<Vec<u8>>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                reads: std::sync::Mutex::new(Vec::new()),
+                read_value,
+                fail_writes,
+            }
+        }
+
+        fn commit_requests(&self) -> Vec<spacestorage_commit::CommitRequest> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn read_requests(&self) -> Vec<spacestorage_commit::ReadRequest> {
+            self.reads.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommitService for RecordingCommit {
+        async fn commit(
+            &self,
+            req: spacestorage_commit::CommitRequest,
+        ) -> Result<spacestorage_commit::Committed, spacestorage_commit::CommitError> {
+            self.calls.lock().unwrap().push(req.clone());
+            if self.fail_writes {
+                return Err(spacestorage_commit::CommitError::Storage("injected".into()));
+            }
+            let tombstone = matches!(req.mutation, spacestorage_commit::Mutation::Delete);
+            Ok(spacestorage_commit::Committed {
+                container_id: spacestorage_types::container_id_for(&req.namespace, &req.container),
+                key: req.key,
+                version: spacestorage_commit::CommittedVersion {
+                    op_id: Uuid::from_u128(1),
+                    hlc: spacestorage_commit::HlcStamp {
+                        domain_id: "lab".into(),
+                        physical_micros: 1,
+                        logical: 0,
+                        node_id: Uuid::from_u128(1),
+                    },
+                    tombstone,
+                    token: req.idempotency,
+                },
+                durable_acks: 1,
+                required: 1,
+                non_durable_acks: 0,
+                applied_level: spacestorage_commit::QuorumLevel::One,
+                crash_durable: true,
+                interim: spacestorage_commit::Interim::None,
+                idempotent_replay: false,
+                attempts: 1,
+            })
+        }
+
+        async fn read_point(
+            &self,
+            req: spacestorage_commit::ReadRequest,
+        ) -> Result<spacestorage_commit::ReadResult, spacestorage_commit::CommitError> {
+            let container_id = spacestorage_types::container_id_for(&req.namespace, &req.container);
+            let container = req.container.clone();
+            let key = req.key.clone();
+            self.reads.lock().unwrap().push(req);
+            Ok(spacestorage_commit::ReadResult {
+                container_id,
+                key,
+                value: self.read_value.clone(),
+                version: None,
+                tombstone: false,
+                durable_acks: 1,
+                required: 1,
+                non_durable_acks: 0,
+                applied_level: spacestorage_commit::QuorumLevel::One,
+                crash_durable: true,
+            })
+            .map(|mut result: spacestorage_commit::ReadResult| {
+                let _ = &container;
+                result.value = self.read_value.clone();
+                result
+            })
+        }
+
+        async fn replica_view(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<spacestorage_commit::ReplicaView, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn create_container(
+            &self,
+            _def: spacestorage_types::ContainerDefinitionRecord,
+        ) -> Result<spacestorage_types::ContainerId, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotCommitted)
+        }
+
+        async fn drop_container(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<(), spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotCommitted)
+        }
+    }
+
+    fn persistent_table_catalog() -> (
+        Arc<RwLock<ContainerCatalog>>,
+        spacestorage_types::ContainerId,
+    ) {
+        use spacestorage_types::{ContainerSchema, Field, L3Model, StorageModeChoice, ValueDomain};
+        let mut cat = ContainerCatalog::new();
+        let id = cat
+            .create(
+                "ns",
+                "t",
+                L3Model::RelationalTable,
+                false,
+                Some(ContainerSchema {
+                    fields: vec![
+                        Field {
+                            name: "id".into(),
+                            domain: ValueDomain::Utf8,
+                            nullable: false,
+                        },
+                        Field {
+                            name: "v".into(),
+                            domain: ValueDomain::Utf8,
+                            nullable: true,
+                        },
+                    ],
+                }),
+                StorageModeChoice::Persistent,
+            )
+            .expect("persistent table");
+        (Arc::new(RwLock::new(cat)), id)
+    }
+
+    #[test]
+    fn a_persistent_write_through_the_blocking_executor_is_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (catalog, _id) = persistent_table_catalog();
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hook_calls);
+        catalog.write().unwrap().set_durable_hooks(
+            Some(Arc::new(move |_id, _mode, _key, _bytes| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            None,
+        );
+        let engine = PlannerEngine::new(Arc::clone(&catalog))
+            .with_commit(Arc::new(RecordingCommit::new(false, None)));
+        let err = engine
+            .execute_blocking(
+                "ns",
+                "t057-session",
+                "postgresql",
+                LogicalRequest::Mutate {
+                    container: "t".into(),
+                    op: "insert".into(),
+                    sql: "INSERT INTO t VALUES ('1', 'a')".into(),
+                },
+                QueryOptions::default(),
+                CancelToken::new(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, ExecError::NotSupported(message) if message == "commit_requires_async"),
+            "expected NotSupported(commit_requires_async), got {err:?}"
+        );
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            0,
+            "the synchronous refusal must run no durable hook"
+        );
+        let id = spacestorage_types::container_id_for("ns", "t");
+        assert!(catalog.read().unwrap().get(id, "1").unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_commit_leaves_the_projection_unchanged() {
+        let (catalog, id) = persistent_table_catalog();
+        catalog
+            .write()
+            .unwrap()
+            .put(id, "1", br#"{"id":"1","v":"a"}"#.to_vec())
+            .unwrap();
+        let commit = Arc::new(RecordingCommit::new(true, None));
+        let engine = PlannerEngine::new(Arc::clone(&catalog)).with_commit(commit.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let err = runtime
+            .block_on(async {
+                engine
+                    .execute(
+                        "ns",
+                        "t059-failure",
+                        "postgresql",
+                        LogicalRequest::Mutate {
+                            container: "t".into(),
+                            op: "insert".into(),
+                            sql: "INSERT INTO t VALUES ('2', 'b')".into(),
+                        },
+                        QueryOptions::default(),
+                        CancelToken::new(),
+                    )
+                    .await
+            })
+            .expect_err("a failed commit must fail the write");
+        assert!(err.to_string().contains("storage:injected"), "{err}");
+        assert_eq!(commit.commit_requests().len(), 1);
+        let cat = catalog.read().unwrap();
+        assert!(
+            cat.get(id, "2").unwrap().is_none(),
+            "a failed commit must not project the row"
+        );
+        assert_eq!(
+            cat.get(id, "1").unwrap(),
+            Some(&br#"{"id":"1","v":"a"}"#[..]),
+            "existing rows must stay unchanged"
+        );
+    }
+
+    #[test]
+    fn nonlocal_key_get_and_point_route_to_read_point() {
+        use spacestorage_types::{L3Model, StorageModeChoice};
+        let mut cat = ContainerCatalog::new();
+        let id = cat
+            .create(
+                "ns",
+                "kv",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        cat.put(id, "k", b"local-value".to_vec()).unwrap();
+        let catalog = Arc::new(RwLock::new(cat));
+        let commit = Arc::new(RecordingCommit::new(false, Some(b"remote-value".to_vec())));
+        let engine = PlannerEngine::new(Arc::clone(&catalog)).with_commit(commit.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let local = runtime
+            .block_on(engine.execute(
+                "ns",
+                "t059-local-get",
+                "redis",
+                LogicalRequest::KeyGet {
+                    container: "kv".into(),
+                    key: "k".into(),
+                },
+                QueryOptions::default(),
+                CancelToken::new(),
+            ))
+            .unwrap();
+        assert_eq!(local.blob.as_deref(), Some(&b"local-value"[..]));
+        assert!(
+            commit.read_requests().is_empty(),
+            "ONE/LOCAL_ONE reads stay on the local projection"
+        );
+
+        let mut quorum = QueryOptions::default();
+        quorum.quorum_read = crate::options::Sourced::Session("QUORUM".into());
+        let remote = runtime
+            .block_on(engine.execute(
+                "ns",
+                "t059-quorum-get",
+                "redis",
+                LogicalRequest::KeyGet {
+                    container: "kv".into(),
+                    key: "k".into(),
+                },
+                quorum.clone(),
+                CancelToken::new(),
+            ))
+            .unwrap();
+        assert_eq!(remote.blob.as_deref(), Some(&b"remote-value"[..]));
+        let reads = commit.read_requests();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].namespace, "ns");
+        assert_eq!(reads[0].container, "kv");
+        assert_eq!(reads[0].key, b"k".to_vec());
+        assert_eq!(
+            reads[0].level,
+            Some(spacestorage_commit::QuorumLevel::Quorum)
+        );
+
+        let local_point = runtime
+            .block_on(engine.execute(
+                "ns",
+                "t059-local-point",
+                "redis",
+                LogicalRequest::Point {
+                    container: "kv".into(),
+                    key: "k".into(),
+                },
+                QueryOptions::default(),
+                CancelToken::new(),
+            ))
+            .unwrap();
+        assert_eq!(local_point.rows[0][1].as_deref(), Some("local-value"));
+        assert_eq!(commit.read_requests().len(), 1);
+
+        let remote_point = runtime
+            .block_on(engine.execute(
+                "ns",
+                "t059-quorum-point",
+                "redis",
+                LogicalRequest::Point {
+                    container: "kv".into(),
+                    key: "k".into(),
+                },
+                quorum,
+                CancelToken::new(),
+            ))
+            .unwrap();
+        assert_eq!(remote_point.rows[0][1].as_deref(), Some("remote-value"));
+        let reads = commit.read_requests();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(
+            reads[1].level,
+            Some(spacestorage_commit::QuorumLevel::Quorum)
+        );
     }
 }

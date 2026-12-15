@@ -8,7 +8,7 @@ mod support;
 use spacestorage_handler_redis::{RedisReply, SessionState, dispatch};
 use spacestorage_types::{L3Model, StorageModeChoice};
 use std::sync::Arc;
-use support::wal_reboot::{boot_with_storage, reboot_with_storage};
+use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -17,6 +17,7 @@ async fn wal_kill_reboot_reread_redis_content() {
     let work = dir.path();
 
     let lab = boot_with_storage(work).await;
+    commit_container(&lab, "demo", "redis", "kv_store").await;
     {
         let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
         assert!(matches!(
@@ -104,6 +105,7 @@ async fn wal_kill_reboot_memory_mode_does_not_survive() {
 async fn wal_kill_reboot_multi_key_only_acked_survive() {
     let dir = tempdir().unwrap();
     let lab = boot_with_storage(dir.path()).await;
+    commit_container(&lab, "demo", "redis", "kv_store").await;
 
     {
         let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));

@@ -4,13 +4,14 @@ mod support;
 
 use spacestorage_handler_cassandra::{CassandraReply, SessionState, dispatch};
 use std::sync::Arc;
-use support::wal_reboot::{boot_with_storage, reboot_with_storage};
+use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_kill_reboot_reread_cassandra_content() {
     let dir = tempdir().unwrap();
     let lab = boot_with_storage(dir.path()).await;
+    commit_container(&lab, "demo", "wal_cql", "kv_store").await;
 
     {
         let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
@@ -46,6 +47,7 @@ async fn wal_kill_reboot_reread_cassandra_content() {
 async fn wal_kill_reboot_cassandra_multi_key_acked_survive() {
     let dir = tempdir().unwrap();
     let lab = boot_with_storage(dir.path()).await;
+    commit_container(&lab, "demo", "wal_multi", "kv_store").await;
 
     {
         let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
@@ -66,10 +68,9 @@ async fn wal_kill_reboot_cassandra_multi_key_acked_survive() {
         let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
         for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
             match dispatch(&mut s, "SELECT", &["wal_multi", k]) {
-                CassandraReply::Rows(r) => assert_eq!(
-                    r[0].1, v,
-                    "durable-acked CQL key {k} must survive reboot"
-                ),
+                CassandraReply::Rows(r) => {
+                    assert_eq!(r[0].1, v, "durable-acked CQL key {k} must survive reboot")
+                }
                 other => panic!("post-reboot SELECT {k}: {other:?}"),
             }
         }

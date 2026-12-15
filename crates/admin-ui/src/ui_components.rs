@@ -14,7 +14,7 @@
 //! No hardcoded color is allowed in page code (`FR-OS-1619`): a page uses
 //! `class="ss-…"` from this catalogue and the CSS resolves it through `var()`.
 
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// Marks the generated token block inside `assets/ui.css`.
 pub const TOKENS_BEGIN: &str = "/* BEGIN GENERATED TOKENS — ui_components::tokens_css */";
@@ -66,8 +66,20 @@ const fn t(
 /// Every token the stylesheet exposes. Order is the published order.
 pub const TOKENS: &[Token] = &[
     // Color
-    t("--ss-bg", "#f7f6f2", Some("#101318"), "color", "page background"),
-    t("--ss-surface", "#ffffff", Some("#171b22"), "color", "panel background"),
+    t(
+        "--ss-bg",
+        "#f7f6f2",
+        Some("#101318"),
+        "color",
+        "page background",
+    ),
+    t(
+        "--ss-surface",
+        "#ffffff",
+        Some("#171b22"),
+        "color",
+        "panel background",
+    ),
     t(
         "--ss-surface-2",
         "#f0eee8",
@@ -75,7 +87,13 @@ pub const TOKENS: &[Token] = &[
         "color",
         "nested/raised surface, table header",
     ),
-    t("--ss-ink", "#16181d", Some("#e8eaf0"), "color", "primary text"),
+    t(
+        "--ss-ink",
+        "#16181d",
+        Some("#e8eaf0"),
+        "color",
+        "primary text",
+    ),
     t(
         "--ss-ink-muted",
         "#565d6b",
@@ -83,7 +101,13 @@ pub const TOKENS: &[Token] = &[
         "color",
         "secondary text; still ≥ 4.5:1",
     ),
-    t("--ss-line", "#d9d6cf", Some("#333b48"), "color", "borders and rules"),
+    t(
+        "--ss-line",
+        "#d9d6cf",
+        Some("#333b48"),
+        "color",
+        "borders and rules",
+    ),
     t(
         "--ss-accent",
         "#0b4fd1",
@@ -91,21 +115,87 @@ pub const TOKENS: &[Token] = &[
         "color",
         "links, focus, primary action",
     ),
-    t("--ss-accent-ink", "#ffffff", Some("#0d1017"), "color", "text on accent fill"),
-    t("--ss-ok", "#17663a", Some("#79d29b"), "color", "health green / success"),
-    t("--ss-warn", "#7a5b00", Some("#e3c266"), "color", "health yellow / caution"),
-    t("--ss-bad", "#a01a1a", Some("#ff9c9c"), "color", "health red / failure"),
-    t("--ss-info", "#0d4b7a", Some("#8fc9f0"), "color", "neutral information"),
-    t("--ss-ok-soft", "#ddf2e5", Some("#12291c"), "color", "status pill fill"),
-    t("--ss-warn-soft", "#f8eec6", Some("#2b2410"), "color", "status pill fill"),
-    t("--ss-bad-soft", "#f9dede", Some("#2e1414"), "color", "status pill fill"),
-    t("--ss-info-soft", "#ddebf6", Some("#12222e"), "color", "status pill fill"),
+    t(
+        "--ss-accent-ink",
+        "#ffffff",
+        Some("#0d1017"),
+        "color",
+        "text on accent fill",
+    ),
+    t(
+        "--ss-ok",
+        "#17663a",
+        Some("#79d29b"),
+        "color",
+        "health green / success",
+    ),
+    t(
+        "--ss-warn",
+        "#7a5b00",
+        Some("#e3c266"),
+        "color",
+        "health yellow / caution",
+    ),
+    t(
+        "--ss-bad",
+        "#a01a1a",
+        Some("#ff9c9c"),
+        "color",
+        "health red / failure",
+    ),
+    t(
+        "--ss-info",
+        "#0d4b7a",
+        Some("#8fc9f0"),
+        "color",
+        "neutral information",
+    ),
+    t(
+        "--ss-ok-soft",
+        "#ddf2e5",
+        Some("#12291c"),
+        "color",
+        "status pill fill",
+    ),
+    t(
+        "--ss-warn-soft",
+        "#f8eec6",
+        Some("#2b2410"),
+        "color",
+        "status pill fill",
+    ),
+    t(
+        "--ss-bad-soft",
+        "#f9dede",
+        Some("#2e1414"),
+        "color",
+        "status pill fill",
+    ),
+    t(
+        "--ss-info-soft",
+        "#ddebf6",
+        Some("#12222e"),
+        "color",
+        "status pill fill",
+    ),
     // Space (4 px ladder)
-    t("--ss-space-1", "0.25rem", None, "space", "icon/table gutter"),
+    t(
+        "--ss-space-1",
+        "0.25rem",
+        None,
+        "space",
+        "icon/table gutter",
+    ),
     t("--ss-space-2", "0.5rem", None, "space", "control gap"),
     t("--ss-space-3", "0.75rem", None, "space", "panel inner gap"),
     t("--ss-space-4", "1rem", None, "space", "panel padding"),
-    t("--ss-space-5", "1.5rem", None, "space", "section separation"),
+    t(
+        "--ss-space-5",
+        "1.5rem",
+        None,
+        "space",
+        "section separation",
+    ),
     t("--ss-space-6", "2rem", None, "space", "page padding"),
     // Type scale
     t(
@@ -157,15 +247,45 @@ pub const TOKENS: &[Token] = &[
     t("--ss-radius-lg", "10px", None, "radius", "dialog"),
     t("--ss-radius-pill", "999px", None, "radius", "status pill"),
     // Focus ring
-    t("--ss-focus-width", "3px", None, "focus", "focus-visible outline width"),
+    t(
+        "--ss-focus-width",
+        "3px",
+        None,
+        "focus",
+        "focus-visible outline width",
+    ),
     t("--ss-focus-offset", "2px", None, "focus", "outline offset"),
-    t("--ss-focus-ring", "var(--ss-accent)", None, "focus", "outline color"),
+    t(
+        "--ss-focus-ring",
+        "var(--ss-accent)",
+        None,
+        "focus",
+        "outline color",
+    ),
     // Motion
     t("--ss-motion-fast", "90ms", None, "motion", "hover/press"),
-    t("--ss-motion-base", "160ms", None, "motion", "drawer/dialog/toast"),
-    t("--ss-ease", "cubic-bezier(.2,.7,.3,1)", None, "motion", "standard easing"),
+    t(
+        "--ss-motion-base",
+        "160ms",
+        None,
+        "motion",
+        "drawer/dialog/toast",
+    ),
+    t(
+        "--ss-ease",
+        "cubic-bezier(.2,.7,.3,1)",
+        None,
+        "motion",
+        "standard easing",
+    ),
     // Density
-    t("--ss-row-pad-y", "0.45rem", None, "density", "comfortable table row"),
+    t(
+        "--ss-row-pad-y",
+        "0.45rem",
+        None,
+        "density",
+        "comfortable table row",
+    ),
     t(
         "--ss-row-pad-y-compact",
         "0.2rem",
@@ -213,7 +333,13 @@ pub const COMPONENTS: &[Component] = &[
     Component {
         name: "Status pill",
         entry: "status_pill",
-        classes: &["ss-pill", "ss-pill--ok", "ss-pill--warn", "ss-pill--bad", "ss-pill--info"],
+        classes: &[
+            "ss-pill",
+            "ss-pill--ok",
+            "ss-pill--warn",
+            "ss-pill--bad",
+            "ss-pill--info",
+        ],
         purpose: "Health/shard/node state; the state name is the text, never a colour alone.",
     },
     Component {
@@ -376,8 +502,19 @@ pub fn style_guide_markdown() -> String {
     }
 
     out.push_str("\n## 2. Tokens\n\n");
-    for group in ["color", "space", "type", "elevation", "radius", "focus", "motion", "density"] {
-        out.push_str(&format!("### {group}\n\n| Token | Light | Dark | Usage |\n|---|---|---|---|\n"));
+    for group in [
+        "color",
+        "space",
+        "type",
+        "elevation",
+        "radius",
+        "focus",
+        "motion",
+        "density",
+    ] {
+        out.push_str(&format!(
+            "### {group}\n\n| Token | Light | Dark | Usage |\n|---|---|---|---|\n"
+        ));
         for token in TOKENS.iter().filter(|t| t.group == group) {
             out.push_str(&format!(
                 "| `{}` | `{}` | {} | {} |\n",
@@ -400,8 +537,11 @@ pub fn style_guide_markdown() -> String {
         let dark = pair_ratio(fg, bg, true);
         out.push_str(&format!(
             "| `{fg}` | `{bg}` | light {} / dark {} | {min} |\n",
-            light.map(|r| format!("{r:.2}:1")).unwrap_or_else(|| "n/a".into()),
-            dark.map(|r| format!("{r:.2}:1")).unwrap_or_else(|| "n/a".into()),
+            light
+                .map(|r| format!("{r:.2}:1"))
+                .unwrap_or_else(|| "n/a".into()),
+            dark.map(|r| format!("{r:.2}:1"))
+                .unwrap_or_else(|| "n/a".into()),
         ));
     }
 
@@ -478,7 +618,10 @@ pub fn shipped_assets() -> Vec<(&'static str, usize)> {
         ("keyed.js", include_str!("assets/keyed.js").len()),
         ("search-ui.js", include_str!("assets/search-ui.js").len()),
         ("search-ui.css", include_str!("assets/search-ui.css").len()),
-        ("cluster-map.js", include_str!("assets/cluster-map.js").len()),
+        (
+            "cluster-map.js",
+            include_str!("assets/cluster-map.js").len(),
+        ),
         ("console.js", include_str!("assets/console.js").len()),
     ]
 }
@@ -768,7 +911,11 @@ mod tests {
     fn token_names_are_unique_and_prefixed() {
         let mut seen = std::collections::BTreeSet::new();
         for token in TOKENS {
-            assert!(token.name.starts_with("--ss-"), "{} is not namespaced", token.name);
+            assert!(
+                token.name.starts_with("--ss-"),
+                "{} is not namespaced",
+                token.name
+            );
             assert!(seen.insert(token.name), "{} is declared twice", token.name);
             assert!(!token.usage.is_empty(), "{} has no usage note", token.name);
         }
@@ -783,7 +930,11 @@ mod tests {
             assert!(first.contains(token.name), "guide omits {}", token.name);
         }
         for component in COMPONENTS {
-            assert!(first.contains(component.name), "guide omits {}", component.name);
+            assert!(
+                first.contains(component.name),
+                "guide omits {}",
+                component.name
+            );
         }
     }
 

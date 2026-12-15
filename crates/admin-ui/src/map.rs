@@ -146,7 +146,8 @@ fn filter_namespace(mut view: ClusterMapView, ns: &str) -> ClusterMapView {
         .flat_map(|s| s.replicas.iter())
         .map(|r| r.node.clone())
         .collect();
-    view.nodes.retain(|n| host_nodes.contains(&n.name) || host_nodes.contains(&n.id));
+    view.nodes
+        .retain(|n| host_nodes.contains(&n.name) || host_nodes.contains(&n.id));
     view.migrations.retain(|_m| true); // migrations already scoped by caller data
     view.scope = MapScope::Namespace;
     view

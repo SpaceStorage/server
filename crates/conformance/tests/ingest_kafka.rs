@@ -34,14 +34,16 @@ async fn write_only_declare_refused() {
     assert_eq!(err.code(), "ingest_write_only");
 }
 
-#[test]
-fn durable_ack_then_offset_commit() {
+#[tokio::test]
+async fn durable_ack_then_offset_commit() {
     let broker = Arc::new(FakeKafkaBroker::new());
     let rt = Arc::new(IngestRuntime::new(true));
     let consumer = KafkaConsumer::new(
         decl(),
         Arc::clone(&broker),
-        Arc::new(|_| AppendAck { durable: true }),
+        Arc::new(|_| {
+            Box::pin(async { AppendAck { durable: true } }) as spacestorage_ingest::kafka::AppendFuture
+        }),
     )
     .with_runtime(rt);
     broker.produce(KafkaMessage {
@@ -52,14 +54,14 @@ fn durable_ack_then_offset_commit() {
         offset: 7,
         broker_ts: Some("t".into()),
     });
-    assert!(consumer.poll_one().unwrap());
+    assert!(consumer.poll_one_async().await.unwrap());
     assert_eq!(broker.committed_offset(0), Some(7));
     assert_eq!(consumer.stored.lock().len(), 1);
     assert_eq!(consumer.stored.lock()[0].message, "hello");
 }
 
-#[test]
-fn crash_after_ack_before_commit_allows_duplicates() {
+#[tokio::test]
+async fn crash_after_ack_before_commit_allows_duplicates() {
     let broker = Arc::new(FakeKafkaBroker::new());
     let seen = Arc::new(AtomicBool::new(false));
     let seen2 = Arc::clone(&seen);
@@ -68,7 +70,8 @@ fn crash_after_ack_before_commit_allows_duplicates() {
         Arc::clone(&broker),
         Arc::new(move |_| {
             seen2.store(true, Ordering::SeqCst);
-            AppendAck { durable: true }
+            Box::pin(async { AppendAck { durable: true } })
+                as spacestorage_ingest::kafka::AppendFuture
         }),
     );
     *consumer.skip_commit_once.lock() = true;
@@ -80,7 +83,7 @@ fn crash_after_ack_before_commit_allows_duplicates() {
         offset: 1,
         broker_ts: None,
     });
-    assert!(!consumer.poll_one().unwrap()); // durable stored, no commit
+    assert!(!consumer.poll_one_async().await.unwrap()); // durable stored, no commit
     assert!(seen.load(Ordering::SeqCst));
     assert!(broker.committed_offset(0).is_none());
     assert_eq!(consumer.stored.lock().len(), 1);
@@ -93,7 +96,7 @@ fn crash_after_ack_before_commit_allows_duplicates() {
         offset: 1,
         broker_ts: None,
     });
-    assert!(consumer.poll_one().unwrap());
+    assert!(consumer.poll_one_async().await.unwrap());
     assert_eq!(consumer.stored.lock().len(), 2); // duplicate ok
     assert_eq!(broker.committed_offset(0), Some(1));
 }

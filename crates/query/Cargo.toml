@@ -33,6 +33,7 @@ spacestorage-compat = { path = "../compat" }
 spacestorage-placement = { path = "../placement" }
 spacestorage-tenancy = { path = "../tenancy" }
 spacestorage-authz = { path = "../authz" }
+spacestorage-commit = { path = "../commit" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

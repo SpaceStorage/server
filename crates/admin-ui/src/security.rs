@@ -11,7 +11,7 @@
 //! handler's own refusal, which every panel prints verbatim.
 
 use crate::ui_components::{panel, skeleton};
-use maud::{html, Markup};
+use maud::{Markup, html};
 
 /// `/ui/security`.
 pub fn os_security_panel() -> Markup {

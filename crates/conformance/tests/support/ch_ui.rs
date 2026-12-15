@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -25,7 +25,7 @@ use spacestorage_authz::{LoginName, PrincipalRecord, PrincipalStore, SCRAM_ITERA
 use spacestorage_columnar::engine::{ColumnarEngine, ColumnarEngineConfig};
 use spacestorage_handler_clickhouse::ClickHouseAuth;
 use spacestorage_node::handler::clickhouse_ui::{
-    ch_ui_router, ChUiAuthenticator, ChUiConfig, ChUiService, ChUiState,
+    ChUiAuthenticator, ChUiConfig, ChUiService, ChUiState, ch_ui_router,
 };
 use spacestorage_query::capability::SharedColumnarOps;
 use spacestorage_tenancy::roles::ScopeKind;

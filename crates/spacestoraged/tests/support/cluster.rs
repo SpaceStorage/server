@@ -52,6 +52,7 @@ struct RunningNode {
     internode: SocketAddr,
     replication: SocketAddr,
     redis: SocketAddr,
+    postgresql: SocketAddr,
     data_dir: PathBuf,
     config_path: PathBuf,
     log_path: PathBuf,
@@ -127,7 +128,13 @@ impl Cluster {
 
     /// Start one node. Returns its index in this cluster.
     pub fn spawn(&mut self, plan: &NodePlan) -> usize {
-        let ports = [free_port(), free_port(), free_port(), free_port()];
+        let ports = [
+            free_port(),
+            free_port(),
+            free_port(),
+            free_port(),
+            free_port(),
+        ];
         let node_root = self.root.join(&plan.name);
         fs::create_dir_all(&node_root).expect("node root");
         let data_dir = node_root.join("data");
@@ -162,6 +169,7 @@ impl Cluster {
             internode: SocketAddr::from(([127, 0, 0, 1], ports[1])),
             replication: SocketAddr::from(([127, 0, 0, 1], ports[2])),
             redis: SocketAddr::from(([127, 0, 0, 1], ports[3])),
+            postgresql: SocketAddr::from(([127, 0, 0, 1], ports[4])),
             data_dir,
             config_path,
             log_path: PathBuf::new(),
@@ -205,8 +213,114 @@ impl Cluster {
         self.nodes[index].redis
     }
 
+    pub fn postgresql_addr(&self, index: usize) -> SocketAddr {
+        self.nodes[index].postgresql
+    }
+
     pub fn data_dir(&self, index: usize) -> &Path {
         &self.nodes[index].data_dir
+    }
+
+    /// `{data_dir}/raft/cluster/log.jsonl`, the persisted cluster Raft log.
+    pub fn raft_log_text(&self, index: usize) -> String {
+        let path = self.nodes[index]
+            .data_dir
+            .join("raft")
+            .join("cluster")
+            .join("log.jsonl");
+        fs::read_to_string(path).unwrap_or_default()
+    }
+
+    /// Seed the fast-start `definitions.jsonl` cache on one node. A line here
+    /// has no authority and must never create a container (`030` FR-012).
+    pub fn seed_cached_definition(&self, index: usize, namespace: &str, name: &str) {
+        let id = spacestorage_types::container_id_for(namespace, name);
+        let line = serde_json::json!({
+            "id": id.to_string(),
+            "namespace": namespace,
+            "name": name,
+            "model": "kv_store",
+            "mode": "persistent",
+            "type_name": "kv_store",
+            "schema": null,
+            "multi_active": false,
+            "encryption": null,
+            "key_ref": null,
+            "quorum_domain": "lab",
+            "definition": {
+                "type_name": "kv_store",
+                "mode": "Persistent",
+                "multi_active": false,
+                "schema": null,
+            },
+        });
+        let dir = self.nodes[index].data_dir.join("catalog");
+        fs::create_dir_all(&dir).expect("create catalog dir");
+        fs::write(dir.join("definitions.jsonl"), format!("{line}\n"))
+            .expect("write definitions.jsonl cache");
+    }
+
+    /// Create a committed container through the console endpoint on node 0,
+    /// then wait until each listed node projects the committed definition.
+    pub fn create_committed_container(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        type_name: &str,
+        sync_nodes: &[usize],
+    ) {
+        self.create_committed_container_with_mode(namespace, name, type_name, None, sync_nodes);
+    }
+
+    /// Create a committed container with an explicit storage mode (`memory`,
+    /// `persistent`, `hybrid`), then wait for projection on each listed node.
+    pub fn create_committed_container_with_mode(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        type_name: &str,
+        mode: Option<&str>,
+        sync_nodes: &[usize],
+    ) {
+        let admin = self.admin(0);
+        admin.console_create_with_mode(namespace, name, type_name, mode);
+        for &index in sync_nodes {
+            self.wait_container_described(index, namespace, name);
+        }
+    }
+
+    /// Poll one node's `namespace_describe` until the committed container is
+    /// projected into that node's local catalog.
+    pub fn wait_container_described(
+        &self,
+        index: usize,
+        namespace: &str,
+        container: &str,
+    ) -> Value {
+        let deadline = Instant::now() + ADMIN_TIMEOUT;
+        let mut last = String::new();
+        loop {
+            match self.admin(index).try_namespace_describe(namespace) {
+                Ok(body) => {
+                    let described = body["containers"].as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row["name"].as_str() == Some(container))
+                    });
+                    if described {
+                        return body;
+                    }
+                    last = format!("container {container} absent from {body}");
+                }
+                Err(error) => last = error,
+            }
+            if Instant::now() > deadline {
+                self.panic_with_logs(&format!(
+                    "{} never described committed container {namespace}/{container}: {last}",
+                    self.name(index)
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// `{data_dir}/raft/cluster/openraft/openraft_log.json`, the file
@@ -265,7 +379,9 @@ impl Cluster {
             .child
             .as_mut()
             .unwrap_or_else(|| panic!("{name} is not running"));
-        child.kill().unwrap_or_else(|error| panic!("sigkill {name}: {error}"));
+        child
+            .kill()
+            .unwrap_or_else(|error| panic!("sigkill {name}: {error}"));
         let status = child
             .wait()
             .unwrap_or_else(|error| panic!("wait {name}: {error}"));
@@ -343,9 +459,12 @@ impl Admin {
         let raw = serde_json::to_vec(body).expect("admin op json");
         let reply = self.post("/v1/admin", &raw, ADMIN_TIMEOUT);
         assert_eq!(
-            reply.status, 200,
+            reply.status,
+            200,
             "POST /v1/admin {} → {} {}",
-            body, reply.status, reply.text()
+            body,
+            reply.status,
+            reply.text()
         );
         reply.json()
     }
@@ -416,7 +535,11 @@ impl Admin {
             .as_array()
             .unwrap_or(&Vec::new())
             .iter()
-            .filter_map(|row| row.get("name").and_then(|name| name.as_str()).map(str::to_string))
+            .filter_map(|row| {
+                row.get("name")
+                    .and_then(|name| name.as_str())
+                    .map(str::to_string)
+            })
             .collect())
     }
 
@@ -536,7 +659,11 @@ impl Admin {
         Ok(reply.json())
     }
 
-    pub fn replica_rebalance_cancel(&self, namespace: &str, container: &str) -> Result<Value, String> {
+    pub fn replica_rebalance_cancel(
+        &self,
+        namespace: &str,
+        container: &str,
+    ) -> Result<Value, String> {
         let reply = self.try_op(&serde_json::json!({
             "op": "replica_rebalance_cancel",
             "namespace": namespace,
@@ -568,9 +695,8 @@ impl Admin {
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
              Authorization: Bearer {bearer}\r\nConnection: close\r\n\r\n"
         );
-        send(self.addr, &head, b"", ADMIN_TIMEOUT).unwrap_or_else(|error| {
-            panic!("GET {path} to {} failed: {error}", self.addr)
-        })
+        send(self.addr, &head, b"", ADMIN_TIMEOUT)
+            .unwrap_or_else(|error| panic!("GET {path} to {} failed: {error}", self.addr))
     }
 
     pub fn post_with_bearer(&self, path: &str, bearer: &str, body: &[u8]) -> Reply {
@@ -581,9 +707,8 @@ impl Admin {
              Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        send(self.addr, &head, body, ADMIN_TIMEOUT).unwrap_or_else(|error| {
-            panic!("POST {path} to {} failed: {error}", self.addr)
-        })
+        send(self.addr, &head, body, ADMIN_TIMEOUT)
+            .unwrap_or_else(|error| panic!("POST {path} to {} failed: {error}", self.addr))
     }
 
     pub fn l0_create(&self, namespace: &str, name: &str, type_name: &str) -> Value {
@@ -601,6 +726,78 @@ impl Admin {
             reply.text()
         );
         reply.json()
+    }
+
+    /// `POST /v1/console/containers` without asserting success.
+    pub fn try_console_create(
+        &self,
+        namespace: &str,
+        name: &str,
+        type_name: &str,
+    ) -> Result<Reply, String> {
+        self.try_console_create_with_mode(namespace, name, type_name, None)
+    }
+
+    /// `POST /v1/console/containers` with an explicit storage mode.
+    pub fn try_console_create_with_mode(
+        &self,
+        namespace: &str,
+        name: &str,
+        type_name: &str,
+        mode: Option<&str>,
+    ) -> Result<Reply, String> {
+        let mut body = serde_json::json!({
+            "namespace": namespace,
+            "name": name,
+            "type": type_name,
+        });
+        if let Some(mode) = mode {
+            body["mode"] = serde_json::Value::String(mode.to_string());
+        }
+        let raw = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
+        self.try_post("/v1/console/containers", &raw, ADMIN_TIMEOUT)
+    }
+
+    /// Create a container through the console endpoint (`030` committed path).
+    pub fn console_create(&self, namespace: &str, name: &str, type_name: &str) -> Value {
+        self.console_create_with_mode(namespace, name, type_name, None)
+    }
+
+    /// Create a container with an explicit storage mode (`memory`/`persistent`/`hybrid`).
+    pub fn console_create_with_mode(
+        &self,
+        namespace: &str,
+        name: &str,
+        type_name: &str,
+        mode: Option<&str>,
+    ) -> Value {
+        let reply = self
+            .try_console_create_with_mode(namespace, name, type_name, mode)
+            .unwrap_or_else(|error| panic!("console create failed: {error}"));
+        assert_eq!(
+            reply.status,
+            201,
+            "POST /v1/console/containers {namespace}/{name} → {} {}",
+            reply.status,
+            reply.text()
+        );
+        reply.json()
+    }
+
+    pub fn try_namespace_describe(&self, name: &str) -> Result<Value, String> {
+        let reply = self.try_op(&serde_json::json!({
+            "op": "namespace_describe",
+            "name": name,
+        }))?;
+        if reply.status != 200 {
+            return Err(format!("{} {}", reply.status, reply.text()));
+        }
+        Ok(reply.json())
+    }
+
+    pub fn namespace_describe(&self, name: &str) -> Value {
+        self.try_namespace_describe(name)
+            .unwrap_or_else(|error| panic!("namespace_describe failed: {error}"))
     }
 
     pub fn l0_get(&self, namespace: &str, name: &str) -> Result<Value, String> {
@@ -645,10 +842,54 @@ impl Admin {
             self.bearer,
             body.len()
         );
-        send(self.addr, &head, body, timeout).map_err(|error| {
-            format!("POST {path} to {} failed: {error}", self.addr)
-        })
+        send(self.addr, &head, body, timeout)
+            .map_err(|error| format!("POST {path} to {} failed: {error}", self.addr))
     }
+}
+
+/// Two joined members in one quorum domain, both `Ready`, with A as the sole
+/// control-plane voter. `initial_replica_list` cannot choose RF 1 or RF 3 from
+/// two eligible durable members, so a container create is refused by name as
+/// `PlacementUnsatisfiable` without appending anything (`030` T032/T045).
+pub fn boot_two_eligible(root: &Path, prefix: &str) -> (Cluster, [String; 2]) {
+    let mut cluster = Cluster::create(root);
+    let a_name = format!("{prefix}-a");
+    let b_name = format!("{prefix}-b");
+    let a = cluster.spawn(&NodePlan {
+        name: a_name.clone(),
+        az: "a".into(),
+        bootstrap: true,
+        seed: None,
+        join_token: None,
+    });
+    cluster.wait_ready(a);
+    let admin_a = cluster.admin(a);
+    let b = cluster.spawn(&NodePlan {
+        name: b_name.clone(),
+        az: "b".into(),
+        bootstrap: false,
+        seed: Some(a_name.clone()),
+        join_token: Some(admin_a.mint_join_token(&b_name)),
+    });
+    cluster.wait_ready(b);
+    let members = roster_members(&admin_a.membership());
+    let id = |name: &str| -> String {
+        members
+            .iter()
+            .find(|(node_name, _, _)| node_name == name)
+            .map(|(_, id, _)| id.clone())
+            .unwrap_or_else(|| panic!("{name} missing from {members:?}"))
+    };
+    let id_a = id(&a_name);
+    let id_b = id(&b_name);
+    admin_a.admit_member(
+        &id_b,
+        &b_name,
+        &cluster.internode_address(b),
+        &cluster.replication_address(b),
+        "lab",
+    );
+    (cluster, [id_a, id_b])
 }
 
 /// Members of the membership roster as `(node_name, node_id, status)`.
@@ -675,7 +916,7 @@ fn config_text(
     join_secret: &Path,
     master_key: &Path,
     join_token: &Path,
-    ports: &[u16; 4],
+    ports: &[u16; 5],
     seed: Option<(&str, u16)>,
 ) -> String {
     let cluster = if plan.bootstrap {
@@ -713,7 +954,7 @@ fn config_text(
          \n\
          keys {{\n  master_key_file {master};\n  create_master_if_absent on;\n}}\n\
          \n\
-         query_defaults {{\n  write_quorum ONE;\n  read_quorum ONE;\n}}\n\
+         query_defaults {{\n  write_quorum TWO;\n  read_quorum ONE;\n}}\n\
          \n\
          entrypoint admin-http {{\n  address 127.0.0.1;\n  port {admin};\n  handler admin-http;\n  plaintext;\n}}\n\
          \n\
@@ -722,6 +963,8 @@ fn config_text(
          entrypoint replication {{\n  address 127.0.0.1;\n  port {replication};\n  handler replication;\n  plaintext;\n}}\n\
          \n\
          entrypoint redis {{\n  address 127.0.0.1;\n  port {redis};\n  handler redis;\n  plaintext;\n}}\n\
+         \n\
+         entrypoint postgresql {{\n  address 127.0.0.1;\n  port {postgresql};\n  handler postgresql;\n  plaintext;\n}}\n\
          \n\
          storage {{\n  data_dir {data};\n  sync fdatasync;\n}}\n",
         name = plan.name,
@@ -732,6 +975,7 @@ fn config_text(
         internode = ports[1],
         replication = ports[2],
         redis = ports[3],
+        postgresql = ports[4],
         data = data_dir.display(),
     )
 }
@@ -788,7 +1032,10 @@ fn read_reply(stream: &mut TcpStream) -> std::io::Result<Reply> {
     parse_reply(&raw, true).ok_or_else(|| {
         std::io::Error::new(
             ErrorKind::InvalidData,
-            format!("no complete HTTP reply in {:?}", String::from_utf8_lossy(&raw)),
+            format!(
+                "no complete HTTP reply in {:?}",
+                String::from_utf8_lossy(&raw)
+            ),
         )
     })
 }

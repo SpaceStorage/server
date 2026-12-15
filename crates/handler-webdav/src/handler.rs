@@ -7,6 +7,7 @@ use std::io;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use spacestorage_commit::CommitService;
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{ProtocolFamily, default_timeout, peek_signature};
 use spacestorage_query::SharedTimeseriesOps;
@@ -16,7 +17,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthError, WebDavCredentialStore, authenticate, new_nonce, unauthorized_http};
-use crate::dispatch::{SessionState, WebDavBody, WebDavReply, WebDavRequest, dispatch};
+use crate::dispatch::{
+    SessionState, WebDavBody, WebDavReply, WebDavRequest, dispatch_async, ensure_container_async,
+};
 use crate::router::Route;
 use crate::stream::{CHUNK_WINDOW, PutStream, StagedPut};
 use spacestorage_handler_s3::object_layer;
@@ -81,6 +84,8 @@ pub struct WebDavHandler {
     /// `021` T180: the one shared time-series handle every dialect addresses.
     /// `None` keeps the seam unwired (an honest refusal, never a silent success).
     pub timeseries: Option<SharedTimeseriesOps>,
+    /// `030` T042: wired commit service for committed container creation.
+    pub commit: Option<Arc<dyn CommitService>>,
 }
 
 impl WebDavHandler {
@@ -102,7 +107,13 @@ impl WebDavHandler {
             credentials: WebDavCredentialStore::with_demo_default(),
             vector: None,
             timeseries: None,
+            commit: None,
         }
+    }
+
+    pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 
     /// `021` T180: wire the one shared time-series engine handle (`FR-116`).
@@ -167,6 +178,7 @@ impl WebDavHandler {
         session.tenancy = self.tenancy.clone();
         session.protocol = self.protocol.clone();
         session.vector = self.vector.clone();
+        session.s3.commit = self.commit.clone();
         let realm = self.protocol.realm.clone();
         let mut digest_nonce = new_nonce();
         // Last accepted Digest `nc` on this connection (monotonic; T045).
@@ -634,6 +646,9 @@ async fn handle_request<R: AsyncRead + Unpin>(
         match Route::parse(&head.target) {
             Ok(route) if route.key.is_some() => {
                 let container = route.container.clone().unwrap();
+                if let Err(reply) = ensure_container_async(session, &container).await {
+                    return Ok(reply);
+                }
                 let mut ps = PutStream::new();
                 stream_body_into(conn, head, session, &container, &mut ps).await?;
                 let staged = ps.finish(&mut session.s3, &container).map_err(s3_to_io)?;
@@ -645,7 +660,7 @@ async fn handle_request<R: AsyncRead + Unpin>(
                             headers: &head.headers,
                             body: WebDavBody::Buffered(&buf),
                         };
-                        dispatch(session, &req)
+                        dispatch_async(session, &req).await
                     }
                     StagedPut::Staged {
                         staging,
@@ -662,7 +677,7 @@ async fn handle_request<R: AsyncRead + Unpin>(
                                 chunks,
                             },
                         };
-                        dispatch(session, &req)
+                        dispatch_async(session, &req).await
                     }
                 };
                 return Ok(reply);
@@ -679,7 +694,7 @@ async fn handle_request<R: AsyncRead + Unpin>(
             headers: &head.headers,
             body: WebDavBody::Buffered(&body),
         };
-        return Ok(dispatch(session, &req));
+        return Ok(dispatch_async(session, &req).await);
     }
 
     let req = WebDavRequest {
@@ -688,7 +703,8 @@ async fn handle_request<R: AsyncRead + Unpin>(
         headers: &head.headers,
         body: WebDavBody::Buffered(&[]),
     };
-    Ok(dispatch(session, &req))
+    let reply = dispatch_async(session, &req).await;
+    Ok(reply)
 }
 
 /// Feed the request body into the staged PUT sink window by window (no
