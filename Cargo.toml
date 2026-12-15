@@ -71,7 +71,7 @@ default-members = [
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.98"
-version = "0.1.0" # x-release-please-version
+version = "0.2.0" # x-release-please-version
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
