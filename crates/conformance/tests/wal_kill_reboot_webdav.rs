@@ -2,8 +2,8 @@
 
 mod support;
 
-use spacestorage_handler_webdav::{SessionState, WebDavBody, WebDavRequest, dispatch};
-use std::sync::Arc;
+use spacestorage_handler_webdav::{WebDavBody, WebDavRequest, dispatch_async};
+use support::lab_session::webdav_session;
 use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
@@ -30,20 +30,20 @@ async fn wal_kill_reboot_reread_webdav_content() {
     let payload = b"wal-webdav-payload";
 
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = webdav_session(&lab);
         assert_eq!(
-            dispatch(&mut s, &req("PUT", "/walcol/f1", &headers, payload)).status,
+            dispatch_async(&mut s, &req("PUT", "/walcol/f1", &headers, payload)).await.status,
             201
         );
-        let get = dispatch(&mut s, &req("GET", "/walcol/f1", &headers, b""));
+        let get = dispatch_async(&mut s, &req("GET", "/walcol/f1", &headers, b"")).await;
         assert_eq!(get.status, 200);
         assert_eq!(get.body, payload);
     }
 
     let lab = reboot_with_storage(lab).await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
-        let get = dispatch(&mut s, &req("GET", "/walcol/f1", &headers, b""));
+        let mut s = webdav_session(&lab);
+        let get = dispatch_async(&mut s, &req("GET", "/walcol/f1", &headers, b"")).await;
         assert_eq!(get.status, 200, "WebDAV GET must survive kill→reboot");
         assert_eq!(get.body, payload);
     }

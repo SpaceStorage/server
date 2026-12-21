@@ -132,6 +132,7 @@ impl AdminService {
                 internodes_address,
                 replication_address,
                 quorum_domain,
+                labels,
             } => {
                 controlplane_admit_member(
                     node,
@@ -140,6 +141,7 @@ impl AdminService {
                     internodes_address,
                     replication_address,
                     quorum_domain,
+                    labels,
                 )
                 .await
             }
@@ -575,9 +577,10 @@ async fn controlplane_admit_member(
     internodes_address: String,
     replication_address: String,
     quorum_domain: String,
+    extra_labels: std::collections::BTreeMap<String, String>,
 ) -> Result<serde_json::Value, ErrorBody> {
     let cp = require_cp(node).await?;
-    let mut labels = std::collections::BTreeMap::new();
+    let mut labels = extra_labels;
     if !internodes_address.is_empty() {
         labels.insert("internodes_address".into(), internodes_address);
     }

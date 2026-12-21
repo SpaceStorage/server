@@ -255,6 +255,21 @@ impl VectorEngine {
         Ok(engine)
     }
 
+    /// Blocking form of [`Self::open_persistent`] for daemon startup, where the
+    /// caller is already off the request path (constitution II).
+    pub fn open_persistent_now(
+        dir: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, VectorError> {
+        let dir = dir.into();
+        let (store, records) = PersistentStore::open(&dir)?;
+        let mut engine = Self::new();
+        let store = Arc::new(store);
+        engine.store = Some(Arc::clone(&store));
+        engine.replay_records(&records)?;
+        engine.restore_on_disk_indexes(&store);
+        Ok(engine)
+    }
+
     /// Whether this engine is backed by a durable store (FR-120).
     pub fn is_persistent(&self) -> bool {
         self.store.is_some()
@@ -457,18 +472,29 @@ impl VectorEngine {
     }
 
     /// Buffer a WAL record when the engine is persistent; a no-op otherwise.
-    fn persist_op(&self, op: &WalOp) {
+    fn persist_op(&self, op: &WalOp) -> Result<(), VectorError> {
         if let Some(store) = &self.store {
-            let _ = store.log(op);
+            store.log(op)?;
         }
+        Ok(())
     }
 
     /// Log a content (point/vector) mutation only when the collection's tier
     /// makes content durable (FR-123).
-    fn persist_content(&self, tier: StorageTier, op: &WalOp) {
+    fn persist_content(&self, tier: StorageTier, op: &WalOp) -> Result<(), VectorError> {
         if tier.is_durable() {
-            self.persist_op(op);
+            self.persist_op(op)?;
         }
+        Ok(())
+    }
+
+    /// Fsync the vector WAL on the blocking pool. A protocol write that logged
+    /// a durable mutation must call this before it returns success (FR-120).
+    fn flush_wal(&self) -> Result<(), VectorError> {
+        let Some(store) = self.store.clone() else {
+            return Ok(());
+        };
+        spacestorage_storage::run_blocking(move || store.sync().map(|_| ()))
     }
 
     /// A fresh engine acknowledging through an explicit `013` durability sink
@@ -510,8 +536,8 @@ impl VectorEngine {
             name: key.1,
             tier: tier.as_str().to_string(),
             definition,
-        });
-        Ok(())
+        })?;
+        self.flush_wal()
     }
 
     /// Describe a collection, or `None` when it does not exist (FR-006/FR-090).
@@ -546,7 +572,8 @@ impl VectorEngine {
                 collection: key_target.1,
                 key: key.to_string(),
                 value: value.clone(),
-            });
+            })?;
+            self.flush_wal()?;
         }
         result
     }
@@ -603,7 +630,10 @@ impl VectorEngine {
         coll.note_write_batch(written_ids.len());
         drop(st);
         for op in &log_ops {
-            self.persist_content(tier, op);
+            self.persist_content(tier, op)?;
+        }
+        if tier.is_durable() {
+            self.flush_wal()?;
         }
         Ok(())
     }
@@ -669,7 +699,10 @@ impl VectorEngine {
         coll.note_write_batch(written_ids.len());
         drop(st);
         for op in &log_ops {
-            self.persist_content(tier, op);
+            self.persist_content(tier, op)?;
+        }
+        if tier.is_durable() && !log_ops.is_empty() {
+            self.flush_wal()?;
         }
         Ok(outcome)
     }
@@ -699,7 +732,8 @@ impl VectorEngine {
                 field: field.to_string(),
                 kind: kind.as_str().to_string(),
                 created_at,
-            });
+            })?;
+            self.flush_wal()?;
         }
         result
     }
@@ -733,7 +767,10 @@ impl VectorEngine {
                     id: id.to_string(),
                     payload_op: op_json,
                 },
-            );
+            )?;
+            if tier.is_durable() {
+                self.flush_wal()?;
+            }
         }
         result
     }
@@ -762,7 +799,10 @@ impl VectorEngine {
                     collection: key.1,
                     id: id.to_string(),
                 },
-            );
+            )?;
+            if tier.is_durable() {
+                self.flush_wal()?;
+            }
         }
         Ok(removed)
     }
@@ -803,7 +843,10 @@ impl VectorEngine {
         }
         drop(st);
         for op in &log_ops {
-            self.persist_content(tier, op);
+            self.persist_content(tier, op)?;
+        }
+        if tier.is_durable() && !log_ops.is_empty() {
+            self.flush_wal()?;
         }
         Ok(outcome)
     }
@@ -840,7 +883,10 @@ impl VectorEngine {
                     vector_name: vector_name.to_string(),
                     vector: vector_for_log,
                 },
-            );
+            )?;
+            if tier.is_durable() {
+                self.flush_wal()?;
+            }
         }
         result
     }
@@ -869,7 +915,10 @@ impl VectorEngine {
                     collection: key.1.clone(),
                     id: id.clone(),
                 },
-            );
+            )?;
+        }
+        if tier.is_durable() && !removed.is_empty() {
+            self.flush_wal()?;
         }
         Ok(removed)
     }
@@ -899,7 +948,10 @@ impl VectorEngine {
                     collection: key.1.clone(),
                     id: id.clone(),
                 },
-            );
+            )?;
+        }
+        if tier.is_durable() && !removed.is_empty() {
+            self.flush_wal()?;
         }
         Ok(removed)
     }
@@ -954,7 +1006,7 @@ impl VectorEngine {
         }
         drop(st);
         for op in &log_ops {
-            self.persist_content(tier, op);
+            self.persist_content(tier, op)?;
         }
         Ok(outcome)
     }
@@ -1003,7 +1055,7 @@ impl VectorEngine {
             coll.note_write_batch(acks.len());
         }
         for op in &log_ops {
-            self.persist_content(tier, op);
+            self.persist_content(tier, op)?;
         }
         self.confirm_ordering(&mut acks, ordering).await?;
         Ok(acks)
@@ -1041,7 +1093,7 @@ impl VectorEngine {
                 vector_name: vector_name.to_string(),
                 vector: vector_for_log,
             },
-        );
+        )?;
         let mut ack = write_ack(id, version, ordering);
         self.confirm_ordering(std::slice::from_mut(&mut ack), ordering)
             .await?;
@@ -1079,7 +1131,7 @@ impl VectorEngine {
                 id: id.to_string(),
                 payload_op: op_json,
             },
-        );
+        )?;
         let mut ack = write_ack(id, version, ordering);
         self.confirm_ordering(std::slice::from_mut(&mut ack), ordering)
             .await?;
@@ -1121,7 +1173,7 @@ impl VectorEngine {
                     collection: key.1.clone(),
                     id: id.to_string(),
                 },
-            );
+            )?;
         }
         let mut ack = write_ack(id, version, ordering);
         ack.notes.push(
@@ -1190,18 +1242,16 @@ impl VectorEngine {
             *thread.lock() = Some(std::thread::current().id());
             match store {
                 // A persistent engine meets `medium`/`strong` by fsyncing the
-                // vector WAL on the blocking pool (FR-120/FR-102).
-                Some(store) => match store.sync() {
-                    Ok(_) => AckKind::Durable,
-                    Err(_) => sink.confirm(ordering),
-                },
-                None => sink.confirm(ordering),
+                // vector WAL on the blocking pool (FR-120/FR-102). A failed
+                // fsync is a failed write, not a memory ack.
+                Some(store) => store.sync().map(|_| AckKind::Durable),
+                None => Ok(sink.confirm(ordering)),
             }
         })
         .await
         .map_err(|e| VectorError::Internal {
             detail: format!("durability task failed: {e}"),
-        })?;
+        })??;
         for a in acks.iter_mut() {
             a.ack = ack;
             a.durability_waited = true;
@@ -1435,8 +1485,8 @@ impl VectorEngine {
             namespace: namespace.to_string(),
             alias: alias.to_string(),
             collection: collection.to_string(),
-        });
-        Ok(())
+        })?;
+        self.flush_wal()
     }
 
     /// Atomically repoint an existing alias to another collection (FR-092/US3.3).
@@ -1458,8 +1508,8 @@ impl VectorEngine {
             namespace: namespace.to_string(),
             alias: alias.to_string(),
             collection: collection.to_string(),
-        });
-        Ok(())
+        })?;
+        self.flush_wal()
     }
 
     /// Remove an alias binding (FR-092).
@@ -1468,7 +1518,8 @@ impl VectorEngine {
             self.persist_op(&WalOp::AliasRemove {
                 namespace: namespace.to_string(),
                 alias: alias.to_string(),
-            });
+            })?;
+            self.flush_wal()?;
             Ok(())
         } else {
             Err(VectorError::InvalidParameter {
@@ -1515,7 +1566,8 @@ impl VectorEngine {
             self.persist_op(&WalOp::DropCollection {
                 namespace: namespace.to_string(),
                 collection: name.to_string(),
-            });
+            })?;
+            self.flush_wal()?;
             Ok(())
         } else {
             Err(collection_not_found(namespace, name))
@@ -2738,6 +2790,7 @@ impl spacestorage_query::capability::VectorCapability for VectorEngine {
                 columns: vec!["id".to_string(), "score".to_string()],
                 rows,
                 blob,
+                ..Default::default()
             });
         }
 
@@ -2817,6 +2870,7 @@ impl spacestorage_query::capability::VectorCapability for VectorEngine {
                         serde_json::to_vec(&serde_json::json!({ "points": points.iter().map(point_payload_json).collect::<Vec<_>>() }))
                             .unwrap_or_default(),
                     ),
+                    ..Default::default()
                 })
             }
             "vector_delete" | "vector_del" => {
@@ -2865,6 +2919,7 @@ impl spacestorage_query::capability::VectorCapability for VectorEngine {
                         serde_json::to_vec(&serde_json::json!({ "points": points.iter().map(point_payload_json).collect::<Vec<_>>() }))
                             .unwrap_or_default(),
                     ),
+                    ..Default::default()
                 })
             }
             "vector_count" => {
@@ -3053,6 +3108,7 @@ fn canonical_op_result(
         columns: columns.into_iter().map(str::to_string).collect(),
         rows: Vec::new(),
         blob,
+        ..Default::default()
     }
 }
 
@@ -3073,6 +3129,7 @@ fn json_op_result(
         columns,
         rows: vec![values],
         blob: serde_json::to_vec(&body).ok(),
+        ..Default::default()
     }
 }
 

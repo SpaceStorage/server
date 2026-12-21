@@ -17,10 +17,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{CredentialStore, check_session_token};
 use crate::dispatch::{
-    ObjectReply, S3Reply, SessionState, abort_staged_chunks, append_upload_part_window,
-    apply_query_headers, commit_staged_object, copy_object, dispatch, dispatch_async,
-    finish_upload_part, open_upload_part, put_object_with_meta, stage_object_chunk,
-    upload_part_bytes,
+    ObjectReply, S3Reply, SessionState, abort_staged_chunks_async, append_upload_part_window_async,
+    apply_query_headers, commit_staged_object_async, copy_object_async, dispatch,
+    dispatch_async, finish_upload_part_async, open_upload_part_async, put_object_with_meta_async,
+    stage_object_chunk_async, upload_part_bytes_async,
 };
 use crate::meta::ObjectMeta;
 use crate::router::{route_http, route_subresource};
@@ -664,14 +664,14 @@ fn is_upload_part(req: &ParsedHttpRequest) -> bool {
     query.contains_key("uploadId") && query.contains_key("partNumber")
 }
 
-fn reject_if_none_match_star(
-    session: &SessionState,
+async fn reject_if_none_match_star(
+    session: &mut SessionState,
     bucket: &str,
     key: &str,
     headers: &[(String, String)],
 ) -> Result<(), S3Reply> {
     if header_lookup(headers, "if-none-match").is_some_and(|m| m.trim() == "*") {
-        match session.object_key_exists(bucket, key) {
+        match session.object_key_exists_async(bucket, key).await {
             Ok(true) => {
                 return Err(S3Reply::Error {
                     code: "PreconditionFailed".into(),
@@ -909,117 +909,156 @@ fn split_bucket_key(path: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-async fn pump_request_body<S, F>(
-    stream: &mut S,
-    buf: &mut BytesMut,
-    req: &ParsedHttpRequest,
-    credentials: &CredentialStore,
-    mut on_piece: F,
-) -> Result<(), S3Reply>
-where
-    S: AsyncRead + Unpin,
-    F: FnMut(Vec<u8>) -> Result<(), S3Reply>,
-{
-    use md5::Digest as _;
-    let payload_mode = header_lookup(&req.headers, "x-amz-content-sha256").unwrap_or("");
-    let aws_framed = is_aws_streaming_payload(payload_mode);
-    let mut chunk_sig = if payload_mode == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
-        match prepare_chunk_signer(req, credentials) {
-            Ok(sig) => Some(sig),
-            Err(reply) => return Err(reply),
-        }
-    } else {
-        None
-    };
+struct BodyPump {
+    aws_framed: bool,
+    chunked: bool,
+    chunk_sig: Option<ChunkSigner>,
+    remain: usize,
+    left_plain: usize,
+    aws_left: usize,
+    aws_hasher: Option<sha2::Sha256>,
+    aws_sig: String,
+    chunk_left: usize,
+    done: bool,
+}
 
-    if aws_framed {
-        let mut remain = req.content_length;
-        loop {
-            let line = read_crlf_line_limited(stream, buf, &mut remain).await?;
-            let (size_hex, sig) = parse_aws_chunk_header(&line);
-            let size = usize::from_str_radix(size_hex, 16).map_err(|e| S3Reply::Error {
-                code: "InvalidArgument".into(),
-                message: e.to_string(),
-            })?;
-            if size == 0 {
-                if let Some(signer) = chunk_sig.as_mut() {
-                    verify_chunk_sig(signer, &sig, crate::sigv4::sha256_hex_bytes(b""))?;
-                }
-                while remain > 0 {
-                    let trailer = read_crlf_line_limited(stream, buf, &mut remain).await?;
-                    if trailer.is_empty() {
-                        break;
+impl BodyPump {
+    fn start(req: &ParsedHttpRequest, credentials: &CredentialStore) -> Result<Self, S3Reply> {
+        let payload_mode = header_lookup(&req.headers, "x-amz-content-sha256").unwrap_or("");
+        let aws_framed = is_aws_streaming_payload(payload_mode);
+        let chunk_sig = if payload_mode == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
+            Some(prepare_chunk_signer(req, credentials)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            aws_framed,
+            chunked: req.chunked,
+            chunk_sig,
+            remain: req.content_length,
+            left_plain: req.content_length,
+            aws_left: 0,
+            aws_hasher: None,
+            aws_sig: String::new(),
+            chunk_left: 0,
+            done: false,
+        })
+    }
+
+    async fn next_piece<S: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+        buf: &mut BytesMut,
+    ) -> Result<Option<Vec<u8>>, S3Reply> {
+        use md5::Digest as _;
+        if self.done {
+            return Ok(None);
+        }
+        if self.aws_framed {
+            loop {
+                if self.aws_left > 0 {
+                    let n = self.aws_left.min(crate::stream::CHUNK_WINDOW);
+                    let mut piece = vec![0u8; n];
+                    read_exact_limited(stream, buf, &mut piece, &mut self.remain).await?;
+                    if let Some(hasher) = self.aws_hasher.as_mut() {
+                        sha2::Digest::update(hasher, &piece);
                     }
+                    self.aws_left -= n;
+                    if self.aws_left == 0 {
+                        let mut crlf = [0u8; 2];
+                        read_exact_limited(stream, buf, &mut crlf, &mut self.remain).await?;
+                        if &crlf != b"\r\n" {
+                            return Err(S3Reply::Error {
+                                code: "InvalidArgument".into(),
+                                message: "missing chunk crlf".into(),
+                            });
+                        }
+                        if let Some(signer) = self.chunk_sig.as_mut() {
+                            let hasher = self.aws_hasher.take().unwrap_or_else(sha2::Sha256::new);
+                            verify_chunk_sig(
+                                signer,
+                                &self.aws_sig,
+                                hex::encode(sha2::Digest::finalize(hasher)),
+                            )?;
+                        }
+                    }
+                    return Ok(Some(piece));
                 }
-                break;
-            }
-            let mut left = size;
-            let mut hasher = sha2::Sha256::new();
-            while left > 0 {
-                let n = left.min(crate::stream::CHUNK_WINDOW);
-                let mut piece = vec![0u8; n];
-                read_exact_limited(stream, buf, &mut piece, &mut remain).await?;
-                sha2::Digest::update(&mut hasher, &piece);
-                on_piece(piece)?;
-                left -= n;
-            }
-            let mut crlf = [0u8; 2];
-            read_exact_limited(stream, buf, &mut crlf, &mut remain).await?;
-            if &crlf != b"\r\n" {
-                return Err(S3Reply::Error {
+                let line = read_crlf_line_limited(stream, buf, &mut self.remain).await?;
+                let (size_hex, sig) = parse_aws_chunk_header(&line);
+                let size = usize::from_str_radix(size_hex, 16).map_err(|e| S3Reply::Error {
                     code: "InvalidArgument".into(),
-                    message: "missing chunk crlf".into(),
-                });
-            }
-            if let Some(signer) = chunk_sig.as_mut() {
-                verify_chunk_sig(signer, &sig, hex::encode(sha2::Digest::finalize(hasher)))?;
-            }
-        }
-    } else if req.chunked {
-        loop {
-            let line = read_crlf_line(stream, buf).await.map_err(io_to_s3)?;
-            let size_hex = line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_hex, 16).map_err(|e| S3Reply::Error {
-                code: "InvalidArgument".into(),
-                message: e.to_string(),
-            })?;
-            if size == 0 {
-                loop {
-                    let trailer = read_crlf_line(stream, buf).await.map_err(io_to_s3)?;
-                    if trailer.is_empty() {
-                        break;
+                    message: e.to_string(),
+                })?;
+                if size == 0 {
+                    if let Some(signer) = self.chunk_sig.as_mut() {
+                        verify_chunk_sig(signer, &sig, crate::sigv4::sha256_hex_bytes(b""))?;
                     }
+                    while self.remain > 0 {
+                        let trailer =
+                            read_crlf_line_limited(stream, buf, &mut self.remain).await?;
+                        if trailer.is_empty() {
+                            break;
+                        }
+                    }
+                    self.done = true;
+                    return Ok(None);
                 }
-                break;
+                self.aws_left = size;
+                self.aws_hasher = Some(sha2::Sha256::new());
+                self.aws_sig = sig;
             }
-            let mut left = size;
-            while left > 0 {
-                let n = left.min(crate::stream::CHUNK_WINDOW);
-                let mut piece = vec![0u8; n];
-                read_exact_buf(stream, buf, &mut piece)
-                    .await
-                    .map_err(io_to_s3)?;
-                on_piece(piece)?;
-                left -= n;
+        } else if self.chunked {
+            loop {
+                if self.chunk_left > 0 {
+                    let n = self.chunk_left.min(crate::stream::CHUNK_WINDOW);
+                    let mut piece = vec![0u8; n];
+                    read_exact_buf(stream, buf, &mut piece)
+                        .await
+                        .map_err(io_to_s3)?;
+                    self.chunk_left -= n;
+                    if self.chunk_left == 0 {
+                        let mut crlf = [0u8; 2];
+                        read_exact_buf(stream, buf, &mut crlf)
+                            .await
+                            .map_err(io_to_s3)?;
+                    }
+                    return Ok(Some(piece));
+                }
+                let line = read_crlf_line(stream, buf).await.map_err(io_to_s3)?;
+                let size_hex = line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_hex, 16).map_err(|e| S3Reply::Error {
+                    code: "InvalidArgument".into(),
+                    message: e.to_string(),
+                })?;
+                if size == 0 {
+                    loop {
+                        let trailer = read_crlf_line(stream, buf).await.map_err(io_to_s3)?;
+                        if trailer.is_empty() {
+                            break;
+                        }
+                    }
+                    self.done = true;
+                    return Ok(None);
+                }
+                self.chunk_left = size;
             }
-            let mut crlf = [0u8; 2];
-            read_exact_buf(stream, buf, &mut crlf)
-                .await
-                .map_err(io_to_s3)?;
-        }
-    } else {
-        let mut left = req.content_length;
-        while left > 0 {
-            let n = left.min(crate::stream::CHUNK_WINDOW);
+        } else if self.left_plain > 0 {
+            let n = self.left_plain.min(crate::stream::CHUNK_WINDOW);
             let mut piece = vec![0u8; n];
             read_exact_buf(stream, buf, &mut piece)
                 .await
                 .map_err(io_to_s3)?;
-            on_piece(piece)?;
-            left -= n;
+            self.left_plain -= n;
+            if self.left_plain == 0 {
+                self.done = true;
+            }
+            Ok(Some(piece))
+        } else {
+            self.done = true;
+            Ok(None)
         }
     }
-    Ok(())
 }
 
 async fn stream_upload_part<S: AsyncRead + Unpin>(
@@ -1052,7 +1091,7 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
     if let Err(e) = session.prepare_upload_container().await {
         return e;
     }
-    let opened = match open_upload_part(session, upload_id, part_number) {
+    let opened = match open_upload_part_async(session, upload_id, part_number).await {
         Ok(part) => part,
         Err(e) => return e,
     };
@@ -1070,10 +1109,19 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
         .unwrap_or("")
         .to_string();
 
-    if let Err(reply) = pump_request_body(stream, buf, req, credentials, |piece| {
+    let mut pump = match BodyPump::start(req, credentials) {
+        Ok(pump) => pump,
+        Err(reply) => return reply,
+    };
+    loop {
+        let piece = match pump.next_piece(stream, buf).await {
+            Ok(Some(piece)) => piece,
+            Ok(None) => break,
+            Err(reply) => return reply,
+        };
         total += piece.len() as u64;
         if total > max_value {
-            return Err(value_limit_reply(total, max_value));
+            return value_limit_reply(total, max_value);
         }
         md5::Digest::update(&mut md5, &piece);
         sha2::Digest::update(&mut sha, &piece);
@@ -1083,17 +1131,14 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
         while held.len() >= crate::stream::CHUNK_WINDOW {
             let rest = held.split_off(crate::stream::CHUNK_WINDOW);
             let window = std::mem::replace(&mut held, rest);
-            append_upload_part_window(session, &opened, index, window)?;
+            if let Err(e) = append_upload_part_window_async(session, &opened, index, window).await {
+                return e;
+            }
             index += 1;
         }
-        Ok(())
-    })
-    .await
-    {
-        return reply;
     }
     if !held.is_empty() {
-        if let Err(e) = append_upload_part_window(session, &opened, index, held) {
+        if let Err(e) = append_upload_part_window_async(session, &opened, index, held).await {
             return e;
         }
     }
@@ -1118,7 +1163,7 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
         return e;
     }
     let etag = format!("\"{}\"", hex::encode(md5_raw.as_slice()));
-    finish_upload_part(session, opened, etag, total)
+    finish_upload_part_async(session, opened, etag, total).await
 }
 
 async fn stream_put_object<S: AsyncRead + Unpin>(
@@ -1154,7 +1199,7 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
     if let Err(e) = session.ensure_bucket_if_missing(&bucket, None).await {
         return e;
     }
-    if let Err(e) = reject_if_none_match_star(session, &bucket, &key, &req.headers) {
+    if let Err(e) = reject_if_none_match_star(session, &bucket, &key, &req.headers).await {
         return e;
     }
     use md5::Digest as _;
@@ -1172,8 +1217,22 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         .unwrap_or("")
         .to_string();
     let aws_framed = is_aws_streaming_payload(&payload_mode);
-    if let Err(reply) = pump_request_body(stream, buf, req, credentials, |piece| {
-        accept_piece(
+    let mut pump = match BodyPump::start(req, credentials) {
+        Ok(pump) => pump,
+        Err(reply) => return reply,
+    };
+    loop {
+        let piece = match pump.next_piece(stream, buf).await {
+            Ok(Some(piece)) => piece,
+            Ok(None) => break,
+            Err(reply) => {
+                if staged {
+                    abort_staged_chunks_async(session, &bucket, &staging, index).await;
+                }
+                return reply;
+            }
+        };
+        if let Err(reply) = accept_piece_async(
             session,
             &bucket,
             &staging,
@@ -1188,13 +1247,13 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
             max_value,
             piece,
         )
-    })
-    .await
-    {
-        if staged {
-            abort_staged_chunks(session, &bucket, &staging, index);
+        .await
+        {
+            if staged {
+                abort_staged_chunks_async(session, &bucket, &staging, index).await;
+            }
+            return reply;
         }
-        return reply;
     }
     let md5_raw = md5.finalize();
     let sha_raw = sha.finalize();
@@ -1202,7 +1261,7 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         let got = hex::encode(sha_raw.as_slice());
         if !got.eq_ignore_ascii_case(&payload_mode) {
             if staged {
-                abort_staged_chunks(session, &bucket, &staging, index);
+                abort_staged_chunks_async(session, &bucket, &staging, index).await;
             }
             return S3Reply::Error {
                 code: "XAmzContentSHA256Mismatch".into(),
@@ -1219,7 +1278,7 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         crc32c.finish(),
     ) {
         if staged {
-            abort_staged_chunks(session, &bucket, &staging, index);
+            abort_staged_chunks_async(session, &bucket, &staging, index).await;
         }
         return e;
     }
@@ -1227,14 +1286,14 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         if aws_framed {
             let mut meta = meta_from_headers(&req.headers);
             meta.etag = format!("\"{}\"", hex::encode(md5_raw.as_slice()));
-            return put_object_with_meta(session, &bucket, &key, held, meta);
+            return put_object_with_meta_async(session, &bucket, &key, held, meta).await;
         }
         let inline = req.with_body(held);
         return handle_http(session, &inline, credentials, vhost_suffix).await;
     }
     let mut meta = meta_from_headers(&req.headers);
     meta.etag = format!("\"{}\"", hex::encode(md5_raw.as_slice()));
-    commit_staged_object(
+    commit_staged_object_async(
         session,
         &bucket,
         &key,
@@ -1244,9 +1303,10 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         crate::stream::CHUNK_WINDOW,
         index,
     )
+    .await
 }
 
-fn accept_piece(
+async fn accept_piece_async(
     session: &mut SessionState,
     bucket: &str,
     staging: &str,
@@ -1278,14 +1338,15 @@ fn accept_piece(
         let mut off = 0;
         while off < held.len() {
             let end = (off + crate::stream::CHUNK_WINDOW).min(held.len());
-            stage_object_chunk(session, bucket, staging, *index, held[off..end].to_vec())?;
+            stage_object_chunk_async(session, bucket, staging, *index, held[off..end].to_vec())
+                .await?;
             *index += 1;
             off = end;
         }
         held.clear();
         *staged = true;
     }
-    stage_object_chunk(session, bucket, staging, *index, piece)?;
+    stage_object_chunk_async(session, bucket, staging, *index, piece).await?;
     *index += 1;
     Ok(())
 }
@@ -1332,11 +1393,20 @@ fn bind_auth(
         }
     }
     session.principal = Some(auth.access_key);
-    apply_query_headers(
+    if let Err(message) = apply_query_headers(
         session,
         header_lookup(&req.headers, "x-spacestorage-quorum"),
         header_lookup(&req.headers, "x-spacestorage-timeout"),
-    );
+        header_lookup(
+            &req.headers,
+            "x-spacestorage-idempotency-key",
+        ),
+    ) {
+        return Err(S3Reply::Error {
+            code: "InvalidArgument".into(),
+            message: message.into(),
+        });
+    }
     session.requested_type = header_lookup(&req.headers, "x-spacestorage-type").map(str::to_string);
     session.requested_opts = req
         .headers
@@ -1402,14 +1472,15 @@ async fn handle_http(
             return e;
         }
         let directive = header_lookup(&req.headers, "x-amz-metadata-directive").unwrap_or("COPY");
-        return copy_object(
+        return copy_object_async(
             session,
             b,
             k,
             copy_source,
             directive,
             &meta_from_headers(&req.headers),
-        );
+        )
+        .await;
     }
 
     let routed = match route_http(&req.method, &path, &query) {
@@ -1434,10 +1505,10 @@ async fn handle_http(
             if let Err(e) = session.ensure_bucket_if_missing(b, None).await {
                 return e;
             }
-            if let Err(e) = reject_if_none_match_star(session, b, k, &req.headers) {
+            if let Err(e) = reject_if_none_match_star(session, b, k, &req.headers).await {
                 return e;
             }
-            put_object_with_meta(session, b, k, body, meta_from_headers(&req.headers))
+            put_object_with_meta_async(session, b, k, body, meta_from_headers(&req.headers)).await
         }
         "COMPLETEMULTIPARTUPLOAD" => {
             let upload_id = routed.args.first().map(String::as_str).unwrap_or("");
@@ -1458,7 +1529,7 @@ async fn handle_http(
                 .get("partNumber")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1);
-            upload_part_bytes(session, upload_id, part_number, body)
+            upload_part_bytes_async(session, upload_id, part_number, body).await
         }
         "DELETEOBJECTS" => {
             let b = routed.args.first().map(String::as_str).unwrap_or("bucket");
@@ -1488,9 +1559,16 @@ fn meta_from_headers(headers: &[(String, String)]) -> ObjectMeta {
             meta.content_disposition = v.clone();
         } else if k.eq_ignore_ascii_case("content-encoding") {
             meta.content_encoding = v.clone();
-        } else if let Some(name) = k.strip_prefix("x-amz-meta-") {
-            meta.user_meta.push((name.to_string(), v.clone()));
-        } else if let Some(name) = k.strip_prefix("X-Amz-Meta-") {
+        } else if k.eq_ignore_ascii_case("etag") {
+            meta.etag = v.clone();
+        } else if k.eq_ignore_ascii_case("last-modified") {
+            if let Some(ts) = crate::meta::parse_http_date(v) {
+                meta.last_modified = ts;
+            }
+        } else if let Some(name) = k
+            .strip_prefix("x-amz-meta-")
+            .or_else(|| k.strip_prefix("X-Amz-Meta-"))
+        {
             meta.user_meta.push((name.to_string(), v.clone()));
         }
     }

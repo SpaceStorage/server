@@ -45,7 +45,8 @@ pub use capability::{
     VectorCapability,
 };
 pub use catalog_exec::{
-    QueryResult, SharedCatalog, ensure_container, ensure_container_local,
+    QuorumAck, QueryResult, SharedCatalog, ensure_container, ensure_container_local,
+    nonlocal_read_level,
     ensure_container_with_mode, object_put, object_scan,
 };
 pub use engine::{PlannerEngine, QueryEngine, lower_sql};

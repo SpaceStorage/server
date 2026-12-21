@@ -22,6 +22,11 @@ fn first_batch(reply: &Document) -> Vec<Document> {
         .collect()
 }
 
+fn commit_service(lab: &spacestorage_conformance::LabNode) -> Option<Arc<dyn spacestorage_commit::CommitService>> {
+    let guard = lab.node.commit.read().expect("commit slot");
+    guard.as_ref().cloned()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wal_kill_reboot_reread_mongodb_content() {
     let dir = tempdir().unwrap();
@@ -29,11 +34,22 @@ async fn wal_kill_reboot_reread_mongodb_content() {
     commit_container(&lab, "demo", "walcol", "document_store").await;
     let limits = LimitServices::built_in();
     let timeout = Duration::from_secs(30);
+    let commit = commit_service(&lab);
 
     {
         let cat = Arc::clone(&lab.node.catalog);
         let docs = vec![doc! { "_id": "wal1", "v": "wal-mdb-payload" }];
-        let reply = insert(&cat, &limits, "demo", "walcol", &docs, true, &doc! {});
+        let reply = insert(
+            &cat,
+            &limits,
+            commit.clone(),
+            "demo",
+            "walcol",
+            &docs,
+            true,
+            &doc! {},
+        )
+        .await;
         assert_eq!(reply.get_f64("ok").unwrap_or(0.0), 1.0, "{reply:?}");
         assert_eq!(reply.get_i32("n").unwrap_or(0), 1, "{reply:?}");
 
@@ -41,30 +57,35 @@ async fn wal_kill_reboot_reread_mongodb_content() {
         let found = find(
             &cat,
             &limits,
+            commit.clone(),
             "demo",
             "walcol",
             &doc! { "find": "walcol", "filter": { "_id": "wal1" } },
             &mut cursors,
             timeout,
-        );
+        )
+        .await;
         let batch = first_batch(&found);
         assert_eq!(batch.len(), 1, "{found:?}");
         assert_eq!(batch[0].get_str("v").ok(), Some("wal-mdb-payload"));
     }
 
     let lab = reboot_with_storage(lab).await;
+  let commit = commit_service(&lab);
     {
         let cat = Arc::clone(&lab.node.catalog);
         let mut cursors = CursorMap::new();
         let found = find(
             &cat,
             &limits,
+            commit,
             "demo",
             "walcol",
             &doc! { "find": "walcol", "filter": { "_id": "wal1" } },
             &mut cursors,
             timeout,
-        );
+        )
+        .await;
         let batch = first_batch(&found);
         assert_eq!(
             batch.len(),

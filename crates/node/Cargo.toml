@@ -19,6 +19,11 @@ tenancy-quotas = [
     "spacestorage-config/tenancy-quotas",
     "spacestorage-query/tenancy-quotas",
 ]
+# Operational / Suite A process tests use demo auth on S3 and WebDAV listeners.
+suite-a-demo-auth = [
+    "spacestorage-handler-s3/suite-a-demo-auth",
+    "spacestorage-handler-webdav/suite-a-demo-auth",
+]
 [dependencies]
 spacestorage-config = { path = "../config", features = ["complete-product", "migration-backup"] }
 spacestorage-compat = { path = "../compat" }

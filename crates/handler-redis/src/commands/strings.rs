@@ -192,11 +192,15 @@ async fn cmd_set(session: &mut SessionState, args: &[&str]) -> RedisReply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if opts.nx && existing.is_some() {
-        return RedisReply::Bulk(None);
-    }
-    if opts.xx && existing.is_none() {
-        return RedisReply::Bulk(None);
+    // When the commit service is wired, `SET NX`/`XX` compare runs in `NodeCommit`
+    // (`030` T098/T104). The local projection alone is not authoritative.
+    if session.commit.is_none() {
+        if opts.nx && existing.is_some() {
+            return RedisReply::Bulk(None);
+        }
+        if opts.xx && existing.is_none() {
+            return RedisReply::Bulk(None);
+        }
     }
     let mut entry = string_entry(value.as_bytes().to_vec());
     entry.key = Bytes::from(key.as_bytes().to_vec());

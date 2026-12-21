@@ -294,7 +294,10 @@ impl CassandraEngine {
         for record in &records {
             let store = peer.store(&record.mutation.keyspace, &record.mutation.table)?;
             store
-                .write_all(std::slice::from_ref(&record.mutation))
+                .write_all(
+                    std::slice::from_ref(&record.mutation),
+                    crate::store::RowDurability::PrivateWal,
+                )
                 .await?;
             applied += 1;
         }

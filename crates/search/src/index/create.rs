@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use spacestorage_types::TypeError;
+use spacestorage_types::{L3Model, TypeError};
 
 use crate::analysis::AnalyzerRegistry;
 use crate::error::SearchError;
@@ -95,24 +95,26 @@ impl IndexEngine {
                 index: name.to_string(),
             });
         }
-        match self
-            .catalog
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .describe(&self.namespace, name)
-        {
-            Ok(_) => {
-                return Err(SearchError::IndexAlreadyExists {
-                    index: name.to_string(),
-                })
+        let committed_container = {
+            let cat = self
+                .catalog
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match cat.describe(&self.namespace, name) {
+                Ok(described) if described.model == L3Model::SearchIndex => Some(described.id),
+                Ok(_) => {
+                    return Err(SearchError::IndexAlreadyExists {
+                        index: name.to_string(),
+                    })
+                }
+                Err(TypeError::NotFound) => None,
+                Err(error) => {
+                    return Err(SearchError::IllegalArgument {
+                        reason: format!("catalog lookup for index [{name}] failed: {error}"),
+                    })
+                }
             }
-            Err(TypeError::NotFound) => {}
-            Err(error) => {
-                return Err(SearchError::IllegalArgument {
-                    reason: format!("catalog lookup for index [{name}] failed: {error}"),
-                })
-            }
-        }
+        };
 
         let object = match body {
             Value::Null => Map::new(),
@@ -206,19 +208,22 @@ impl IndexEngine {
             }
         };
 
-        let container = self
-            .catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .create_from_definition(&self.namespace, name, &super::definition())
-            .map_err(|error| match error {
-                TypeError::AlreadyExists => SearchError::IndexAlreadyExists {
-                    index: name.to_string(),
-                },
-                other => SearchError::IllegalArgument {
-                    reason: format!("catalog refused index container [{name}]: {other}"),
-                },
-            })?;
+        let container = if let Some(id) = committed_container {
+            id
+        } else {
+            self.catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .create_from_definition(&self.namespace, name, &super::definition())
+                .map_err(|error| match error {
+                    TypeError::AlreadyExists => SearchError::IndexAlreadyExists {
+                        index: name.to_string(),
+                    },
+                    other => SearchError::IllegalArgument {
+                        reason: format!("catalog refused index container [{name}]: {other}"),
+                    },
+                })?
+        };
 
         let mut normalized = normalized_settings(
             name,
@@ -272,8 +277,7 @@ impl IndexEngine {
                 .catalog
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
-            catalog
-                .delete_row(metadata.uuid, super::META_ROW_KEY)
+            crate::catalog_projection::delete_row(&mut catalog, metadata.uuid, super::META_ROW_KEY)
                 .map_err(super::map_type_error)?;
             catalog
                 .drop_container(&self.namespace, name)

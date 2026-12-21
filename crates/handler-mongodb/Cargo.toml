@@ -13,6 +13,8 @@ spacestorage-authz = { path = "../authz" }
 spacestorage-compat = { path = "../compat" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
+spacestorage-commit = { path = "../commit" }
+spacestorage-placement = { path = "../placement" }
 spacestorage-tenancy = { path = "../tenancy" }
 # The one new direct dependency of `026` (research R1). Pure Rust on server
 # targets; the optional `chrono`/`jiff` features stay off. This is the BSON
@@ -30,4 +32,5 @@ pbkdf2 = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net"] }

@@ -4,6 +4,11 @@ Generated from `specs/019-s3-protocol/contracts/capability-matrix.md`.
 
 Suite A marks are true for Supported rows when this file is regenerated after the dialect_s3 test binaries pass. Suite B is true only when `tests/s3-interop/matrix/results.json` has no failed row.
 
+**Possibly stale list walks (`030` FR-014).** `ListObjectsV2` and `ListObjects`
+(`list-type=2`, `v1`) enumerate keys from the local projection. They do not
+apply a quorum level and may be stale; point `GetObject` / `HeadObject` at a
+named level when you need a counted read.
+
 | Operation | Status | Suite A | Suite B |
 |---|---|---|---|
 | ListBuckets | Supported and tested | true | true |

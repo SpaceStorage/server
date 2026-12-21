@@ -46,6 +46,32 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_last_frame_with_a_bad_crc_is_corrupt() {
+        let mut data = encode_segment_header(FORMAT_MAJOR, "default", "n1");
+        data.extend_from_slice(&encode_record(&WalRecord {
+            lsn: 1,
+            container_id: Uuid::nil(),
+            stamp: 0,
+            ty: WalRecordType::Put,
+            payload: b"ok".to_vec(),
+        }));
+        let mut bad = encode_record(&WalRecord {
+            lsn: 2,
+            container_id: Uuid::nil(),
+            stamp: 0,
+            ty: WalRecordType::Put,
+            payload: b"acked".to_vec(),
+        });
+        bad[4] ^= 0xff;
+        data.extend_from_slice(&bad);
+        let error = replay_bytes(&data, "default").unwrap_err();
+        assert!(
+            error.to_string().contains("crc mismatch"),
+            "a finished frame with a bad CRC must not be skipped as a torn tail: {error}"
+        );
+    }
+
+    #[test]
     fn mid_log_crc_returns_corrupt_then_quarantine() {
         let mut data = encode_segment_header(FORMAT_MAJOR, "default", "n1");
         data.extend_from_slice(&encode_record(&WalRecord {

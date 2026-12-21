@@ -60,6 +60,22 @@ redis-cli -h 127.0.0.1 -p 6379
 
 The example config listens for PostgreSQL and Redis. Add an `entrypoint` for each other handler (`cassandra`, `elasticsearch`, `clickhouse`, `clickhouse-http`, `s3`, `webdav`) and point the stock client at that port. The port number is yours. The handler name is fixed.
 
+## Scan and range reads (possibly stale)
+
+Several surfaces answer scans from the **local** catalog projection. They do
+not wait for a quorum read and **claim no applied consistency level**; results
+may be stale (`030` FR-014).
+
+| Surface | Construct | What you get |
+| --- | --- | --- |
+| PostgreSQL | `SELECT` without a primary-key equality predicate | Rows from the local projection |
+| Cassandra | `SELECT` without a partition-key equality | Rows from the local projection |
+| MongoDB | `find` / `findOne` with no `readConcern`, or `readConcern: { level: "local" }` | Documents from the local projection |
+
+For a counted read, use the protocol’s quorum option (for example PostgreSQL
+`SET LOCAL spacestorage.read_level`, Cassandra `QUORUM`, MongoDB
+`readConcern: { level: "majority" }`).
+
 ## Admin CLI
 
 Most commands call admin HTTP. Pass the URL of the `admin-http` entrypoint. Several subcommands default to `http://127.0.0.1:8080`. Use `--endpoint` to match the config (7701 in the example above).

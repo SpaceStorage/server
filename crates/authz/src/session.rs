@@ -437,16 +437,7 @@ fn unix_now() -> u64 {
 }
 
 fn getrandom_fill(buf: &mut [u8]) {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    Uuid::now_v7().hash(&mut h);
-    Instant::now().hash(&mut h);
-    let mut n = h.finish();
-    for b in buf.iter_mut() {
-        *b = (n & 0xff) as u8;
-        n = n.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
-    }
+    getrandom::getrandom(buf).expect("session token entropy");
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

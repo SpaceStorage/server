@@ -507,15 +507,22 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             let log_id = entry.log_id();
             let response = {
                 let mut inner = self.inner.lock().await;
-                inner.last_applied_log = Some(log_id.clone());
                 match &entry.payload {
-                    EntryPayload::Blank => RaftAppResponse { ok: true },
+                    EntryPayload::Blank => {
+                        inner.last_applied_log = Some(log_id.clone());
+                        RaftAppResponse { ok: true }
+                    }
                     EntryPayload::Normal(req) => {
                         inner.last_request = Some(req.clone());
                         let index = log_id.index();
                         drop(inner);
                         // Term is advisory for the side log; apply folds on body + HLC.
+                        // The state machine fold MUST finish before `last_applied_log` is
+                        // published so commit-path waits observe the same view as
+                        // `cluster_snapshot()`.
                         self.fold_request(req, index, 0);
+                        let mut inner = self.inner.lock().await;
+                        inner.last_applied_log = Some(log_id.clone());
                         RaftAppResponse { ok: true }
                     }
                     EntryPayload::Membership(mem) => {
@@ -523,6 +530,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                             Some(log_id.clone()),
                             mem.clone(),
                         );
+                        inner.last_applied_log = Some(log_id.clone());
                         RaftAppResponse { ok: true }
                     }
                 }

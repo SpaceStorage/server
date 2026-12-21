@@ -19,6 +19,7 @@ bytes = { workspace = true }
 async-trait = { workspace = true }
 spacestorage-crypto = { path = "../crypto" }
 spacestorage-types = { path = "../types" }
+spacestorage-clocks = { path = "../clocks" }
 aes-gcm = { workspace = true }
 rand = { workspace = true }
 serde_json = { workspace = true }

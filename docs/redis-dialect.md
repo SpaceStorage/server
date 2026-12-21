@@ -35,6 +35,13 @@ entry in that container:
   mapping, so a value written over Redis is visible to the canonical
   `SS.GET`/PostgreSQL point read on the same container (`017` FR-003).
 
+## Local scan reads (possibly stale)
+
+`SCAN`, `KEYS`, `HSCAN`, `SSCAN`, and `ZSCAN` walk the local catalog
+projection only. They do not wait for a quorum read and claim no applied
+consistency level; results may be stale relative to another node or a
+recently acknowledged write on this node (`030` FR-014).
+
 ## Capability table (`MUST` on complete product)
 
 Anything not in this table is refused with the not-supported error. Options

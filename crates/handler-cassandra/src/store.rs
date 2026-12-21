@@ -4,8 +4,9 @@
 //! The write path is the same one the rest of the product uses:
 //!
 //! 1. apply the mutation to the in-memory memtable (last-write-wins per cell),
-//! 2. append the mutation to the node's [`spacestorage_storage::DriveWal`] and
-//!    wait for it to be durable before acknowledging,
+//! 2. when no neutral commit service is wired, append the mutation to the
+//!    node's private [`spacestorage_storage::DriveWal`] and wait for durability;
+//!    user rows use the product commit path instead (030 phase 6),
 //! 3. flush the memtable to an SSTable when it grows past the threshold.
 //!
 //! Reads merge the memtable with every overlapping SSTable by cell timestamp,
@@ -22,9 +23,90 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use spacestorage_commit::{
+    CommitError, CommitRequest, CommitService, Committed, KeyLeaseTerm,
+    Mutation as CommitMutation, QuorumLevel,
+};
 use spacestorage_storage::{DriveWal, StorageError, SyncMode, WalMetrics, WalRecordType};
+use spacestorage_types::ExpectedVersion;
 
 use crate::error::CassandraError;
+
+/// How a user-row mutation is made durable before the memtable apply.
+#[derive(Clone)]
+pub enum RowDurability {
+    /// Acknowledgement follows the neutral commit service (030).
+    Commit {
+        namespace: String,
+        container: String,
+        level: Option<QuorumLevel>,
+        expected: Option<ExpectedVersion>,
+        idempotency: Option<spacestorage_types::IdempotencyToken>,
+        leadership: Option<KeyLeaseTerm>,
+        commit: Arc<dyn CommitService>,
+    },
+    /// Legacy private commit log (schema / unit tests without a service).
+    PrivateWal,
+}
+
+fn synthetic_private_commit() -> Committed {
+    Committed {
+        container_id: Uuid::nil(),
+        key: Vec::new(),
+        version: spacestorage_commit::CommittedVersion {
+            op_id: Uuid::nil(),
+            hlc: spacestorage_commit::HlcStamp {
+                domain_id: String::new(),
+                physical_micros: 0,
+                logical: 0,
+                node_id: Uuid::nil(),
+            },
+            tombstone: false,
+            token: None,
+        },
+        durable_acks: 0,
+        required: 0,
+        non_durable_acks: 0,
+        applied_level: QuorumLevel::One,
+        crash_durable: false,
+        interim: spacestorage_commit::Interim::None,
+        idempotent_replay: false,
+        attempts: 1,
+    }
+}
+
+pub(crate) fn map_commit_error(error: CommitError) -> CassandraError {
+    match error {
+        CommitError::QuorumMiss {
+            level,
+            required,
+            durable_acks,
+            ..
+        } => CassandraError::Unavailable {
+            consistency: format!("{level:?}"),
+            required,
+            alive: durable_acks,
+        },
+        CommitError::QuorumUnsatisfiable { required, .. } => CassandraError::Unavailable {
+            consistency: "quorum".into(),
+            required,
+            alive: 0,
+        },
+        CommitError::PlacementUnsatisfiable => {
+            CassandraError::Storage("placement_unsatisfiable".into())
+        }
+        CommitError::ExpectedVersionMismatch { .. } | CommitError::NotLeader { .. } => {
+            CassandraError::ConditionalFailed("expected_version_mismatch".into())
+        }
+        CommitError::IdempotencyConflict => {
+            CassandraError::Storage("idempotency_conflict".into())
+        }
+        CommitError::ContainerNotCommitted | CommitError::ContainerNotFound => {
+            CassandraError::Storage("container_not_committed".into())
+        }
+        other => CassandraError::Storage(other.to_string()),
+    }
+}
 
 /// SSTable magic: `SSCQL1` + format byte.
 const MAGIC: &[u8; 8] = b"SSCQL1\0\0";
@@ -887,7 +969,10 @@ impl TableStore {
         mt.bytes
     }
 
-    /// Append the mutation to the commit log and wait for durability.
+    /// Append the mutation to the private commit log and wait for durability.
+    ///
+    /// Schema changes and `system_*` metadata still use this path; user rows do
+    /// not acknowledge through it once the neutral commit service is wired.
     pub async fn append_durable(&self, mutation: &Mutation) -> Result<(), CassandraError> {
         let payload = mutation.encode();
         let stamp = (mutation.timestamp.max(0) as u64).saturating_mul(1_000);
@@ -898,23 +983,82 @@ impl TableStore {
         Ok(())
     }
 
-    /// Durable write: commit log first, then the memtable.
-    pub async fn write(&self, mutation: &Mutation) -> Result<(), CassandraError> {
-        self.append_durable(mutation).await?;
+    /// Durable write: chosen durability path first, then the memtable.
+    pub async fn write(
+        &self,
+        mutation: &Mutation,
+        durable: RowDurability,
+    ) -> Result<(), CassandraError> {
+        let _ = self.durable_append(mutation, durable).await?;
         self.apply_local(mutation);
         Ok(())
     }
 
-    /// Durable batch: every mutation is committed to the log before any of them
-    /// is applied in memory, so a crash mid-batch leaves the log complete.
-    pub async fn write_all(&self, mutations: &[Mutation]) -> Result<(), CassandraError> {
+    /// Durable batch: every mutation is committed before any memtable apply.
+    pub async fn write_all(
+        &self,
+        mutations: &[Mutation],
+        durable: RowDurability,
+    ) -> Result<Option<Committed>, CassandraError> {
+        let mut last = None;
         for mutation in mutations {
-            self.append_durable(mutation).await?;
+            last = Some(self.durable_append(mutation, durable.clone()).await?);
         }
         for mutation in mutations {
             self.apply_local(mutation);
         }
-        Ok(())
+        Ok(last)
+    }
+
+    async fn durable_append(
+        &self,
+        mutation: &Mutation,
+        durable: RowDurability,
+    ) -> Result<Committed, CassandraError> {
+        match durable {
+            RowDurability::PrivateWal => {
+                self.append_durable(mutation).await?;
+                Ok(synthetic_private_commit())
+            }
+            RowDurability::Commit {
+                namespace,
+                container,
+                level,
+                expected,
+                idempotency,
+                leadership,
+                commit,
+            } => {
+                let request = CommitRequest {
+                    namespace,
+                    container,
+                    key: mutation.partition.clone(),
+                    mutation: CommitMutation::Put(mutation.encode()),
+                    level,
+                    idempotency,
+                    expected,
+                    leadership,
+                };
+                commit.commit(request).await.map_err(map_commit_error)
+            }
+        }
+    }
+
+    /// Rebuild memtable rows from committed catalog bytes (`030` restart case).
+    pub fn replay_committed_rows(&self, rows: &[(Vec<u8>, Vec<u8>)]) {
+        for (key, value) in rows {
+            let mutation = match Mutation::decode(value) {
+                Ok(mutation) => mutation,
+                Err(_) => continue,
+            };
+            if mutation.keyspace.eq_ignore_ascii_case(&self.keyspace)
+                && mutation.table.eq_ignore_ascii_case(&self.table)
+                && mutation.partition == *key
+            {
+                let mut mt = self.memtable.write().expect("memtable");
+                mt.apply(&mutation);
+            }
+        }
     }
 
     /// Flush the memtable when it crossed the configured threshold.

@@ -38,6 +38,7 @@ use std::time::Duration;
 
 pub mod aggs;
 pub mod analysis;
+mod catalog_projection;
 pub mod breaker;
 pub mod capability;
 pub mod cluster;

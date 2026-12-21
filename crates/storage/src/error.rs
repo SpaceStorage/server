@@ -12,6 +12,8 @@ pub enum StorageError {
     DiskFull { drive_id: String },
     #[error("WAL corrupt: {0}")]
     WalCorrupt(String),
+    #[error("format too new: major {found} exceeds supported {supported}")]
+    FormatTooNew { found: u32, supported: u32 },
     #[error("PITR unmappable")]
     PitrUnmappable,
     #[error("restore destination has content")]

@@ -14,7 +14,10 @@ mod vector;
 mod xml;
 
 pub use auth::{DEMO_PASS, DEMO_USER, WebDavCredential, WebDavCredentialStore};
-pub use dispatch::{ObjectStream, SessionState, WebDavBody, WebDavReply, WebDavRequest, dispatch};
+pub use dispatch::{
+    ObjectStream, SessionState, WebDavBody, WebDavReply, WebDavRequest, dispatch,
+    dispatch_async,
+};
 pub use handler::{WebDavHandler, WebDavProtocol};
 pub use report::CANONICAL_CONTENT_TYPE;
 pub use timeseries::emit_timeseries_type_op;

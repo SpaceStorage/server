@@ -3378,6 +3378,7 @@ impl spacestorage_query::TimeseriesCapability for TimeSeriesEngine {
             columns: vec!["payload".into()],
             rows: vec![vec![Some(result.to_string())]],
             blob: None,
+            ..Default::default()
         })
     }
 }

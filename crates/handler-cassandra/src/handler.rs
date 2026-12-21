@@ -107,6 +107,7 @@ impl CassandraHandler {
         self
     }
 
+
     /// Copy this handler's configuration and bind it to `engine`. The node
     /// keeps one configured handler and clones it per connection once the
     /// engine is open.
@@ -198,6 +199,7 @@ impl CassandraHandler {
             timeseries: self.timeseries.clone(),
             admin_granted: expected_is_admin(&self.expected_user),
             consistency: None,
+            commit: None,
         };
         let mut phase = ConnPhase::PreAuth;
         let mut wire_version = VERSION_V4;
@@ -1039,6 +1041,46 @@ async fn run_native_statement(
     if let Some(timestamp) = options.timestamp {
         apply_default_timestamp(&mut statement, timestamp);
     }
+    if let Err(message) = validate_query_options(options) {
+        return StatementReply {
+            envelopes: native::respond(
+                version,
+                stream,
+                Err(crate::error::CassandraError::Invalid(message)),
+                false,
+                false,
+            ),
+            warnings: Vec::new(),
+        };
+    }
+    let idempotency = match crate::idempotency::token_from_custom_payload(&options.custom_payload) {
+        Ok(token) => token,
+        Err(message) => {
+            return StatementReply {
+                envelopes: native::respond(
+                    version,
+                    stream,
+                    Err(crate::error::CassandraError::Invalid(message)),
+                    false,
+                    false,
+                ),
+                warnings: Vec::new(),
+            };
+        }
+    };
+    if let Err(message) = crate::idempotency::refuse_token_on_lwt(&statement, idempotency) {
+        return StatementReply {
+            envelopes: native::respond(
+                version,
+                stream,
+                Err(crate::error::CassandraError::Invalid(message)),
+                false,
+                false,
+            ),
+            warnings: Vec::new(),
+        };
+    }
+    session.write_idempotency = idempotency;
     let warnings = statement_warnings(engine, session, &statement);
     let select_options = crate::exec::SelectOptions {
         // FR-CNP-032: the `Page_size` flag is the only source of a page size;
@@ -1052,6 +1094,7 @@ async fn run_native_statement(
     let result = engine
         .execute(session, &statement, &options.values, &select_options)
         .await;
+    session.write_idempotency = None;
     // DDL is broadcast to every connection that registered for schema events.
     if let Ok(crate::exec::ExecResult::SchemaChange(changes)) = &result {
         for change in changes {
@@ -1081,12 +1124,7 @@ async fn run_native_statement(
 /// True when the statement is a lightweight transaction, whose `[applied]`
 /// result metadata must always be sent.
 fn statement_has_conditions(statement: &Statement) -> bool {
-    match statement {
-        Statement::Insert(insert) => insert.if_not_exists,
-        Statement::Update(update) => !update.conditions.is_empty() || update.if_exists,
-        Statement::Delete(delete) => !delete.conditions.is_empty() || delete.if_exists,
-        _ => false,
-    }
+    crate::idempotency::statement_is_lwt(statement)
 }
 
 /// Warnings Cassandra-style clients expect for patterns that are legal but

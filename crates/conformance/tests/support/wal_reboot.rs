@@ -27,6 +27,16 @@ pub async fn boot_with_storage(root: &Path) -> LabNode {
 /// After phase 3 a local catalog/cache definition is not authority, so WAL
 /// reboot tests must establish the container in committed cluster metadata.
 pub async fn commit_container(lab: &LabNode, namespace: &str, name: &str, type_name: &str) {
+    commit_container_with_mode(lab, namespace, name, type_name, StorageModeChoice::Persistent).await;
+}
+
+pub async fn commit_container_with_mode(
+    lab: &LabNode,
+    namespace: &str,
+    name: &str,
+    type_name: &str,
+    mode: StorageModeChoice,
+) {
     let service = {
         let guard = lab.node.commit.read().expect("commit slot");
         guard
@@ -60,7 +70,7 @@ pub async fn commit_container(lab: &LabNode, namespace: &str, name: &str, type_n
     };
     let definition = ContainerDefinition {
         type_name: type_name.into(),
-        mode: StorageModeChoice::Persistent,
+        mode,
         multi_active: false,
         schema,
         encryption: None,

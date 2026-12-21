@@ -74,6 +74,35 @@ impl PutStream {
         Ok(())
     }
 
+    /// Async staging for the HTTP request path (`030` T122).
+    pub async fn write_async(
+        &mut self,
+        session: &mut S3Session,
+        bucket: &str,
+        mut chunk: &[u8],
+    ) -> Result<(), S3Reply> {
+        while !chunk.is_empty() {
+            if self.window.len() == CHUNK_WINDOW {
+                let full = std::mem::replace(&mut self.window, Vec::with_capacity(CHUNK_WINDOW));
+                object_layer::stage_object_chunk_async(
+                    session,
+                    bucket,
+                    &self.staging,
+                    self.index,
+                    full,
+                )
+                .await?;
+                self.index += 1;
+            }
+            let space = CHUNK_WINDOW - self.window.len();
+            let take = space.min(chunk.len());
+            self.window.extend_from_slice(&chunk[..take]);
+            self.total += take as u64;
+            chunk = &chunk[take..];
+        }
+        Ok(())
+    }
+
     /// Finish the body. Buffered when it never overflowed a window, otherwise
     /// the last partial window is staged and the staged handle is returned.
     pub fn finish(self, session: &mut S3Session, bucket: &str) -> Result<StagedPut, S3Reply> {
@@ -83,6 +112,33 @@ impl PutStream {
         let mut index = self.index;
         if !self.window.is_empty() {
             object_layer::stage_object_chunk(session, bucket, &self.staging, index, self.window)?;
+            index += 1;
+        }
+        Ok(StagedPut::Staged {
+            staging: self.staging,
+            total: self.total,
+            chunks: index,
+        })
+    }
+
+    pub async fn finish_async(
+        self,
+        session: &mut S3Session,
+        bucket: &str,
+    ) -> Result<StagedPut, S3Reply> {
+        if self.index == 0 {
+            return Ok(StagedPut::Buffered(self.window));
+        }
+        let mut index = self.index;
+        if !self.window.is_empty() {
+            object_layer::stage_object_chunk_async(
+                session,
+                bucket,
+                &self.staging,
+                index,
+                self.window,
+            )
+            .await?;
             index += 1;
         }
         Ok(StagedPut::Staged {
@@ -176,7 +232,7 @@ mod tests {
         );
         assert!(matches!(reply, S3Reply::OkHeaders(_)), "{reply:?}");
         // The manifest is readable and totals the written length.
-        let (_, size, _) = object_layer::stored_object_stat(&s, "b", "big").unwrap();
+        let (_, size, _) = object_layer::stored_object_stat(&mut s, "b", "big").unwrap();
         assert_eq!(size, big.len() as u64);
     }
 }

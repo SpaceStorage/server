@@ -12,12 +12,19 @@ use spacestorage_query::document_scan::{self, IndexDef};
 use spacestorage_query::{CancelToken, PlannerEngine, QueryOptions};
 use spacestorage_types::{ContainerCatalog, ContainerId, L3Model, StorageModeChoice};
 
+use spacestorage_commit::CommitService;
+
 use crate::auth::DatabaseScope;
+use crate::commit_path::{self, single_node_view};
 use crate::cursor::CursorMap;
 use crate::error::{BSON_OBJECT_TOO_LARGE, MongoError};
 use crate::lower;
 use crate::update;
 use crate::wire::MAX_WRITE_BATCH_SIZE;
+
+fn catalog_sync_refused() -> MongoError {
+    MongoError::new(2, "commit_requires_async")
+}
 
 /// Commands that run without an authenticated principal and without a user
 /// database (`contracts/commands.md` Handshake + Authentication).
@@ -102,9 +109,9 @@ pub const REFUSED_COMMANDS: &[&str] = &[
 ];
 
 /// Request fields refused by name wherever they appear (`contracts/refusals.md`
-/// Transactions, `plan.md` Request-field tolerance). A bare `lsid` is **not**
-/// here: it is accepted and ignored.
+/// Transactions, `plan.md` Request-field tolerance).
 pub const REFUSED_FIELDS: &[&str] = &[
+    "lsid",
     "txnNumber",
     "autocommit",
     "startTransaction",
@@ -123,7 +130,6 @@ pub const HONORED_FIELDS: &[&str] = &[
     "maxTimeMS",
     "writeConcern",
     "readConcern",
-    "lsid",
     "$readPreference",
     "comment",
     "client",
@@ -355,11 +361,6 @@ pub fn batch_limit_error() -> MongoError {
 // Write/read concern (US7)
 // ---------------------------------------------------------------------------
 
-/// The live replica count visible to this protocol. The handler sees only the
-/// catalog and limits, never a replica-set directory, so the count is one; the
-/// product default `TWO` is therefore clamped and honestly reported.
-const LIVE_REPLICAS: u64 = 1;
-
 /// The effective write concern reported in a write acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteConcernReport {
@@ -370,26 +371,36 @@ pub struct WriteConcernReport {
 }
 
 impl WriteConcernReport {
-    fn default_clamped() -> Self {
+    fn default_clamped(eligible_durable: u64) -> Self {
+        let effective = 2u64.min(eligible_durable.max(1));
+        let quorum = if effective <= 1 {
+            "ONE".into()
+        } else {
+            "TWO".into()
+        };
         Self {
-            quorum: "TWO".into(),
-            effective_w: LIVE_REPLICAS as i32,
-            clamped: true,
+            quorum,
+            effective_w: effective as i32,
+            clamped: effective < 2,
             provenance: "customDefault",
         }
     }
 }
 
-/// Map the client `writeConcern.w` onto the product quorum field, refusing an
-/// explicit unsatisfiable value before any write (`contracts/concerns.md`).
-pub fn write_concern_report(body: &Document) -> Result<WriteConcernReport, MongoError> {
+/// Map the client `writeConcern.w` onto the product quorum field from the
+/// committed replica view, refusing an unsatisfiable value before any write.
+pub fn write_concern_report(
+    body: &Document,
+    view: &spacestorage_commit::ReplicaView,
+) -> Result<WriteConcernReport, MongoError> {
+    let eligible = view.eligible_durable() as u64;
     let concern = match body.get("writeConcern") {
-        None => return Ok(WriteConcernReport::default_clamped()),
+        None => return Ok(WriteConcernReport::default_clamped(eligible)),
         Some(Bson::Document(concern)) => concern,
         Some(_) => return Err(MongoError::operator("writeConcern")),
     };
     let Some(w) = concern.get("w") else {
-        return Ok(WriteConcernReport::default_clamped());
+        return Ok(WriteConcernReport::default_clamped(eligible));
     };
     let numeric = match w {
         Bson::Int32(value) => Some(*value as i64),
@@ -398,32 +409,56 @@ pub fn write_concern_report(body: &Document) -> Result<WriteConcernReport, Mongo
         _ => None,
     };
     let (quorum, ack, label): (&str, u64, String) = if let Some(number) = numeric {
-        match number {
-            0 => return Err(MongoError::not_supported("w0")),
+        if number == 0 {
+            return Err(MongoError::not_supported("w0"));
+        }
+        if number > 0 && (number as u64) > eligible {
+            return Err(MongoError::quorum_unsatisfiable(&number.to_string()));
+        }
+        let n = number as u64;
+        match n {
             1 => ("ONE", 1, "1".into()),
             2 => ("TWO", 2, "2".into()),
-            n if n > 0 && n as u64 == LIVE_REPLICAS => ("ALL", LIVE_REPLICAS, n.to_string()),
-            n => {
-                return Err(MongoError::quorum_unsatisfiable(&n.to_string()));
-            }
+            n if n == eligible && eligible > 0 => ("ALL", n, n.to_string()),
+            n => (
+                "ACKS",
+                n,
+                n.to_string(),
+            ),
         }
     } else if let Bson::String(text) = w {
         match text.as_str() {
             "0" => return Err(MongoError::not_supported("w0")),
             "1" => ("ONE", 1, text.clone()),
             "2" => ("TWO", 2, text.clone()),
-            "majority" => ("QUORUM", LIVE_REPLICAS.div_ceil(2).max(1), text.clone()),
-            "all" => ("ALL", LIVE_REPLICAS, text.clone()),
+            "majority" => {
+                let majority = eligible / 2 + 1;
+                if majority > eligible {
+                    return Err(MongoError::quorum_unsatisfiable("majority"));
+                }
+                ("QUORUM", majority, text.clone())
+            }
+            "all" => {
+                if eligible == 0 {
+                    return Err(MongoError::quorum_unsatisfiable("all"));
+                }
+                ("ALL", eligible, text.clone())
+            }
             other => return Err(MongoError::not_supported(other)),
         }
     } else {
         return Err(MongoError::operator("w"));
     };
-    if ack > LIVE_REPLICAS {
+    if ack > eligible {
         return Err(MongoError::quorum_unsatisfiable(&label));
     }
+    let quorum_label = if quorum == "ACKS" {
+        format!("ACKS({ack})")
+    } else {
+        quorum.into()
+    };
     Ok(WriteConcernReport {
-        quorum: quorum.into(),
+        quorum: quorum_label,
         effective_w: ack as i32,
         clamped: false,
         provenance: "clientSupplied",
@@ -453,7 +488,11 @@ pub fn journal_guard(
 }
 
 /// Attach the reported `writeConcern` to a successful write acknowledgement.
-pub fn with_write_concern(mut reply: Document, report: &WriteConcernReport) -> Document {
+pub fn with_write_concern(
+    mut reply: Document,
+    report: &WriteConcernReport,
+    committed: Option<&spacestorage_commit::Committed>,
+) -> Document {
     let mut concern = doc! {
         "w": report.effective_w,
         "wtimeout": 0i32,
@@ -462,8 +501,33 @@ pub fn with_write_concern(mut reply: Document, report: &WriteConcernReport) -> D
     if report.clamped {
         concern.insert("clamped", true);
     }
+    if let Some(ack) = committed {
+        concern.insert("crashDurable", ack.crash_durable);
+        concern.insert(
+            "interim",
+            spacestorage_commit::interim_label(ack.interim),
+        );
+        concern.insert(
+            "spacestorageReport",
+            spacestorage_commit::format_surface_report(ack),
+        );
+    }
     reply.insert("writeConcern", concern);
     reply
+}
+
+/// Only successful writes report the counted `effective w`; error replies must not.
+fn finish_write_reply(
+    reply: Document,
+    report: &WriteConcernReport,
+    committed: Option<&spacestorage_commit::Committed>,
+    errors: &[Bson],
+) -> Document {
+    if errors.is_empty() {
+        with_write_concern(reply, report, committed)
+    } else {
+        reply
+    }
 }
 
 /// Apply the parsed write concern to the product query options.
@@ -739,15 +803,18 @@ fn unique_violation(
     None
 }
 
-/// Write every index entry for one document. On failure the entries already
-/// written by this call are removed; the caller compensates the document row.
-fn write_index_entries(
-    catalog: &mut ContainerCatalog,
+/// Write every index entry for one document through the commit path when wired.
+async fn write_index_entries_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    database: &str,
+    sidecar_name: &str,
     sidecar: ContainerId,
     defs: &[IndexDef],
     document_key: &str,
     document: &Document,
-) -> Result<(), String> {
+    quorum: &str,
+) -> Result<(), MongoError> {
     let mut written: Vec<String> = Vec::new();
     for def in defs {
         for order_key in document_scan::order_keys(def, document) {
@@ -755,11 +822,23 @@ fn write_index_entries(
             if written.iter().any(|existing| existing == &entry) {
                 continue;
             }
-            if let Err(error) = catalog.put(sidecar, &entry, Vec::new()) {
-                for key in &written {
-                    let _ = catalog.delete_row(sidecar, key);
-                }
-                return Err(error.to_string());
+            if let Some(service) = commit {
+                commit_path::commit_bytes(
+                    service,
+                    database,
+                    sidecar_name,
+                    entry.as_bytes(),
+                    Vec::new(),
+                    quorum,
+                )
+                .await?;
+                catalog
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put_committed(sidecar, entry.as_bytes(), &[], false)
+                    .map_err(|error| MongoError::new(2, error.to_string()))?;
+            } else {
+                return Err(catalog_sync_refused());
             }
             written.push(entry);
         }
@@ -767,25 +846,54 @@ fn write_index_entries(
     Ok(())
 }
 
-fn remove_index_entries(
-    catalog: &mut ContainerCatalog,
+async fn remove_index_entries_async(
+    catalog: &SharedCatalog,
+    commit: Option<&Arc<dyn CommitService>>,
+    database: &str,
+    sidecar_name: &str,
     sidecar: ContainerId,
     defs: &[IndexDef],
     document_key: &str,
     document: &Document,
-) {
+    quorum: &str,
+) -> Result<(), MongoError> {
     for def in defs {
         for order_key in document_scan::order_keys(def, document) {
             let entry = document_scan::index_entry_key(def, &order_key, document_key);
-            let _ = catalog.delete_row(sidecar, &entry);
+            if let Some(service) = commit {
+                commit_path::commit_delete(
+                    service,
+                    database,
+                    sidecar_name,
+                    entry.as_bytes(),
+                    quorum,
+                )
+                .await?;
+                catalog
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .delete_applied(sidecar, &entry);
+            }
         }
+    }
+    Ok(())
+}
+
+async fn replica_view_for_write(
+    commit: Option<&Arc<dyn CommitService>>,
+    database: &str,
+    name: &str,
+) -> Result<spacestorage_commit::ReplicaView, MongoError> {
+    match commit {
+        Some(service) => commit_path::replica_view_for(service, database, name).await,
+        None => Ok(single_node_view()),
     }
 }
 
-/// One logical write: unique pre-check, document `put`, then index maintenance,
-/// all under the caller's catalog write lock (data-model §5 maintenance).
-fn commit_document(
-    catalog: &mut ContainerCatalog,
+/// One logical write: unique pre-check, durable commit, projection, indexes.
+async fn commit_document_async(
+    catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     container: ContainerId,
@@ -793,79 +901,175 @@ fn commit_document(
     previous: Option<&Document>,
     document: &Document,
     bytes: Vec<u8>,
-) -> Result<(), MongoError> {
-    let state = index_state(catalog, database, name);
-    if let Some((sidecar, defs)) = &state {
-        let entries = index_entries(catalog, *sidecar);
-        for def in defs.iter().filter(|def| def.unique) {
-            if let Some(error) = unique_violation(&entries, def, document, key) {
-                return Err(error);
+    quorum: &str,
+) -> Result<Option<spacestorage_commit::Committed>, MongoError> {
+    {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        let state = index_state(&cat, database, name);
+        if let Some((sidecar, defs)) = &state {
+            let entries = index_entries(&cat, *sidecar);
+            for def in defs.iter().filter(|def| def.unique) {
+                if let Some(error) = unique_violation(&entries, def, document, key) {
+                    return Err(error);
+                }
             }
         }
     }
-    catalog
-        .put(container, key, bytes)
-        .map_err(|e| MongoError::new(2, e.to_string()))?;
-    if let Some((sidecar, defs)) = &state {
-        if let Some(previous) = previous {
-            remove_index_entries(catalog, *sidecar, defs, key, previous);
-        }
-        if let Err(message) = write_index_entries(catalog, *sidecar, defs, key, document) {
-            // Compensation inside one command, not a transaction: a failed
-            // index write leaves the document absent (data-model §5).
-            let _ = catalog.delete_row(container, key);
-            return Err(MongoError::new(2, message));
+    let committed = if let Some(ref service) = commit {
+        Some(
+            commit_path::commit_bytes(service, database, name, key.as_bytes(), bytes.clone(), quorum)
+                .await?,
+        )
+    } else {
+        None
+    };
+    {
+        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref service) = commit {
+            let _ = service;
+            cat.put_committed(container, key.as_bytes(), &bytes, false)
+                .map_err(|e| MongoError::new(2, e.to_string()))?;
+        } else {
+            return Err(catalog_sync_refused());
         }
     }
-    Ok(())
+    let sidecar_name = document_scan::index_sidecar_name(name);
+    let state = {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        index_state(&cat, database, name)
+    };
+    if let Some((sidecar, defs)) = state {
+        if let Some(previous) = previous {
+            remove_index_entries_async(
+                catalog,
+                commit.as_ref(),
+                database,
+                &sidecar_name,
+                sidecar,
+                &defs,
+                key,
+                previous,
+                quorum,
+            )
+            .await?;
+        }
+        if let Err(error) = write_index_entries_async(
+            catalog,
+            commit.as_ref(),
+            database,
+            &sidecar_name,
+            sidecar,
+            &defs,
+            key,
+            document,
+            quorum,
+        )
+        .await
+        {
+            if let Some(ref service) = commit {
+                if commit_path::commit_delete(service, database, name, key.as_bytes(), quorum)
+                    .await
+                    .is_ok()
+                {
+                    let _ = catalog
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .delete_applied(container, key);
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(committed)
 }
 
-fn delete_document(
-    catalog: &mut ContainerCatalog,
+async fn delete_document_async(
+    catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     container: ContainerId,
     key: &str,
     document: &Document,
+    quorum: &str,
 ) -> Result<bool, MongoError> {
-    let state = index_state(catalog, database, name);
-    let deleted = catalog
-        .delete_row(container, key)
-        .map_err(|e| MongoError::new(2, e.to_string()))?;
-    if deleted {
-        if let Some((sidecar, defs)) = state {
-            remove_index_entries(catalog, sidecar, &defs, key, document);
-        }
+    if let Some(ref service) = commit {
+        commit_path::commit_delete(service, database, name, key.as_bytes(), quorum).await?;
+    }
+    let sidecar_name = document_scan::index_sidecar_name(name);
+    let (deleted, index_cleanup) = {
+        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+        let deleted = if commit.is_some() {
+            cat.delete_applied(container, key)
+        } else {
+            return Err(catalog_sync_refused());
+        };
+        let index_cleanup = if deleted {
+            index_state(&cat, database, name)
+        } else {
+            None
+        };
+        (deleted, index_cleanup)
+    };
+    if let Some((sidecar, defs)) = index_cleanup {
+        remove_index_entries_async(
+            catalog,
+            commit.as_ref(),
+            database,
+            &sidecar_name,
+            sidecar,
+            &defs,
+            key,
+            document,
+            quorum,
+        )
+        .await?;
     }
     Ok(deleted)
 }
 
 /// One insert, including the implicit `_id_` guard. Returns the acknowledged
 /// `_id` or the error plus the conflicting value.
-fn insert_one(
+async fn insert_one(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     source: &Document,
-) -> Result<Bson, (MongoError, Option<Bson>)> {
+    quorum: &str,
+) -> Result<(Bson, Option<spacestorage_commit::Committed>), (MongoError, Option<Bson>)> {
     // Non-document containers store the canonical `{_id, value}` fallback: the
     // catalog width for that model does not carry a BSON document.
-    {
+    let fallback_container = {
         let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
-        if let Ok(container) = cat.describe(database, name) {
-            if container.model != L3Model::DocumentStore {
-                let container_id = container.id;
-                drop(cat);
-                let (key, bytes) =
-                    fallback_write(source).map_err(|error| (error, None))?;
-                check_document(limits, &key, &bytes).map_err(|error| (error, None))?;
-                let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-                cat.put(container_id, &key, bytes)
-                    .map_err(|e| (MongoError::new(2, e.to_string()), None))?;
-                return Ok(Bson::String(key));
-            }
-        }
+        cat.describe(database, name)
+            .ok()
+            .filter(|container| container.model != L3Model::DocumentStore)
+            .map(|container| container.id)
+    };
+    if let Some(container_id) = fallback_container {
+        let (key, bytes) = fallback_write(source).map_err(|error| (error, None))?;
+        check_document(limits, &key, &bytes).map_err(|error| (error, None))?;
+        let committed = if let Some(ref service) = commit {
+            let committed = commit_path::commit_bytes(
+                service,
+                database,
+                name,
+                key.as_bytes(),
+                bytes.clone(),
+                quorum,
+            )
+            .await
+            .map_err(|e| (e, None))?;
+            let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+            cat.put_committed(container_id, key.as_bytes(), &bytes, false)
+                .map_err(|e| (MongoError::new(2, e.to_string()), None))?;
+            Some(committed)
+        } else {
+            return Err((catalog_sync_refused(), None));
+        };
+        return Ok((Bson::String(key), committed));
     }
     let document = with_generated_id(source);
     let id = document.get("_id").cloned().unwrap_or(Bson::Null);
@@ -874,44 +1078,86 @@ fn insert_one(
         .to_vec()
         .map_err(|e| (MongoError::new(2, e.to_string()), Some(id.clone())))?;
     check_document(limits, &key, &bytes).map_err(|e| (e, Some(id.clone())))?;
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    let container = match cat.describe(database, name) {
-        Ok(container) => {
-            if container.model != L3Model::DocumentStore {
-                return Err((
-                    MongoError::not_supported(&format!("type:{}", container.model.machine_name())),
-                    Some(id),
-                ));
+    let describe_result = {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        match cat.describe(database, name) {
+            Ok(container) => {
+                if container.model != L3Model::DocumentStore {
+                    return Err((
+                        MongoError::not_supported(&format!(
+                            "type:{}",
+                            container.model.machine_name()
+                        )),
+                        Some(id),
+                    ));
+                }
+                Ok(Some(container.id))
             }
-            container.id
+            Err(spacestorage_types::TypeError::NotFound) => Ok(None),
+            Err(error) => Err((MongoError::new(2, error.to_string()), Some(id.clone()))),
         }
-        Err(spacestorage_types::TypeError::NotFound) => cat
-            .create(
-                database,
-                name,
-                L3Model::DocumentStore,
-                false,
-                None,
-                StorageModeChoice::Persistent,
-            )
-            .map_err(|e| (MongoError::new(2, e.to_string()), Some(id.clone())))?,
-        Err(error) => return Err((MongoError::new(2, error.to_string()), Some(id))),
     };
-    if cat.exists(container, &key).unwrap_or(false) {
+    let container = match describe_result {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            if let Some(ref service) = commit {
+                commit_path::create_committed_container(
+                    service,
+                    catalog,
+                    database,
+                    name,
+                    L3Model::DocumentStore,
+                )
+                .await
+                .map_err(|e| (e, Some(id.clone())))?
+            } else {
+                let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+                cat.create(
+                    database,
+                    name,
+                    L3Model::DocumentStore,
+                    false,
+                    None,
+                    StorageModeChoice::Persistent,
+                )
+                .map_err(|e| (MongoError::new(2, e.to_string()), Some(id.clone())))?
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if catalog
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .exists(container, &key)
+        .unwrap_or(false)
+    {
         return Err((
             MongoError::duplicate_key("_id_", "_id", id.clone()),
             Some(id),
         ));
     }
-    commit_document(&mut cat, database, name, container, &key, None, &document, bytes)
-        .map_err(|e| (e, Some(id.clone())))?;
-    Ok(id)
+    let committed = commit_document_async(
+        catalog,
+        commit,
+        database,
+        name,
+        container,
+        &key,
+        None,
+        &document,
+        bytes,
+        quorum,
+    )
+    .await
+    .map_err(|e| (e, Some(id.clone())))?;
+    Ok((id, committed))
 }
 
 /// `insert` command.
-pub fn insert(
+pub async fn insert(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     documents: &[Document],
@@ -921,7 +1167,11 @@ pub fn insert(
     if documents.len() > MAX_WRITE_BATCH_SIZE {
         return batch_limit_error().into_document();
     }
-    let report = match write_concern_report(body) {
+    let view = match replica_view_for_write(commit.as_ref(), database, name).await {
+        Ok(view) => view,
+        Err(error) => return error.into_document(),
+    };
+    let report = match write_concern_report(body, &view) {
         Ok(report) => report,
         Err(error) => return error.into_document(),
     };
@@ -931,11 +1181,23 @@ pub fn insert(
     let mut inserted = 0i32;
     let mut inserted_ids = Vec::new();
     let mut errors = Vec::new();
+    let mut last_committed = None;
     for (index, document) in documents.iter().enumerate() {
-        match insert_one(catalog, limits, database, name, document) {
-            Ok(id) => {
+        match insert_one(
+            catalog,
+            limits,
+            commit.clone(),
+            database,
+            name,
+            document,
+            &report.quorum,
+        )
+        .await
+        {
+            Ok((id, committed)) => {
                 inserted += 1;
                 inserted_ids.push(id);
+                last_committed = committed;
             }
             Err((error, _)) => {
                 errors.push(write_error(&error, index));
@@ -950,9 +1212,9 @@ pub fn insert(
         reply.insert("insertedIds", Bson::Array(inserted_ids));
     }
     if !errors.is_empty() {
-        reply.insert("writeErrors", Bson::Array(errors));
+        reply.insert("writeErrors", Bson::Array(errors.clone()));
     }
-    with_write_concern(reply, &report)
+    finish_write_reply(reply, &report, last_committed.as_ref(), &errors)
 }
 
 fn query_options(
@@ -1104,10 +1366,19 @@ fn cursor_reply(
     }
 }
 
+fn wants_quorum_read(options: &QueryOptions) -> bool {
+    matches!(
+        &options.quorum_read,
+        spacestorage_query::options::Sourced::Query(level)
+            if level.eq_ignore_ascii_case("quorum")
+    )
+}
+
 /// `find` command.
-pub fn find(
+pub async fn find(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     body: &Document,
@@ -1145,6 +1416,33 @@ pub fn find(
         Ok(options) => options,
         Err(error) => return error.into_document(),
     };
+    if wants_quorum_read(&options) {
+        if let (Some(service), Some(id)) = (&commit, lower::id_equality(&filter)) {
+            let key = catalog_key_from_id(&id);
+            use spacestorage_placement::QuorumLevel;
+            match commit_path::read_point_bytes(
+                service,
+                database,
+                name,
+                key.as_bytes(),
+                QuorumLevel::Quorum,
+            )
+            .await
+            {
+                Ok(Some(bytes)) => {
+                    let document = match Document::from_reader(&bytes[..]) {
+                        Ok(document) => document,
+                        Err(error) => return MongoError::new(2, error.to_string()).into_document(),
+                    };
+                    return cursor_reply(database, name, vec![document], batch_size, cursors);
+                }
+                Ok(None) => {
+                    return cursor_reply(database, name, Vec::new(), batch_size, cursors);
+                }
+                Err(error) => return error.into_document(),
+            }
+        }
+    }
     let plan = match lower::find_plan(
         database,
         name,
@@ -1183,9 +1481,10 @@ pub fn find(
 
 /// `update` command. Returns `(matched, modified, upserted)` counters plus
 /// write errors.
-pub fn update(
+pub async fn update(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     updates: &[Document],
@@ -1195,7 +1494,11 @@ pub fn update(
     if updates.len() > MAX_WRITE_BATCH_SIZE {
         return batch_limit_error().into_document();
     }
-    let report = match write_concern_report(body) {
+    let view = match replica_view_for_write(commit.as_ref(), database, name).await {
+        Ok(view) => view,
+        Err(error) => return error.into_document(),
+    };
+    let report = match write_concern_report(body, &view) {
         Ok(report) => report,
         Err(error) => return error.into_document(),
     };
@@ -1209,7 +1512,19 @@ pub fn update(
     let mut upserted = Vec::new();
     let mut errors = Vec::new();
     for (index, spec) in updates.iter().enumerate() {
-        match update_spec(catalog, limits, database, name, spec, index, &options) {
+        match update_spec(
+            catalog,
+            limits,
+            commit.clone(),
+            database,
+            name,
+            spec,
+            index,
+            &options,
+            &report.quorum,
+        )
+        .await
+        {
             Ok((n, m, up)) => {
                 // An inserting upsert counts as one matched document in the
                 // command reply (`n`), while `nModified` stays 0 (MongoDB).
@@ -1239,20 +1554,22 @@ pub fn update(
         );
     }
     if !errors.is_empty() {
-        reply.insert("writeErrors", Bson::Array(errors));
+        reply.insert("writeErrors", Bson::Array(errors.clone()));
     }
-    with_write_concern(reply, &report)
+    finish_write_reply(reply, &report, None, &errors)
 }
 
 #[allow(clippy::type_complexity)]
-fn update_spec(
+async fn update_spec(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     spec: &Document,
     _index: usize,
     options: &QueryOptions,
+    quorum: &str,
 ) -> Result<(i32, i32, Option<Bson>), MongoError> {
     let filter = spec.get_document("q").cloned().unwrap_or_default();
     let Some(update_doc) = spec.get_document("u").ok() else {
@@ -1262,8 +1579,19 @@ fn update_spec(
         if model != L3Model::DocumentStore {
             let upsert = spec.get_bool("upsert").unwrap_or(false);
             return fallback_update_spec(
-                catalog, limits, database, name, container, model, &filter, update_doc, upsert,
-            );
+                catalog,
+                limits,
+                commit.clone(),
+                database,
+                name,
+                container,
+                model,
+                &filter,
+                update_doc,
+                upsert,
+                quorum,
+            )
+            .await;
         }
     }
     update::validate_update(update_doc)?;
@@ -1280,7 +1608,9 @@ fn update_spec(
         if !upsert {
             return Ok((0, 0, None));
         }
-        let id = upsert_document(catalog, limits, database, name, &filter, update_doc)?;
+        let id =
+            upsert_document(catalog, limits, commit.clone(), database, name, &filter, update_doc, quorum)
+                .await?;
         return Ok((0, 0, Some(id)));
     }
     let Some((container, _)) = collection(catalog, database, name)? else {
@@ -1298,9 +1628,9 @@ fn update_spec(
             != document
                 .to_vec()
                 .map_err(|e| MongoError::new(2, e.to_string()))?;
-        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-        commit_document(
-            &mut cat,
+        commit_document_async(
+            catalog,
+            commit.clone(),
             database,
             name,
             container,
@@ -1308,7 +1638,9 @@ fn update_spec(
             Some(document),
             &updated,
             bytes,
-        )?;
+            quorum,
+        )
+        .await?;
         if changed {
             modified += 1;
         }
@@ -1316,13 +1648,15 @@ fn update_spec(
     Ok((rows.len() as i32, modified, None))
 }
 
-fn upsert_document(
+async fn upsert_document(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     filter: &Document,
     update_doc: &Document,
+    quorum: &str,
 ) -> Result<Bson, MongoError> {
     let mut document = if update::is_replacement(update_doc) {
         let mut replacement = update_doc.clone();
@@ -1346,15 +1680,24 @@ fn upsert_document(
         document = with_generated_id(&document);
     }
     let key = document.get("_id").cloned().unwrap_or(Bson::Null);
-    insert_one(catalog, limits, database, name, &document)
-        .map_err(|(error, _)| error)?;
-    let _ = catalog;
+    insert_one(
+        catalog,
+        limits,
+        commit,
+        database,
+        name,
+        &document,
+        quorum,
+    )
+    .await
+    .map_err(|(error, _)| error)?;
     Ok(key)
 }
 
 /// `delete` command.
-pub fn delete(
+pub async fn delete(
     catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     deletes: &[Document],
@@ -1364,7 +1707,11 @@ pub fn delete(
     if deletes.len() > MAX_WRITE_BATCH_SIZE {
         return batch_limit_error().into_document();
     }
-    let report = match write_concern_report(body) {
+    let view = match replica_view_for_write(commit.as_ref(), database, name).await {
+        Ok(view) => view,
+        Err(error) => return error.into_document(),
+    };
+    let report = match write_concern_report(body, &view) {
         Ok(report) => report,
         Err(error) => return error.into_document(),
     };
@@ -1376,7 +1723,17 @@ pub fn delete(
     let mut deleted = 0i32;
     let mut errors = Vec::new();
     for (index, spec) in deletes.iter().enumerate() {
-        match delete_spec(catalog, database, name, spec, &options) {
+        match delete_spec(
+            catalog,
+            commit.clone(),
+            database,
+            name,
+            spec,
+            &options,
+            &report.quorum,
+        )
+        .await
+        {
             Ok(n) => deleted += n,
             Err(error) => {
                 errors.push(write_error(&error, index));
@@ -1388,15 +1745,16 @@ pub fn delete(
     }
     let mut reply = doc! { "ok": 1.0f64, "n": deleted };
     if !errors.is_empty() {
-        reply.insert("writeErrors", Bson::Array(errors));
+        reply.insert("writeErrors", Bson::Array(errors.clone()));
     }
-    with_write_concern(reply, &report)
+    finish_write_reply(reply, &report, None, &errors)
 }
 
 /// Fallback `update`: only `{_id: <key>}` and `$set: {value: BinData}`.
-fn fallback_update_spec(
+async fn fallback_update_spec(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     container: ContainerId,
@@ -1404,20 +1762,30 @@ fn fallback_update_spec(
     filter: &Document,
     update_doc: &Document,
     upsert: bool,
+    quorum: &str,
 ) -> Result<(i32, i32, Option<Bson>), MongoError> {
-    let _ = (database, name);
     let Some(key) = fallback_id_filter(filter, model)? else {
         return Err(fallback_refusal("filter", model));
     };
     let bytes = fallback_update_bytes(update_doc, model)?;
     check_document(limits, &key, &bytes)?;
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    let exists = cat.exists(container, &key).unwrap_or(false);
+    let exists = catalog
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .exists(container, &key)
+        .unwrap_or(false);
     if !exists && !upsert {
         return Ok((0, 0, None));
     }
-    cat.put(container, &key, bytes)
-        .map_err(|error| MongoError::new(2, error.to_string()))?;
+    if let Some(ref service) = commit {
+        commit_path::commit_bytes(service, database, name, key.as_bytes(), bytes.clone(), quorum)
+            .await?;
+        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+        cat.put_committed(container, key.as_bytes(), &bytes, false)
+            .map_err(|error| MongoError::new(2, error.to_string()))?;
+    } else {
+        return Err(catalog_sync_refused());
+    }
     if exists {
         Ok((1, 1, None))
     } else {
@@ -1425,12 +1793,14 @@ fn fallback_update_spec(
     }
 }
 
-fn delete_spec(
+async fn delete_spec(
     catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     spec: &Document,
     options: &QueryOptions,
+    quorum: &str,
 ) -> Result<i32, MongoError> {
     let filter = spec.get_document("q").cloned().unwrap_or_default();
     let limit = number_i64(spec.get("limit")).unwrap_or(0);
@@ -1441,11 +1811,13 @@ fn delete_spec(
         let Some(key) = fallback_id_filter(&filter, model)? else {
             return Err(fallback_refusal("filter", model));
         };
-        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-        let deleted = cat
-            .delete_row(container, &key)
-            .map_err(|error| MongoError::new(2, error.to_string()))?;
-        return Ok(if deleted { 1 } else { 0 });
+        if let Some(ref service) = commit {
+            commit_path::commit_delete(service, database, name, key.as_bytes(), quorum).await?;
+            let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+            let deleted = cat.delete_applied(container, &key);
+            return Ok(if deleted { 1 } else { 0 });
+        }
+        return Err(catalog_sync_refused());
     }
     let mut rows = matching_rows(catalog, database, name, &filter, options)?;
     if limit == 1 {
@@ -1453,8 +1825,18 @@ fn delete_spec(
     }
     let mut deleted = 0i32;
     for (key, document) in rows {
-        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-        if delete_document(&mut cat, database, name, container, &key, &document)? {
+        if delete_document_async(
+            catalog,
+            commit.clone(),
+            database,
+            name,
+            container,
+            &key,
+            &document,
+            quorum,
+        )
+        .await?
+        {
             deleted += 1;
         }
     }
@@ -1530,9 +1912,10 @@ pub fn kill_cursors(
 }
 
 /// `bulkWrite` command (`MongoDB 5.0+` shape).
-pub fn bulk_write(
+pub async fn bulk_write(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     operations: &[Document],
@@ -1542,7 +1925,11 @@ pub fn bulk_write(
     if operations.len() > MAX_WRITE_BATCH_SIZE {
         return batch_limit_error().into_document();
     }
-    let report = match write_concern_report(body) {
+    let view = match replica_view_for_write(commit.as_ref(), database, name).await {
+        Ok(view) => view,
+        Err(error) => return error.into_document(),
+    };
+    let report = match write_concern_report(body, &view) {
         Ok(report) => report,
         Err(error) => return error.into_document(),
     };
@@ -1574,48 +1961,70 @@ pub fn bulk_write(
             }
             continue;
         };
-        let result = match kind.as_str() {
-            "insertOne" => argument
-                .get_document("document")
-                .map_err(|_| MongoError::operator("insertOne"))
-                .and_then(|document| {
-                    insert_one(catalog, limits, database, name, document)
-                        .map_err(|(error, _)| error)
-                })
-                .map(|id| {
-                    counters.inserted += 1;
-                    counters.inserted_ids.push(id);
-                }),
-            "updateOne" | "updateMany" => {
-                bulk_update(
+        let result: Result<(), MongoError> = match kind.as_str() {
+            "insertOne" => match argument.get_document("document") {
+                Err(_) => Err(MongoError::operator("insertOne")),
+                Ok(document) => match insert_one(
                     catalog,
                     limits,
+                    commit.clone(),
                     database,
                     name,
-                    argument,
-                    kind == "updateMany",
-                    &options,
+                    document,
+                    &report.quorum,
                 )
-                    .map(|(matched, modified, upserted)| {
-                        counters.matched += matched;
-                        counters.modified += modified;
-                        if let Some(id) = upserted {
-                            counters.upserted += 1;
-                            counters.upserted_ids.push((index, id));
-                        }
-                    })
-            }
-            "deleteOne" | "deleteMany" => {
-                bulk_delete(
-                    catalog,
-                    database,
-                    name,
-                    argument,
-                    kind == "deleteMany",
-                    &options,
-                )
-                    .map(|deleted| counters.deleted += deleted)
-            }
+                .await
+                {
+                    Ok((id, _committed)) => {
+                        counters.inserted += 1;
+                        counters.inserted_ids.push(id);
+                        Ok(())
+                    }
+                    Err((error, _)) => Err(error),
+                },
+            },
+            "updateOne" | "updateMany" => match bulk_update(
+                catalog,
+                limits,
+                commit.clone(),
+                database,
+                name,
+                argument,
+                kind == "updateMany",
+                &options,
+                &report.quorum,
+            )
+            .await
+            {
+                Ok((matched, modified, upserted)) => {
+                    counters.matched += matched;
+                    counters.modified += modified;
+                    if let Some(id) = upserted {
+                        counters.upserted += 1;
+                        counters.upserted_ids.push((index, id));
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            "deleteOne" | "deleteMany" => match bulk_delete(
+                catalog,
+                commit.clone(),
+                database,
+                name,
+                argument,
+                kind == "deleteMany",
+                &options,
+                &report.quorum,
+            )
+            .await
+            {
+                Ok(deleted) => {
+                    counters.deleted += deleted;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
             _ => unreachable!("checked above"),
         };
         if let Err(error) = result {
@@ -1649,9 +2058,9 @@ pub fn bulk_write(
         reply.insert("insertedId", first.clone());
     }
     if !errors.is_empty() {
-        reply.insert("writeErrors", Bson::Array(errors));
+        reply.insert("writeErrors", Bson::Array(errors.clone()));
     }
-    with_write_concern(reply, &report)
+    finish_write_reply(reply, &report, None, &errors)
 }
 
 #[derive(Default)]
@@ -1665,14 +2074,16 @@ struct BulkCounters {
     upserted_ids: Vec<(usize, Bson)>,
 }
 
-fn bulk_update(
+async fn bulk_update(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     argument: &Document,
     multi: bool,
     options: &QueryOptions,
+    quorum: &str,
 ) -> Result<(i32, i32, Option<Bson>), MongoError> {
     let filter = argument.get_document("filter").cloned().unwrap_or_default();
     let update_doc = argument
@@ -1691,7 +2102,17 @@ fn bulk_update(
         if !upsert {
             return Ok((0, 0, None));
         }
-        let id = upsert_document(catalog, limits, database, name, &filter, update_doc)?;
+        let id = upsert_document(
+            catalog,
+            limits,
+            commit.clone(),
+            database,
+            name,
+            &filter,
+            update_doc,
+            quorum,
+        )
+        .await?;
         return Ok((0, 0, Some(id)));
     }
     let Some((container, _)) = collection(catalog, database, name)? else {
@@ -1708,9 +2129,9 @@ fn bulk_update(
             != document
                 .to_vec()
                 .map_err(|e| MongoError::new(2, e.to_string()))?;
-        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-        commit_document(
-            &mut cat,
+        commit_document_async(
+            catalog,
+            commit.clone(),
             database,
             name,
             container,
@@ -1718,7 +2139,9 @@ fn bulk_update(
             Some(document),
             &updated,
             bytes,
-        )?;
+            quorum,
+        )
+        .await?;
         if changed {
             modified += 1;
         }
@@ -1726,13 +2149,15 @@ fn bulk_update(
     Ok((rows.len() as i32, modified, None))
 }
 
-fn bulk_delete(
+async fn bulk_delete(
     catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     argument: &Document,
     multi: bool,
     options: &QueryOptions,
+    quorum: &str,
 ) -> Result<i32, MongoError> {
     let filter = argument.get_document("filter").cloned().unwrap_or_default();
     let Some((container, _)) = collection(catalog, database, name)? else {
@@ -1744,8 +2169,18 @@ fn bulk_delete(
     }
     let mut deleted = 0i32;
     for (key, document) in rows {
-        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-        if delete_document(&mut cat, database, name, container, &key, &document)? {
+        if delete_document_async(
+            catalog,
+            commit.clone(),
+            database,
+            name,
+            container,
+            &key,
+            &document,
+            quorum,
+        )
+        .await?
+        {
             deleted += 1;
         }
     }
@@ -1850,12 +2285,14 @@ fn same_index(left: &IndexDef, right: &IndexDef) -> bool {
 }
 
 /// `createIndexes`: validate the whole batch first, then create the sidecar,
-/// write definitions and backfill entries under one catalog write lock.
-pub fn create_indexes(
+/// write definitions and backfill entries through the commit path when wired.
+pub async fn create_indexes(
     catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     body: &Document,
+    quorum: &str,
 ) -> Document {
     let Some((_, model)) = (match collection(catalog, database, name) {
         Ok(found) => found,
@@ -1880,15 +2317,14 @@ pub fn create_indexes(
         }
     }
 
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    let Some(container) = cat.describe(database, name).ok().map(|c| c.id) else {
-        return MongoError::namespace_not_found(&format!("{database}.{name}")).into_document();
+    let (container, existing) = {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(container) = cat.describe(database, name).ok().map(|c| c.id) else {
+            return MongoError::namespace_not_found(&format!("{database}.{name}")).into_document();
+        };
+        let existing = document_scan::index_defs(&cat, database, name);
+        (container, existing)
     };
-    let mode = cat
-        .describe(database, name)
-        .map(|c| c.mode)
-        .unwrap_or(StorageModeChoice::Persistent);
-    let existing = document_scan::index_defs(&cat, database, name);
     let num_before = existing.len() + 1;
     let mut pending = Vec::new();
     for spec in specs {
@@ -1911,32 +2347,47 @@ pub fn create_indexes(
         };
     }
 
-    let sidecar = match document_scan::index_sidecar(&cat, database, name) {
-        Some(id) => id,
-        None => match cat.create(
+    let sidecar_name = document_scan::index_sidecar_name(name);
+    let sidecar = {
+        let existing_sidecar = catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        document_scan::index_sidecar(&existing_sidecar, database, name)
+    };
+    let sidecar = if let Some(id) = sidecar {
+        id
+    } else if let Some(ref service) = commit {
+        match commit_path::create_committed_container(
+            service,
+            catalog,
             database,
-            &document_scan::index_sidecar_name(name),
+            &sidecar_name,
             L3Model::KvStore,
-            false,
-            None,
-            mode,
-        ) {
+        )
+        .await
+        {
             Ok(id) => id,
-            Err(error) => return MongoError::new(2, error.to_string()).into_document(),
-        },
+            Err(error) => return error.into_document(),
+        }
+    } else {
+        return catalog_sync_refused().into_document();
     };
 
     // Backfill rows are read before the definition is written so a unique
     // constraint over existing duplicates fails without leaving an index.
-    let mut documents = Vec::new();
-    for key in cat.keys(container).unwrap_or_default() {
-        let Ok(Some(raw)) = cat.get(container, &key) else {
-            continue;
-        };
-        if let Ok(document) = Document::from_reader(raw) {
-            documents.push((key, document));
+    let documents: Vec<(String, Document)> = {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        let mut documents = Vec::new();
+        for key in cat.keys(container).unwrap_or_default() {
+            let Ok(Some(raw)) = cat.get(container, &key) else {
+                continue;
+            };
+            if let Ok(document) = Document::from_reader(raw) {
+                documents.push((key, document));
+            }
         }
-    }
+        documents
+    };
     for spec in &pending {
         if !spec.def.unique {
             continue;
@@ -1965,14 +2416,45 @@ pub fn create_indexes(
         let bytes = index_definition_document(&spec.def)
             .to_vec()
             .unwrap_or_default();
-        if let Err(error) = cat.put(sidecar, &spec.def.def_key(), bytes) {
-            return MongoError::new(2, error.to_string()).into_document();
+        let def_key = spec.def.def_key();
+        if let Some(ref service) = commit {
+            if let Err(error) = commit_path::commit_bytes(
+                service,
+                database,
+                &sidecar_name,
+                def_key.as_bytes(),
+                bytes.clone(),
+                quorum,
+            )
+            .await
+            {
+                return error.into_document();
+            }
+            if let Err(error) = catalog
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .put_committed(sidecar, def_key.as_bytes(), &bytes, false)
+            {
+                return MongoError::new(2, error.to_string()).into_document();
+            }
+        } else {
+            return catalog_sync_refused().into_document();
         }
         for (key, document) in &documents {
-            if let Err(message) =
-                write_index_entries(&mut cat, sidecar, std::slice::from_ref(&spec.def), key, document)
+            if let Err(error) = write_index_entries_async(
+                catalog,
+                commit.as_ref(),
+                database,
+                &sidecar_name,
+                sidecar,
+                std::slice::from_ref(&spec.def),
+                key,
+                document,
+                quorum,
+            )
+            .await
             {
-                return MongoError::new(2, message).into_document();
+                return error.into_document();
             }
         }
     }
@@ -2019,11 +2501,13 @@ pub fn list_indexes(catalog: &SharedCatalog, database: &str, name: &str) -> Docu
 
 /// `dropIndexes`: one name, a list, or `*`. The implicit `_id_` is never
 /// droppable.
-pub fn drop_indexes(
+pub async fn drop_indexes(
     catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     body: &Document,
+    quorum: &str,
 ) -> Document {
     let Some((_, model)) = (match collection(catalog, database, name) {
         Ok(found) => found,
@@ -2046,33 +2530,64 @@ pub fn drop_indexes(
     if requested.iter().any(|index| index == "_id_") {
         return MongoError::new(72, "cannot_drop:_id_").into_document();
     }
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    let defs = document_scan::index_defs(&cat, database, name);
-    let num_before = defs.len() + 1;
-    let drop_all = requested.iter().any(|index| index == "*");
-    let chosen: Vec<IndexDef> = if drop_all {
-        defs.clone()
-    } else {
-        let mut chosen = Vec::new();
-        for index in &requested {
-            match defs.iter().find(|def| &def.name == index) {
-                Some(def) => chosen.push(def.clone()),
-                None => {
-                    return MongoError::new(27, format!("index_not_found:{index}")).into_document()
+    let sidecar_name = document_scan::index_sidecar_name(name);
+    let (num_before, sidecar, deletes) = {
+        let cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+        let defs = document_scan::index_defs(&cat, database, name);
+        let num_before = defs.len() + 1;
+        let drop_all = requested.iter().any(|index| index == "*");
+        let chosen: Vec<IndexDef> = if drop_all {
+            defs.clone()
+        } else {
+            let mut chosen = Vec::new();
+            for index in &requested {
+                match defs.iter().find(|def| &def.name == index) {
+                    Some(def) => chosen.push(def.clone()),
+                    None => {
+                        return MongoError::new(27, format!("index_not_found:{index}"))
+                            .into_document()
+                    }
                 }
+            }
+            chosen
+        };
+        let sidecar = document_scan::index_sidecar(&cat, database, name);
+        let mut deletes: Vec<String> = Vec::new();
+        if let Some(sidecar) = sidecar {
+            for def in &chosen {
+                deletes.push(def.def_key());
+                let prefix = format!("k/{}/", def.id_hex());
+                deletes.extend(
+                    cat.keys(sidecar)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|entry| entry.starts_with(&prefix)),
+                );
             }
         }
-        chosen
+        (num_before, sidecar, deletes)
     };
-    if let Some(sidecar) = document_scan::index_sidecar(&cat, database, name) {
-        for def in &chosen {
-            let _ = cat.delete_row(sidecar, &def.def_key());
-            let prefix = format!("k/{}/", def.id_hex());
-            for entry in cat.keys(sidecar).unwrap_or_default() {
-                if entry.starts_with(&prefix) {
-                    let _ = cat.delete_row(sidecar, &entry);
+    if let Some(sidecar) = sidecar {
+        if let Some(ref service) = commit {
+            for key in deletes {
+                if let Err(error) = commit_path::commit_delete(
+                    service,
+                    database,
+                    &sidecar_name,
+                    key.as_bytes(),
+                    quorum,
+                )
+                .await
+                {
+                    return error.into_document();
                 }
+                catalog
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .delete_applied(sidecar, &key);
             }
+        } else {
+            return catalog_sync_refused().into_document();
         }
     }
     doc! {
@@ -2099,8 +2614,9 @@ pub const REFUSED_CREATE_OPTIONS: &[&str] = &[
     "validationAction",
 ];
 
-pub fn create_collection(
+pub async fn create_collection(
     catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     body: &Document,
@@ -2125,20 +2641,31 @@ pub fn create_collection(
     if model.schema_required() {
         return MongoError::schema_required(model.machine_name()).into_document();
     }
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    if cat.describe(database, name).is_ok() {
-        return MongoError::namespace_exists(&format!("{database}.{name}")).into_document();
+    {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        if cat.describe(database, name).is_ok() {
+            return MongoError::namespace_exists(&format!("{database}.{name}")).into_document();
+        }
     }
-    match cat.create(
-        database,
-        name,
-        model,
-        false,
-        None,
-        StorageModeChoice::Persistent,
-    ) {
-        Ok(_) => doc! { "ok": 1.0f64 },
-        Err(error) => MongoError::new(2, error.to_string()).into_document(),
+    if let Some(ref service) = commit {
+        match commit_path::create_committed_container(service, catalog, database, name, model).await
+        {
+            Ok(_) => doc! { "ok": 1.0f64 },
+            Err(error) => error.into_document(),
+        }
+    } else {
+        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+        match cat.create(
+            database,
+            name,
+            model,
+            false,
+            None,
+            StorageModeChoice::Persistent,
+        ) {
+            Ok(_) => doc! { "ok": 1.0f64 },
+            Err(error) => MongoError::new(2, error.to_string()).into_document(),
+        }
     }
 }
 
@@ -2221,17 +2748,44 @@ pub fn list_collections(catalog: &SharedCatalog, database: &str, name_only: bool
 
 /// `drop`: the collection and its `__mdb.idx.*` sibling. A missing name is a
 /// no-op success (FR-MDB-035).
-pub fn drop_collection(catalog: &SharedCatalog, database: &str, name: &str) -> Document {
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    match cat.describe(database, name) {
-        Ok(_) => {}
-        Err(spacestorage_types::TypeError::NotFound) => return doc! { "ok": 1.0f64 },
-        Err(error) => return MongoError::new(2, error.to_string()).into_document(),
-    }
-    let indexes_was = 1 + document_scan::index_defs(&cat, database, name).len();
+pub async fn drop_collection(
+    catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
+    database: &str,
+    name: &str,
+) -> Document {
+    let indexes_was = {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        match cat.describe(database, name) {
+            Ok(_) => 1 + document_scan::index_defs(&cat, database, name).len(),
+            Err(spacestorage_types::TypeError::NotFound) => return doc! { "ok": 1.0f64 },
+            Err(error) => return MongoError::new(2, error.to_string()).into_document(),
+        }
+    };
     let sidecar = document_scan::index_sidecar_name(name);
-    let _ = cat.drop_container(database, &sidecar);
-    let _ = cat.drop_container(database, name);
+    if let Some(ref service) = commit {
+        if catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .describe(database, &sidecar)
+            .is_ok()
+        {
+            if let Err(error) =
+                commit_path::drop_committed_container(service, catalog, database, &sidecar).await
+            {
+                return error.into_document();
+            }
+        }
+        if let Err(error) =
+            commit_path::drop_committed_container(service, catalog, database, name).await
+        {
+            return error.into_document();
+        }
+    } else {
+        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+        let _ = cat.drop_container(database, &sidecar);
+        let _ = cat.drop_container(database, name);
+    }
     doc! {
         "ok": 1.0f64,
         "ns": format!("{database}.{name}"),
@@ -2241,21 +2795,37 @@ pub fn drop_collection(catalog: &SharedCatalog, database: &str, name: &str) -> D
 
 /// `dropDatabase`: drop the visible containers of `$db` and their sidecars.
 /// `droppedCollections` lists exactly the user collections removed.
-pub fn drop_database(catalog: &SharedCatalog, database: &str) -> Document {
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    let all: Vec<String> = cat
-        .list()
-        .filter(|container| container.namespace.as_str() == database)
-        .map(|container| container.name.as_str().to_string())
-        .collect();
+pub async fn drop_database(
+    catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
+    database: &str,
+) -> Document {
+    let all: Vec<String> = {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        cat.list()
+            .filter(|container| container.namespace.as_str() == database)
+            .map(|container| container.name.as_str().to_string())
+            .collect()
+    };
     let mut dropped: Vec<String> = all
         .iter()
         .filter(|name| !name.starts_with("__mdb."))
         .cloned()
         .collect();
     dropped.sort();
-    for name in all {
-        let _ = cat.drop_container(database, &name);
+    if let Some(ref service) = commit {
+        for name in &all {
+            if let Err(error) =
+                commit_path::drop_committed_container(service, catalog, database, name).await
+            {
+                return error.into_document();
+            }
+        }
+    } else {
+        let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
+        for name in all {
+            let _ = cat.drop_container(database, &name);
+        }
     }
     doc! {
         "ok": 1.0f64,
@@ -2268,8 +2838,9 @@ pub fn drop_database(catalog: &SharedCatalog, database: &str) -> Document {
 
 /// `renameCollection` (already authorized on both sides by the handler). Same
 /// namespace only; the index sibling follows; `dropTarget` replaces the target.
-pub fn rename_collection(
+pub async fn rename_collection(
     catalog: &SharedCatalog,
+    commit: Option<Arc<dyn CommitService>>,
     source_namespace: &str,
     source: &str,
     target_namespace: &str,
@@ -2279,11 +2850,159 @@ pub fn rename_collection(
     if source_namespace != target_namespace {
         return MongoError::not_supported("renameCollection").into_document();
     }
-    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
-    if cat.describe(source_namespace, source).is_err() {
-        return MongoError::namespace_not_found(&format!("{source_namespace}.{source}"))
-            .into_document();
+    let source_model = {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        if cat.describe(source_namespace, source).is_err() {
+            return MongoError::namespace_not_found(&format!("{source_namespace}.{source}"))
+                .into_document();
+        }
+        if cat.describe(target_namespace, target).is_ok() && !drop_target {
+            return MongoError::namespace_exists(&format!("{target_namespace}.{target}"))
+                .into_document();
+        }
+        cat.describe(source_namespace, source)
+            .map(|c| c.model)
+            .expect("checked above")
+    };
+    if let Some(ref service) = commit {
+        let old_sidecar = document_scan::index_sidecar_name(source);
+        let new_sidecar = document_scan::index_sidecar_name(target);
+        let had_sidecar = catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .describe(source_namespace, &old_sidecar)
+            .is_ok();
+        let main_rows = match commit_path::inventory_committed_rows(
+            service,
+            catalog,
+            source_namespace,
+            source,
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => return error.into_document(),
+        };
+        let sidecar_rows = if had_sidecar {
+            Some(
+                match commit_path::inventory_committed_rows(
+                    service,
+                    catalog,
+                    source_namespace,
+                    &old_sidecar,
+                )
+                .await
+                {
+                    Ok(rows) => rows,
+                    Err(error) => return error.into_document(),
+                },
+            )
+        } else {
+            None
+        };
+        if drop_target {
+            if catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .describe(target_namespace, target)
+                .is_ok()
+            {
+                let target_sidecar = document_scan::index_sidecar_name(target);
+                if let Err(error) = commit_path::drop_committed_container(
+                    service,
+                    catalog,
+                    target_namespace,
+                    &target_sidecar,
+                )
+                .await
+                {
+                    return error.into_document();
+                }
+                if let Err(error) = commit_path::drop_committed_container(
+                    service,
+                    catalog,
+                    target_namespace,
+                    target,
+                )
+                .await
+                {
+                    return error.into_document();
+                }
+            }
+        }
+        if let Err(error) = commit_path::create_committed_container(
+            service,
+            catalog,
+            target_namespace,
+            target,
+            source_model,
+        )
+        .await
+        {
+            return error.into_document();
+        }
+        if had_sidecar {
+            if let Err(error) = commit_path::create_committed_container(
+                service,
+                catalog,
+                target_namespace,
+                &new_sidecar,
+                L3Model::KvStore,
+            )
+            .await
+            {
+                return error.into_document();
+            }
+        }
+        let new_id = spacestorage_types::container_id_for(target_namespace, target);
+        if let Err(error) = commit_path::recommit_and_project_rows(
+            service,
+            catalog,
+            target_namespace,
+            target,
+            new_id,
+            &main_rows,
+        )
+        .await
+        {
+            return error.into_document();
+        }
+        if let Some(rows) = sidecar_rows.as_ref() {
+            let sidecar_id =
+                spacestorage_types::container_id_for(target_namespace, &new_sidecar);
+            if let Err(error) = commit_path::recommit_and_project_rows(
+                service,
+                catalog,
+                target_namespace,
+                &new_sidecar,
+                sidecar_id,
+                rows,
+            )
+            .await
+            {
+                return error.into_document();
+            }
+        }
+        if had_sidecar {
+            if let Err(error) = commit_path::drop_committed_container(
+                service,
+                catalog,
+                source_namespace,
+                &old_sidecar,
+            )
+            .await
+            {
+                return error.into_document();
+            }
+        }
+        if let Err(error) =
+            commit_path::drop_committed_container(service, catalog, source_namespace, source).await
+        {
+            return error.into_document();
+        }
+        return doc! { "ok": 1.0f64 };
     }
+    let mut cat = catalog.write().unwrap_or_else(|e| e.into_inner());
     if cat.describe(target_namespace, target).is_ok() {
         if !drop_target {
             return MongoError::namespace_exists(&format!("{target_namespace}.{target}"))
@@ -2388,9 +3107,10 @@ pub fn db_stats(catalog: &SharedCatalog, database: &str) -> Document {
 
 /// `aggregate`: lower the closed pipeline, execute it through the document
 /// executor, and return the materialized result as a cursor.
-pub fn aggregate(
+pub async fn aggregate(
     catalog: &SharedCatalog,
     limits: &LimitServices,
+    _commit: Option<Arc<dyn CommitService>>,
     database: &str,
     name: &str,
     body: &Document,
@@ -2578,10 +3298,43 @@ mod tests {
     }
 
     #[test]
-    fn refused_fields_exclude_a_bare_lsid_and_include_txn_fields() {
+    fn write_concern_report_from_replica_view() {
+        use spacestorage_commit::{PinnedReplica, ReplicaView};
+        use uuid::Uuid;
+
+        let view = ReplicaView::new(
+            [
+                PinnedReplica {
+                    node_id: Uuid::nil(),
+                    durable_eligible: true,
+                },
+                PinnedReplica {
+                    node_id: Uuid::nil(),
+                    durable_eligible: true,
+                },
+                PinnedReplica {
+                    node_id: Uuid::nil(),
+                    durable_eligible: true,
+                },
+            ],
+            StorageModeChoice::Persistent,
+        );
+        let report = write_concern_report(
+            &doc! { "writeConcern": { "w": "majority" } },
+            &view,
+        )
+        .expect("majority");
+        assert_eq!(report.effective_w, 2);
+        let too_many = write_concern_report(&doc! { "writeConcern": { "w": 4i32 } }, &view)
+            .expect_err("w above eligible");
+        assert_eq!(too_many.errmsg, "quorum_unsatisfiable:4");
+    }
+
+    #[test]
+    fn refused_fields_include_session_fields() {
         assert_eq!(
             refused_field(&doc! { "insert": "c", "lsid": { "id": 1 } }),
-            None
+            Some("lsid")
         );
         assert_eq!(
             refused_field(&doc! { "insert": "c", "txnNumber": 1i64 }),

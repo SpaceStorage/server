@@ -4,6 +4,8 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+
+use spacestorage_commit::CommitService;
 use std::task::{Context, Poll};
 
 use bson::{Bson, Document};
@@ -17,6 +19,7 @@ use crate::auth::{
     DatabaseScope, MongoDbAuth, ScramConversation, command_authorized, sasl_continue, sasl_start,
 };
 use crate::command;
+use crate::commit_path;
 use crate::cursor::CursorMap;
 use crate::error::MongoError;
 use crate::wire::{self, FrameError, OpMsg};
@@ -54,6 +57,7 @@ pub struct MongoDbHandler {
     pub limits: LimitServices,
     pub auth: Arc<MongoDbAuth>,
     pub profile: DialectProfile,
+    pub commit: Option<Arc<dyn CommitService>>,
     /// Server default command deadline when the client omits `maxTimeMS`
     /// (FR-MDB-045): 30 s unless a test seam overrides it.
     pub default_timeout: std::time::Duration,
@@ -66,6 +70,7 @@ impl MongoDbHandler {
             limits: LimitServices::built_in(),
             auth,
             profile: DialectProfile::CompleteProduct,
+            commit: None,
             default_timeout: std::time::Duration::from_secs(30),
         }
     }
@@ -80,8 +85,15 @@ impl MongoDbHandler {
             limits,
             auth,
             profile: DialectProfile::CompleteProduct,
+            commit: None,
             default_timeout: std::time::Duration::from_secs(30),
         }
+    }
+
+    /// Wire the node's neutral commit service (`030` phase 8).
+    pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 
     /// Test seam for the built-in 30 s default (T053); production uses
@@ -182,7 +194,7 @@ impl MongoDbHandler {
                 Err(_) => break,
             };
             let request_id = msg.header.request_id;
-            let (reply, close) = self.dispatch(&mut session, &msg);
+            let (reply, close) = self.dispatch(&mut session, &msg).await;
             let _ = writer
                 .write_all(&wire::encode_reply(request_id, request_id, &reply))
                 .await;
@@ -196,17 +208,17 @@ impl MongoDbHandler {
     }
 
     /// Classify before execute (research R10). Returns `(reply, close)`.
-    fn dispatch(&self, session: &mut Session, msg: &OpMsg) -> (Document, bool) {
+    async fn dispatch(&self, session: &mut Session, msg: &OpMsg) -> (Document, bool) {
         let op = msg.command_name().unwrap_or("unknown").to_string();
         let namespace = command::command_database(&msg.body).unwrap_or("admin").to_string();
         let started = std::time::Instant::now();
-        let (reply, close) = self.dispatch_inner(session, msg);
+        let (reply, close) = self.dispatch_inner(session, msg).await;
         record_command(&namespace, &op, started.elapsed(), &reply);
         (reply, close)
     }
 
     /// The classifier/dispatcher proper.
-    fn dispatch_inner(&self, session: &mut Session, msg: &OpMsg) -> (Document, bool) {
+    async fn dispatch_inner(&self, session: &mut Session, msg: &OpMsg) -> (Document, bool) {
         if let Some(flag) = wire::refused_flag(msg.flags) {
             return (MongoError::protocol(flag).into_document(), true);
         }
@@ -232,7 +244,11 @@ impl MongoDbHandler {
                 let Some(login) = session.login.clone() else {
                     return (MongoError::unauthorized(database).into_document(), false);
                 };
-                (self.data_command(name, &login, database, session, msg), false)
+                (
+                    self.data_command(name, &login, database, session, msg)
+                        .await,
+                    false,
+                )
             }
             DatabaseScope::Admin => {
                 // `renameCollection` authorizes both sides inside the helper.
@@ -246,7 +262,10 @@ impl MongoDbHandler {
                         let log_name = msg.body.get_str("getLog").unwrap_or_default();
                         (command::get_log_reply(log_name), false)
                     }
-                    _ => (self.rename_command(&login, msg), false),
+                    _ => (
+                        self.rename_command(&login, msg).await,
+                        false,
+                    ),
                 }
             }
             DatabaseScope::Db => {
@@ -258,7 +277,11 @@ impl MongoDbHandler {
                 if !command_authorized(&self.auth, &login, database) {
                     return (MongoError::unauthorized(database).into_document(), false);
                 }
-                (self.data_command(name, &login, database, session, msg), false)
+                (
+                    self.data_command(name, &login, database, session, msg)
+                        .await,
+                    false,
+                )
             }
         }
     }
@@ -340,7 +363,7 @@ impl MongoDbHandler {
 
     /// `renameCollection`: `admin`-scoped, both source and target authorized
     /// before any catalog mutation (FR-MDB-081).
-    fn rename_command(&self, login: &str, msg: &OpMsg) -> Document {
+    async fn rename_command(&self, login: &str, msg: &OpMsg) -> Document {
         let body = &msg.body;
         let Ok(source) = body.get_str("renameCollection") else {
             return MongoError::operator("renameCollection").into_document();
@@ -362,12 +385,14 @@ impl MongoDbHandler {
         }
         command::rename_collection(
             &self.catalog,
+            self.commit.clone(),
             source_namespace,
             source_name,
             target_namespace,
             target_name,
             body.get_bool("dropTarget").unwrap_or(false),
         )
+        .await
     }
 
     /// Data commands. The handler extracts the request documents (kind-1
@@ -375,7 +400,7 @@ impl MongoDbHandler {
     /// lowers to IR or reads the catalog. Existence semantics stated without a
     /// container (`update`/`delete` on a missing collection) are handled there
     /// (FR-MDB-035).
-    fn data_command(
+    async fn data_command(
         &self,
         name: &str,
         login: &str,
@@ -407,36 +432,42 @@ impl MongoDbHandler {
                 command::insert(
                     &self.catalog,
                     &self.limits,
+                    self.commit.clone(),
                     database,
                     collection,
                     &documents,
                     request_ordered(msg),
                     &msg.body,
                 )
+                .await
             }
             "find" => {
                 let collection = msg.body.get_str("find").unwrap_or_default();
                 command::find(
                     &self.catalog,
                     &self.limits,
+                    self.commit.clone(),
                     database,
                     collection,
                     &msg.body,
                     &mut session.cursors,
                     self.default_timeout,
                 )
+                .await
             }
             "aggregate" => {
                 let collection = msg.body.get_str("aggregate").unwrap_or_default();
                 command::aggregate(
                     &self.catalog,
                     &self.limits,
+                    self.commit.clone(),
                     database,
                     collection,
                     &msg.body,
                     &mut session.cursors,
                     self.default_timeout,
                 )
+                .await
             }
             "explain" => match msg.body.get_document("explain") {
                 Ok(inner) => command::explain(&self.catalog, database, inner),
@@ -444,13 +475,28 @@ impl MongoDbHandler {
             },
             "create" => {
                 let collection = msg.body.get_str("create").unwrap_or_default();
-                command::create_collection(&self.catalog, database, collection, &msg.body)
+                command::create_collection(
+                    &self.catalog,
+                    self.commit.clone(),
+                    database,
+                    collection,
+                    &msg.body,
+                )
+                .await
             }
             "drop" => {
                 let collection = msg.body.get_str("drop").unwrap_or_default();
-                command::drop_collection(&self.catalog, database, collection)
+                command::drop_collection(
+                    &self.catalog,
+                    self.commit.clone(),
+                    database,
+                    collection,
+                )
+                .await
             }
-            "dropDatabase" => command::drop_database(&self.catalog, database),
+            "dropDatabase" => {
+                command::drop_database(&self.catalog, self.commit.clone(), database).await
+            }
             "listCollections" => command::list_collections(
                 &self.catalog,
                 database,
@@ -468,7 +514,28 @@ impl MongoDbHandler {
             "dbStats" => command::db_stats(&self.catalog, database),
             "createIndexes" => {
                 let collection = msg.body.get_str("createIndexes").unwrap_or_default();
-                command::create_indexes(&self.catalog, database, collection, &msg.body)
+                let view = match &self.commit {
+                    Some(service) => {
+                        match commit_path::replica_view_for(service, database, collection).await {
+                            Ok(view) => view,
+                            Err(error) => return error.into_document(),
+                        }
+                    }
+                    None => commit_path::single_node_view(),
+                };
+                let report = match command::write_concern_report(&msg.body, &view) {
+                    Ok(report) => report,
+                    Err(error) => return error.into_document(),
+                };
+                command::create_indexes(
+                    &self.catalog,
+                    self.commit.clone(),
+                    database,
+                    collection,
+                    &msg.body,
+                    &report.quorum,
+                )
+                .await
             }
             "listIndexes" => {
                 let collection = msg.body.get_str("listIndexes").unwrap_or_default();
@@ -476,7 +543,28 @@ impl MongoDbHandler {
             }
             "dropIndexes" => {
                 let collection = msg.body.get_str("dropIndexes").unwrap_or_default();
-                command::drop_indexes(&self.catalog, database, collection, &msg.body)
+                let view = match &self.commit {
+                    Some(service) => {
+                        match commit_path::replica_view_for(service, database, collection).await {
+                            Ok(view) => view,
+                            Err(error) => return error.into_document(),
+                        }
+                    }
+                    None => commit_path::single_node_view(),
+                };
+                let report = match command::write_concern_report(&msg.body, &view) {
+                    Ok(report) => report,
+                    Err(error) => return error.into_document(),
+                };
+                command::drop_indexes(
+                    &self.catalog,
+                    self.commit.clone(),
+                    database,
+                    collection,
+                    &msg.body,
+                    &report.quorum,
+                )
+                .await
             }
             "update" => {
                 let collection = msg.body.get_str("update").unwrap_or_default();
@@ -484,24 +572,28 @@ impl MongoDbHandler {
                 command::update(
                     &self.catalog,
                     &self.limits,
+                    self.commit.clone(),
                     database,
                     collection,
                     &updates,
                     request_ordered(msg),
                     &msg.body,
                 )
+                .await
             }
             "delete" => {
                 let collection = msg.body.get_str("delete").unwrap_or_default();
                 let deletes = request_documents(msg, "deletes");
                 command::delete(
                     &self.catalog,
+                    self.commit.clone(),
                     database,
                     collection,
                     &deletes,
                     request_ordered(msg),
                     &msg.body,
                 )
+                .await
             }
             "bulkWrite" => {
                 let collection = msg.body.get_str("bulkWrite").unwrap_or_default();
@@ -509,12 +601,14 @@ impl MongoDbHandler {
                 command::bulk_write(
                     &self.catalog,
                     &self.limits,
+                    self.commit.clone(),
                     database,
                     collection,
                     &operations,
                     request_ordered(msg),
                     &msg.body,
                 )
+                .await
             }
             "getMore" => {
                 let collection = msg.body.get_str("collection").unwrap_or_default();

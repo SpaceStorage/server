@@ -141,6 +141,24 @@ pub fn spawn_timeseries_job_tick(node: Arc<Node>, engines: EngineRegistry) {
     });
 }
 
+/// Keep the daemon time-series registry aligned with catalog containers.
+pub fn spawn_timeseries_reconcile(node: Arc<Node>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::debug!("timeseries reconcile deferred: no tokio runtime");
+        return;
+    };
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(TIMESERIES_JOB_TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(error) = node.timeseries.reconcile().await {
+                tracing::warn!(%error, "timeseries reconcile failed");
+            }
+        }
+    });
+}
+
 /// How often the MongoDB TTL sweep runs (`026` T069).
 pub const MONGODB_TTL_TICK: Duration = Duration::from_secs(30);
 
@@ -169,13 +187,25 @@ pub fn spawn_mongodb_ttl_tick(node: Arc<Node>) {
                 .map(|elapsed| elapsed.as_millis() as i64)
                 .unwrap_or(0);
             let catalog = Arc::clone(&node.catalog);
-            let removed = match catalog.write() {
-                Ok(mut cat) => {
-                    spacestorage_query::document_scan::sweep_expired_by_namespace(&mut cat, now)
-                }
-                Err(poisoned) => {
-                    let mut cat = poisoned.into_inner();
-                    spacestorage_query::document_scan::sweep_expired_by_namespace(&mut cat, now)
+            let commit = node
+                .commit
+                .read()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(Arc::clone));
+            let removed = if let Some(commit) = commit {
+                spacestorage_query::document_scan::sweep_expired_committed(
+                    &catalog, commit, now, "QUORUM",
+                )
+                .await
+            } else {
+                match catalog.write() {
+                    Ok(mut cat) => {
+                        spacestorage_query::document_scan::sweep_expired_by_namespace(&mut cat, now)
+                    }
+                    Err(poisoned) => {
+                        let mut cat = poisoned.into_inner();
+                        spacestorage_query::document_scan::sweep_expired_by_namespace(&mut cat, now)
+                    }
                 }
             };
             let total: usize = removed.iter().map(|(_, count)| *count).sum();

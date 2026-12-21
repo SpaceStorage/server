@@ -9,6 +9,12 @@ Generated from `specs/022-webdav-protocol/contracts/capability-matrix.md` by `sc
 
 Suite A marks are true for Supported rows when this file is regenerated after a green `dialect_webdav_*` run. Suite B is true only when every `tests/webdav-interop/matrix/results.json` row passed.
 
+**Possibly stale collection walks (`030` FR-014).** `PROPFIND` with
+`Depth: infinity` walks the local object tree (capped at 10 000 entries). It
+does not claim an applied quorum level and may be stale relative to recent
+writes or another replica; use depth-zero / depth-one `PROPFIND` or a point read
+when you need a counted level.
+
 | Capability | Status | Suite A | Suite B | Notes |
 |---|---|---|---|---|
 | OPTIONS | supported | true | true | `OPTIONS /` — `DAV: 1, 2`, `Allow`, `MS-Author-Via: DAV`; `401` when auth required |

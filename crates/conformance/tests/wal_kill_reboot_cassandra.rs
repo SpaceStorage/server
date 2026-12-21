@@ -2,8 +2,8 @@
 
 mod support;
 
-use spacestorage_handler_cassandra::{CassandraReply, SessionState, dispatch};
-use std::sync::Arc;
+use spacestorage_handler_cassandra::{CassandraReply, dispatch_async};
+use support::lab_session::cassandra_session;
 use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
@@ -14,16 +14,16 @@ async fn wal_kill_reboot_reread_cassandra_content() {
     commit_container(&lab, "demo", "wal_cql", "kv_store").await;
 
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = cassandra_session(&lab);
         assert!(matches!(
-            dispatch(&mut s, "CREATE", &["TABLE", "wal_cql"]),
+            dispatch_async(&mut s, "CREATE", &["TABLE", "wal_cql"]).await,
             CassandraReply::Ok
         ));
         assert!(matches!(
-            dispatch(&mut s, "INSERT", &["wal_cql", "k1", "wal-cql-payload"]),
+            dispatch_async(&mut s, "INSERT", &["wal_cql", "k1", "wal-cql-payload"]).await,
             CassandraReply::Ok
         ));
-        match dispatch(&mut s, "SELECT", &["wal_cql", "k1"]) {
+        match dispatch_async(&mut s, "SELECT", &["wal_cql", "k1"]).await {
             CassandraReply::Rows(r) => assert_eq!(r[0].1, "wal-cql-payload"),
             other => panic!("pre-kill SELECT: {other:?}"),
         }
@@ -31,8 +31,8 @@ async fn wal_kill_reboot_reread_cassandra_content() {
 
     let lab = reboot_with_storage(lab).await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
-        match dispatch(&mut s, "SELECT", &["wal_cql", "k1"]) {
+        let mut s = cassandra_session(&lab);
+        match dispatch_async(&mut s, "SELECT", &["wal_cql", "k1"]).await {
             CassandraReply::Rows(r) => {
                 assert_eq!(r.len(), 1, "CQL row must survive kill→reboot");
                 assert_eq!(r[0].1, "wal-cql-payload");
@@ -50,14 +50,14 @@ async fn wal_kill_reboot_cassandra_multi_key_acked_survive() {
     commit_container(&lab, "demo", "wal_multi", "kv_store").await;
 
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = cassandra_session(&lab);
         assert!(matches!(
-            dispatch(&mut s, "CREATE", &["TABLE", "wal_multi"]),
+            dispatch_async(&mut s, "CREATE", &["TABLE", "wal_multi"]).await,
             CassandraReply::Ok
         ));
         for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
             assert!(matches!(
-                dispatch(&mut s, "INSERT", &["wal_multi", k, v]),
+                dispatch_async(&mut s, "INSERT", &["wal_multi", k, v]).await,
                 CassandraReply::Ok
             ));
         }
@@ -65,9 +65,9 @@ async fn wal_kill_reboot_cassandra_multi_key_acked_survive() {
 
     let lab = reboot_with_storage(lab).await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = cassandra_session(&lab);
         for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
-            match dispatch(&mut s, "SELECT", &["wal_multi", k]) {
+            match dispatch_async(&mut s, "SELECT", &["wal_multi", k]).await {
                 CassandraReply::Rows(r) => {
                     assert_eq!(r[0].1, v, "durable-acked CQL key {k} must survive reboot")
                 }

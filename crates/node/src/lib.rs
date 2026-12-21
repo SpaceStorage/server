@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod buffer;
 pub mod commit;
+pub mod engine_mount;
 pub mod effective;
 pub mod entrypoint;
 pub mod handler;
@@ -39,6 +40,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 pub struct Node {
     pub config_path: PathBuf,
@@ -94,6 +96,8 @@ pub struct Node {
     >,
     /// Base data directory the Cassandra engine opens (`<dir>/cassandra`).
     cassandra_data_dir: PathBuf,
+    /// Membership id for Redis mutable-key leases; filled before ready.
+    redis_key_lease_holder: Arc<std::sync::RwLock<Option<Uuid>>>,
     /// Admin UI (009 slice 11).
     pub admin_ui: Arc<std::sync::RwLock<spacestorage_admin_ui::AdminUiState>>,
     /// `014` SessionToken store for admin/UI bearer sessions.
@@ -120,6 +124,11 @@ pub struct Node {
     pub drain_flag: Arc<AtomicBool>,
     /// Process-local connection / query admission counters (015 FR-011).
     pub session_counters: Arc<spacestorage_compat::SessionCounters>,
+    /// Vector engine slot filled during startup (`020` FR-120). Handlers hold a
+    /// [`engine_mount::SlotVectorCapability`] that reads this slot.
+    pub vector: Arc<std::sync::RwLock<Option<Arc<spacestorage_vector::VectorEngine>>>>,
+    /// Shared Prometheus / dialect time-series registry (`021` FR-116).
+    pub timeseries: engine_mount::TimeseriesHub,
     /// The node's one `030` commit service.
     ///
     /// `Some` for every release profile above `first-binary`, filled in
@@ -138,13 +147,10 @@ pub struct Node {
 /// the process is built, and not by a build feature or a `storage {}` key that
 /// an operator could use to re-open a local acknowledgement path.
 ///
-/// `030` T030 builds the daemon-set seam and the refusal; the flag itself is
-/// armed by T120 at the end of phase 8. It stays `false` until then because the
-/// six protocol handlers still write through the synchronous catalog until
-/// phases 4–8 convert them; arming it earlier would turn every protocol write
-/// into `commit_requires_async` while phases 3–7 are still landing.
+/// `030` T030 builds the daemon-set seam and the refusal; T120 arms the flag
+/// once every protocol surface commits through [`CommitService`].
 pub fn commit_path_production(_cfg: &NodeConfig) -> bool {
-    false
+    true
 }
 
 impl Node {
@@ -173,7 +179,33 @@ impl Node {
                 }
             }
         }
+        let snapshot = self.config.load();
+        let mut membership_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, snapshot.node_name.as_bytes());
+        if let Some(svc) = self.membership.read().await.as_ref() {
+            if let Some(id) = svc.node_id() {
+                membership_id = id;
+            }
+        }
+        config.node.host_id = membership_id;
         let engine = CassandraEngine::open(config)
+            .await
+            .map_err(|error| error.to_string())?;
+        let engine = if let Some(commit) = self.commit.read().ok().and_then(|slot| slot.clone()) {
+            let engine = engine.with_commit(commit);
+            if let Ok(catalog) = self.catalog.read() {
+                engine.recover_from_catalog(&catalog);
+            }
+            engine
+        } else {
+            engine
+        };
+        let committed_tables: Vec<spacestorage_types::ContainerDefinitionRecord> =
+            match self.controlplane.read().await.as_ref() {
+                Some(cp) => cp.cluster_snapshot().containers.values().cloned().collect(),
+                None => Vec::new(),
+            };
+        engine
+            .merge_committed_schema(&committed_tables)
             .await
             .map_err(|error| error.to_string())?;
         *guard = Some(Arc::clone(&engine));
@@ -250,6 +282,7 @@ impl Node {
             .unwrap_or_else(|| "default".into());
         let buffers = BufferRegistry::from_config(&cfg);
         let effective = EffectiveStore::new(&cfg, worker_threads, &threads_source, vec![]);
+        let storage_data_dir = cfg.storage_data_dir.as_ref().map(PathBuf::from);
         let cassandra_data_dir = cfg
             .storage_data_dir
             .as_ref()
@@ -390,6 +423,7 @@ impl Node {
             jobs,
             cassandra: Arc::new(tokio::sync::RwLock::new(None)),
             cassandra_data_dir,
+            redis_key_lease_holder: Arc::new(std::sync::RwLock::new(None)),
             admin_ui,
             sessions,
             principals,
@@ -407,6 +441,12 @@ impl Node {
             drain_flag: Arc::new(AtomicBool::new(false)),
             session_counters: Arc::new(spacestorage_compat::SessionCounters::new()),
             commit: Arc::new(std::sync::RwLock::new(None)),
+            vector: Arc::new(std::sync::RwLock::new(None)),
+            timeseries: engine_mount::TimeseriesHub::new(
+                spacestorage_handler_prometheus::EngineRegistry::new(),
+                Arc::clone(&catalog),
+                storage_data_dir.clone(),
+            ),
         });
         // `030` T025: build the one commit service now, after `Arc<Node>` exists
         // and before any handler can be registered. The backend resolves the
@@ -455,9 +495,11 @@ impl Node {
             let node_commit = node.commit.read().ok().and_then(|slot| slot.clone());
             // 020 T108: one shared vector engine, injected into every protocol
             // session so a collection created in one dialect is reachable in all
-            // four (FR-133). It stays out of the first-binary release.
+            // four (FR-133). The slot is filled during startup with a persistent
+            // engine when `storage.data_dir` is set (`020` FR-120).
             let vector: spacestorage_query::capability::SharedVectorCapability =
-                Arc::new(spacestorage_vector::VectorEngine::new());
+                engine_mount::shared_vector_slot(Arc::clone(&node.vector));
+            let timeseries = engine_mount::shared_timeseries_hub(node.timeseries.clone());
             let mut pg_handler = postgresql::PostgresqlPortHandler::with_namespace_control(
                 Arc::clone(&node.catalog),
                 CLIENT_RELEASE,
@@ -484,21 +526,25 @@ impl Node {
             )
             .with_node_info(redis_info)
             .with_max_block(redis_max_block)
-            .with_vector(Arc::clone(&vector));
+            .with_vector(Arc::clone(&vector))
+            .with_key_lease_holder(Arc::clone(&node.redis_key_lease_holder));
             if let Some(commit) = node_commit.clone() {
                 redis_handler = redis_handler.with_commit(commit);
             }
             reg.register(Arc::new(redis_handler)).unwrap();
-            reg.register(Arc::new(
+            let mut cassandra_handler =
                 crate::handler::cassandra::CassandraPortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
                     Arc::clone(&node.controlplane),
                     Arc::clone(&node.tenancy),
                 )
-                .with_engine_handle(Arc::clone(&node.cassandra)),
-            ))
-            .unwrap();
+                .with_engine_handle(Arc::clone(&node.cassandra))
+                .with_timeseries(Arc::clone(&timeseries));
+            if let Some(commit) = node_commit.clone() {
+                cassandra_handler = cassandra_handler.with_commit(commit);
+            }
+            reg.register(Arc::new(cassandra_handler)).unwrap();
             // 023 T064/T065: the node's single search engine is injected here; a
             // node without one keeps the handler registered and refuses every
             // route with `503 search_engine_unavailable` naming the reason.
@@ -531,7 +577,8 @@ impl Node {
                     Arc::clone(&node.controlplane),
                     Arc::clone(&node.tenancy),
                 )
-                .with_columnar_slot(Arc::clone(&node.columnar));
+                .with_columnar_slot(Arc::clone(&node.columnar))
+                .with_timeseries(Arc::clone(&timeseries));
             #[cfg(feature = "clickhouse")]
             let clickhouse_native = clickhouse_native.with_auth(Arc::clone(&clickhouse_auth));
             reg.register(Arc::new(clickhouse_native)).unwrap();
@@ -542,7 +589,8 @@ impl Node {
                     Arc::clone(&node.controlplane),
                     Arc::clone(&node.tenancy),
                 )
-                .with_columnar_slot(Arc::clone(&node.columnar));
+                .with_columnar_slot(Arc::clone(&node.columnar))
+                .with_timeseries(Arc::clone(&timeseries));
             #[cfg(feature = "clickhouse")]
             let clickhouse_http = clickhouse_http.with_auth(Arc::clone(&clickhouse_auth));
             reg.register(Arc::new(clickhouse_http)).unwrap();
@@ -557,8 +605,11 @@ impl Node {
                 Arc::clone(&node.catalog),
                 limit_services.clone(),
                 Arc::clone(&node.tenancy),
-            );
-            if let Some(commit) = node_commit {
+            )
+            .with_vector(Arc::clone(&vector));
+            s3_handler = s3_handler.with_timeseries(Arc::clone(&timeseries));
+            webdav_handler = webdav_handler.with_timeseries(Arc::clone(&timeseries));
+            if let Some(commit) = node_commit.clone() {
                 s3_handler = s3_handler.with_commit(Arc::clone(&commit));
                 webdav_handler = webdav_handler.with_commit(commit);
             }
@@ -568,22 +619,26 @@ impl Node {
                 node: Arc::clone(&node),
             }))
             .unwrap();
-            let prometheus =
-                crate::handler::prometheus::PrometheusPortHandler::from_config(&node.config.load());
+            let prometheus = crate::handler::prometheus::PrometheusPortHandler::from_config_with_registry(
+                &node.config.load(),
+                node.timeseries.registry.clone(),
+            );
             // `021` T151: the scheduled rollup/retention tick shares this
             // entrypoint's engine registry, so the job runs over exactly the
             // containers the Prometheus surface serves.
             crate::job_driver::spawn_timeseries_job_tick(Arc::clone(&node), prometheus.registry());
+            crate::job_driver::spawn_timeseries_reconcile(Arc::clone(&node));
             reg.register(Arc::new(prometheus)).unwrap();
             // `026` T024: dedicated MongoDB OP_MSG port on its own entrypoint.
-            reg.register(Arc::new(
-                crate::handler::mongodb::MongoDbPortHandler::with_limits(
-                    Arc::clone(&node.catalog),
-                    crate::handler::mongodb::bootstrap_mongodb_auth(),
-                    limit_services.clone(),
-                ),
-            ))
-            .unwrap();
+            let mut mongodb_handler = crate::handler::mongodb::MongoDbPortHandler::with_limits(
+                Arc::clone(&node.catalog),
+                crate::handler::mongodb::bootstrap_mongodb_auth(),
+                limit_services.clone(),
+            );
+            if let Some(commit) = node_commit.clone() {
+                mongodb_handler = mongodb_handler.with_commit(commit);
+            }
+            reg.register(Arc::new(mongodb_handler)).unwrap();
             let _ = limit_services;
         }
         let backend = Arc::new(crate::handler::console_backend::CatalogConsoleBackend::new(
@@ -646,6 +701,17 @@ impl Node {
         #[cfg(feature = "clickhouse")]
         if let Err(e) = lifecycle::open_columnar(&self).await {
             tracing::error!(error = %e, "columnar recovery failed");
+            self.state.set(lifecycle::NodeState::Failed);
+            return Err(e);
+        }
+
+        if let Err(e) = lifecycle::open_vector(&self).await {
+            tracing::error!(error = %e, "vector recovery failed");
+            self.state.set(lifecycle::NodeState::Failed);
+            return Err(e);
+        }
+        if let Err(e) = lifecycle::open_timeseries(&self).await {
+            tracing::error!(error = %e, "timeseries recovery failed");
             self.state.set(lifecycle::NodeState::Failed);
             return Err(e);
         }
@@ -738,6 +804,11 @@ impl Node {
             }
         }
         if let Some(m) = self.membership.read().await.as_ref() {
+            if let Some(id) = m.node_id() {
+                if let Ok(mut slot) = self.redis_key_lease_holder.write() {
+                    *slot = Some(id);
+                }
+            }
             if !m.may_become_ready() {
                 warn!("membership: still not ready after pending wait");
                 self.state.set(lifecycle::NodeState::Failed);
@@ -756,6 +827,7 @@ impl Node {
         }
         info!(state = "ready", "node ready");
 
+        lifecycle::spawn_otel_export(Arc::clone(&self));
         let _kafka_sup = crate::kafka_runtime::bootstrap_kafka(&self).await;
 
         // Wait until drain is requested (stop / SIGTERM / SIGINT) or external cancel.

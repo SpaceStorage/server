@@ -74,6 +74,8 @@ pub struct RedisHandler {
     /// The one commit service every persistent/hybrid write and strong read
     /// goes through. Absent on the first-binary profile and in unit tests.
     pub commit: Option<Arc<dyn CommitService>>,
+    /// This node's membership id for mutable-key lease presentation (`030` T099).
+    pub key_lease_holder: Arc<std::sync::RwLock<Option<spacestorage_types::ContainerId>>>,
 }
 
 impl RedisHandler {
@@ -105,12 +107,22 @@ impl RedisHandler {
             node_info: Arc::new(spacestorage_protocol_core::StandaloneNodeInfo::new()),
             vector: None,
             commit: None,
+            key_lease_holder: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
     /// Wire the node's one commit service into every connection of this handler.
     pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
         self.commit = Some(commit);
+        self
+    }
+
+    /// Membership node id used as the key-lease holder on mutable writes.
+    pub fn with_key_lease_holder(
+        mut self,
+        holder: Arc<std::sync::RwLock<Option<spacestorage_types::ContainerId>>>,
+    ) -> Self {
+        self.key_lease_holder = holder;
         self
     }
 
@@ -226,7 +238,10 @@ impl RedisHandler {
             client_name: None,
             vector: self.vector.clone(),
             commit: self.commit.clone(),
+            key_lease_holder: Arc::clone(&self.key_lease_holder),
             expected_version: Mutex::new(None),
+            idempotency_token: Mutex::new(None),
+            last_commit_report: Mutex::new(None),
         };
 
         let mut buf = BytesMut::from(peeked.as_slice());

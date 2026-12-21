@@ -74,11 +74,17 @@ impl IndexEngine {
             section: "script".into(),
             detail: error.to_string(),
         })?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .put(container, &format!("{SCRIPT_PREFIX}{id}"), bytes)
-            .map_err(map_type_error)
+        let key = format!("{SCRIPT_PREFIX}{id}");
+        crate::catalog_projection::put_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            &key,
+            bytes,
+        )
+        .map_err(map_type_error)
     }
 
     fn script_rows(&self) -> Result<Vec<(String, Value)>, SearchError> {
@@ -163,11 +169,16 @@ impl IndexEngine {
             return Ok(false);
         }
         let container = self.script_container_id()?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .delete_row(container, &format!("{SCRIPT_PREFIX}{id}"))
-            .map_err(map_type_error)?;
+        let key = format!("{SCRIPT_PREFIX}{id}");
+        crate::catalog_projection::delete_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            &key,
+        )
+        .map_err(map_type_error)?;
         self.scripts.write().remove(id);
         Ok(true)
     }

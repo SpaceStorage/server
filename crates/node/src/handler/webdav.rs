@@ -69,6 +69,15 @@ impl WebDavPortHandler {
         self
     }
 
+    /// `020`/`022`: wire the shared vector capability for `REPORT` type ops.
+    pub fn with_vector(
+        mut self,
+        vector: spacestorage_query::capability::SharedVectorCapability,
+    ) -> Self {
+        self.inner = self.inner.with_vector(vector);
+        self
+    }
+
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
         self.inner.timeseries.as_ref()
     }

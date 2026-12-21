@@ -69,9 +69,11 @@ impl MongoLab {
         default_timeout: std::time::Duration,
         catalog: Arc<RwLock<ContainerCatalog>>,
     ) -> Self {
+        let commit = super::mongodb_lab_commit::MongoLabCommit::new(Arc::clone(&catalog));
         let handler = Arc::new(
             MongoDbHandler::with_limits(Arc::clone(&catalog), Arc::new(auth), limits)
-                .with_default_timeout(default_timeout),
+                .with_default_timeout(default_timeout)
+                .with_commit(commit),
         );
         let listener = TcpListener::bind("127.0.0.1:0")
             .await

@@ -684,7 +684,7 @@ async fn forward_remote(
     Ok(durable_copy_ack(&ack.outcome))
 }
 
-async fn fetch_member_inventory(
+pub(crate) async fn fetch_member_inventory(
     node: &Arc<Node>,
     snapshot: &spacestorage_controlplane::ClusterState,
     member_id: Uuid,

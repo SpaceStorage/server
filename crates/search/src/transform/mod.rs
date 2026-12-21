@@ -340,20 +340,31 @@ impl IndexEngine {
             section: "transform".into(),
             detail: error.to_string(),
         })?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .put(container, &format!("{TRANSFORM_PREFIX}{id}"), bytes)
-            .map_err(map_type_error)
+        let key = format!("{TRANSFORM_PREFIX}{id}");
+        crate::catalog_projection::put_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            &key,
+            bytes,
+        )
+        .map_err(map_type_error)
     }
 
     fn delete_transform_row(&self, id: &str) -> Result<bool, SearchError> {
         let container = self.transform_container_id()?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .delete_row(container, &format!("{TRANSFORM_PREFIX}{id}"))
-            .map_err(map_type_error)
+        let key = format!("{TRANSFORM_PREFIX}{id}");
+        crate::catalog_projection::delete_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            &key,
+        )
+        .map_err(map_type_error)
     }
 
     fn transform_rows(&self) -> Result<Vec<(String, Value)>, SearchError> {

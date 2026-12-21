@@ -126,9 +126,9 @@ WebDAV reuses the S3 `object_layer`, so phases 7's `exec`/`exec_async` split cov
 
 | Wire construct | `CommitRequest` | Reply rendered from | Refusals |
 | --- | --- | --- | --- |
-| `insert` | `Put(document_bytes)` | `ok: 1`, `n` from committed count | `NotEnoughReplicas`, named quorum error |
-| `update` / `replace` | `Put(document_bytes)` | `nModified` | idem |
-| `delete` | `Delete` | `n` | idem |
+| `insert` | `Put(document_bytes)` | `ok: 1`, `n` from committed count; on success `writeConcern` includes `effective w`, `crashDurable`, `interim`, and `spacestorageReport` from the last committed row | `NotEnoughReplicas`, named quorum error |
+| `update` / `replace` | `Put(document_bytes)` | `nModified`; on success `writeConcern` carries the counted `effective w` only (no `crashDurable` / `spacestorageReport` until wired) | idem |
+| `delete` | `Delete` | `n`; on success `writeConcern` carries `effective w` only | idem |
 | `bulkWrite` | one commit per operation, acknowledged after all | per-operation results | a failure on operation *N* is a named error |
 | `find` / `findOne` | `read_point(level from `readConcern`)` when the level is above `local` | documents | `quorum_*` |
 | `find` with no `readConcern` | `local` — the projection | documents | none |

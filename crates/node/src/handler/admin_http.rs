@@ -1259,6 +1259,130 @@ fn tenancy_usage_series(node: &Node) -> Vec<spacestorage_observability::SeriesSn
     out
 }
 
+/// Engine-side WAL counters and fsync timing from `StorageEngine::metrics` (`030` T114 / FR-024).
+async fn storage_durability_series(node: &Arc<Node>) -> Vec<spacestorage_observability::SeriesSnapshot> {
+    use spacestorage_observability::{help_for, SampleKind, SeriesSnapshot, DURATION_BUCKETS};
+    use std::sync::atomic::Ordering;
+
+    let Some(engine) = node.storage.read().await.clone() else {
+        return Vec::new();
+    };
+    let node_name = node.config.load().node_name.clone();
+    let drive_ids: Vec<String> = {
+        let drives = engine.drives.read().await;
+        if drives.is_empty() {
+            vec!["default".into()]
+        } else {
+            drives.keys().cloned().collect()
+        }
+    };
+    let metrics = &engine.metrics;
+    let fsync_total = metrics.wal_fsync_total.load(Ordering::Relaxed);
+    let wal_bytes = metrics.wal_bytes_total.load(Ordering::Relaxed);
+    let fsync_ns = metrics.wal_fsync_duration_ns.load(Ordering::Relaxed);
+    if fsync_total == 0 && wal_bytes == 0 {
+        return Vec::new();
+    }
+    let fsync_sum = fsync_ns as f64 / 1e9;
+    let mut buckets = vec![0_u64; DURATION_BUCKETS.len() + 1];
+    if fsync_total > 0 {
+        *buckets.last_mut().expect("inf bucket") = fsync_total;
+    }
+    drive_ids
+        .into_iter()
+        .map(|drive| {
+            let mut labels = spacestorage_observability::LabelSet::new();
+            let _ = labels.insert("node", node_name.as_str());
+            let _ = labels.insert("drive", drive.as_str());
+            vec![
+                SeriesSnapshot {
+                    name: "db_wal_bytes_total".into(),
+                    labels: labels.clone(),
+                    kind: SampleKind::Counter,
+                    help: help_for("db_wal_bytes_total"),
+                    counter: Some(wal_bytes),
+                    gauge: None,
+                    hist_bounds: None,
+                    hist_counts: None,
+                    hist_sum: None,
+                    hist_count: None,
+                },
+                SeriesSnapshot {
+                    name: "db_wal_fsync_total".into(),
+                    labels: labels.clone(),
+                    kind: SampleKind::Counter,
+                    help: help_for("db_wal_fsync_total"),
+                    counter: Some(fsync_total),
+                    gauge: None,
+                    hist_bounds: None,
+                    hist_counts: None,
+                    hist_sum: None,
+                    hist_count: None,
+                },
+                SeriesSnapshot {
+                    name: "db_wal_fsync_duration_seconds".into(),
+                    labels,
+                    kind: SampleKind::Histogram,
+                    help: help_for("db_wal_fsync_duration_seconds"),
+                    counter: None,
+                    gauge: None,
+                    hist_bounds: Some(DURATION_BUCKETS),
+                    hist_counts: Some(buckets.clone()),
+                    hist_sum: Some(fsync_sum),
+                    hist_count: Some(fsync_total),
+                },
+            ]
+        })
+        .flatten()
+        .collect()
+}
+
+/// `spacestorage_replication_lag_seconds` from the peer-HLC tracker (`030` T116).
+fn replication_lag_series(node: &Arc<Node>) -> Vec<spacestorage_observability::SeriesSnapshot> {
+    use spacestorage_observability::{help_for, SampleKind, SeriesSnapshot};
+    let Some(seconds) = node.stats.replication_lag().lag_seconds() else {
+        return Vec::new();
+    };
+    vec![SeriesSnapshot {
+        name: "spacestorage_replication_lag_seconds".into(),
+        labels: spacestorage_observability::LabelSet::new(),
+        kind: SampleKind::Gauge,
+        help: help_for("spacestorage_replication_lag_seconds"),
+        counter: None,
+        gauge: Some(seconds),
+        hist_bounds: None,
+        hist_counts: None,
+        hist_sum: None,
+        hist_count: None,
+    }]
+}
+
+/// Process-local uncommitted-put counter from the production catalog (`030` T113).
+fn catalog_uncommitted_series(node: &Arc<Node>) -> Vec<spacestorage_observability::SeriesSnapshot> {
+    use spacestorage_observability::{SampleKind, SeriesSnapshot};
+    let count = node
+        .catalog
+        .read()
+        .ok()
+        .map(|catalog| catalog.uncommitted_put_count())
+        .unwrap_or(0);
+    if count == 0 {
+        return Vec::new();
+    }
+    vec![SeriesSnapshot {
+        name: "spacestorage_catalog_put_uncommitted_total".into(),
+        labels: spacestorage_observability::LabelSet::new(),
+        kind: SampleKind::Counter,
+        help: spacestorage_observability::help_for("spacestorage_catalog_put_uncommitted_total"),
+        counter: Some(count),
+        gauge: None,
+        hist_bounds: None,
+        hist_counts: None,
+        hist_sum: None,
+        hist_count: None,
+    }]
+}
+
 fn compat_must_not_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
     spacestorage_compat::must_not_snapshot()
         .into_iter()
@@ -1372,6 +1496,9 @@ async fn metrics(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::res
     }
     // 008 scrape plus 015 process-local MUST NOT counters (absolute; not re-incremented).
     let mut extra = compat_must_not_series();
+    extra.extend(catalog_uncommitted_series(&node));
+    extra.extend(replication_lag_series(&node));
+    extra.extend(storage_durability_series(&node).await);
     extra.extend(tenancy_usage_series(&node));
     extra.extend(search_ui_series());
     extra.extend(mongodb_series());
@@ -1724,9 +1851,18 @@ async fn snapshots_stub(
     if !node.jobs.slice10_enabled {
         return migrate_err_response(spacestorage_migrate::MigrateError::MigrateSlice10Required);
     }
+    // Cluster-wide namespace snapshots are not implemented. An empty list would
+    // look like a successful inventory of zero snapshots.
     with_headers(
         &node,
-        Json(serde_json::json!({ "snapshots": [] })).into_response(),
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(serde_json::json!({
+                "code": "not_supported",
+                "message": "cluster snapshots are not implemented"
+            })),
+        )
+            .into_response(),
     )
 }
 
@@ -3130,7 +3266,14 @@ async fn kms_status(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::
         return (StatusCode::UNAUTHORIZED, Json(e)).into_response();
     }
     let cfg = node.config.load();
-    let kind = if cfg.keys.external_kms.is_some() {
+    let external = cfg.keys.external_kms.as_ref().map(|kms| {
+        serde_json::json!({
+            "endpoint": kms.endpoint,
+            "key_name": kms.key_name,
+            "token_configured": !kms.token.is_empty(),
+        })
+    });
+    let kind = if external.is_some() {
         "external_kms"
     } else if cfg.effective_master_key_file().is_some() {
         "master_key_file"
@@ -3141,7 +3284,7 @@ async fn kms_status(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::
         &node,
         Json(serde_json::json!({
             "provider": kind,
-            "external_kms": cfg.keys.external_kms,
+            "external_kms": external,
         }))
         .into_response(),
     )

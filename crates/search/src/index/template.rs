@@ -169,11 +169,16 @@ impl IndexEngine {
             section: "template".into(),
             detail: error.to_string(),
         })?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .put(container, key, bytes)
-            .map_err(super::map_type_error)
+        crate::catalog_projection::put_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            key,
+            bytes,
+        )
+        .map_err(super::map_type_error)
     }
 
     fn template_row(&self, prefix: &str, name: &str) -> Result<Option<Value>, SearchError> {
@@ -256,11 +261,16 @@ impl IndexEngine {
 
     fn delete_template_row(&self, prefix: &str, name: &str) -> Result<bool, SearchError> {
         let container = self.template_container_id()?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .delete_row(container, &format!("{prefix}{name}"))
-            .map_err(super::map_type_error)
+        let key = format!("{prefix}{name}");
+        crate::catalog_projection::delete_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            &key,
+        )
+        .map_err(super::map_type_error)
     }
 
     /// Resolve one index's effective template body (`None` when none matches).

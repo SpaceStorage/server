@@ -95,6 +95,9 @@ async fn os_crash_child_process() {
     let root = std::env::var("OS_CRASH_ROOT").expect("OS_CRASH_ROOT");
 
     let lab = boot_one_node(Path::new(&root)).await;
+    // Committed container metadata must exist before catalog-backed index open
+    // (`030` FR-012); creating the on-disk index first orphans segment metadata.
+    commit_container(&lab, "demo", "crash", "search_index").await;
     let engine = lab
         .node
         .search
@@ -115,7 +118,6 @@ async fn os_crash_child_process() {
         )
         .await
         .expect("create the crash index");
-    commit_container(&lab, "demo", "crash", "search_index").await;
 
     let stable = engine
         .index_document(

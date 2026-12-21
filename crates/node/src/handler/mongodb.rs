@@ -32,6 +32,12 @@ impl MongoDbPortHandler {
         speak(MongoDbHandler::with_limits(catalog, auth, limit_services))
     }
 
+    /// `030` phase 8: wire the node's commit service for durable document rows.
+    pub fn with_commit(mut self, commit: Arc<dyn spacestorage_commit::CommitService>) -> Self {
+        self.inner = self.inner.with_commit(commit);
+        self
+    }
+
     pub(crate) fn auth(&self) -> &Arc<MongoDbAuth> {
         &self.inner.auth
     }

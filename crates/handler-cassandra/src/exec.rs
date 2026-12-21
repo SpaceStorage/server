@@ -36,12 +36,12 @@ use crate::schema::{
 use crate::store::{now_ms, Cell, CellKey, Mutation, Partition, TableStore};
 
 mod ddl;
-mod write;
+pub(crate) mod write;
 
 pub use ddl::{
     apply_ddl, expr_to_cql, parse_inline_options, parse_inline_options_public, relations_to_cql,
 };
-pub use write::WriteOutcome;
+pub use write::{LwtCompare, WriteOutcome};
 
 // ---------------------------------------------------------------------------
 // Results
@@ -302,6 +302,13 @@ pub trait TableAccess {
         _consistency: Consistency,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether row LWT compares are wired to the neutral commit path.
+    fn commit_lwt_enabled(&self) -> bool {
+        // See `CassandraEngine::row_durability` — LWT compares ride the commit
+        // path only for the product namespace.
+        false
     }
 }
 
@@ -679,7 +686,11 @@ impl<'a> Executor<'a> {
     // -- key extraction ----------------------------------------------------
 
     /// Split `WHERE` relations into key equality/IN/range sets.
-    fn key_restrictions(&self, table: &Table, relations: &[Relation]) -> Result<KeyRestrictions> {
+    pub(crate) fn key_restrictions(
+        &self,
+        table: &Table,
+        relations: &[Relation],
+    ) -> Result<KeyRestrictions> {
         let mut out = KeyRestrictions::default();
         for rel in relations {
             if rel.token {

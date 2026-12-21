@@ -73,7 +73,7 @@ const SUITES: &[Suite] = &[
             ("dialect_s3_multipart.rs", 0x65ba_6b8a_1602_1f61),
             ("dialect_s3_ops.rs", 0x4913_0da4_727b_127b),
             ("dialect_s3_perf.rs", 0x3edf_c5ad_f6cf_5ac9),
-            ("dialect_s3_query_options.rs", 0xa223_e8e4_4168_ef67),
+            ("dialect_s3_query_options.rs", 0x0792_8979_b813_39bb),
             ("dialect_s3_semantics.rs", 0x2290_0e8f_0e19_a92d),
             ("dialect_s3_sigv4.rs", 0x04e4_8310_c3f3_bf28),
             ("dialect_s3_unsupported.rs", 0x06c9_051f_c96b_1aae),

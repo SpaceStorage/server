@@ -11,7 +11,9 @@
 //! treats the file token as cluster-admin without a session cookie.
 
 use serde_json::Value;
-use std::fs::{self, File};
+use spacestorage_commit::failpoint::site as commit_failpoint_site;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -53,11 +55,16 @@ struct RunningNode {
     replication: SocketAddr,
     redis: SocketAddr,
     postgresql: SocketAddr,
+    cassandra: SocketAddr,
+    s3: SocketAddr,
+    webdav: SocketAddr,
+    mongodb: SocketAddr,
     data_dir: PathBuf,
     config_path: PathBuf,
     log_path: PathBuf,
     root: PathBuf,
     incarnation: u32,
+    process_env: BTreeMap<String, String>,
 }
 
 pub struct Reply {
@@ -126,9 +133,30 @@ impl Cluster {
         plans.iter().map(|plan| self.spawn(plan)).collect()
     }
 
+    /// Copy `snapshot` into a fresh node data directory, then start it (`030` SC-006).
+    pub fn spawn_with_prefilled_data(&mut self, plan: &NodePlan, snapshot: &Path) -> usize {
+        let index = self.spawn(plan);
+        if let Some(child) = self.nodes[index].child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.nodes[index].child = None;
+        }
+        let target = self.data_dir(index).to_path_buf();
+        if target.exists() {
+            fs::remove_dir_all(&target).expect("clear placeholder data dir");
+        }
+        copy_dir_recursive(snapshot, &target);
+        self.nodes[index].spawn_child();
+        index
+    }
+
     /// Start one node. Returns its index in this cluster.
     pub fn spawn(&mut self, plan: &NodePlan) -> usize {
         let ports = [
+            free_port(),
+            free_port(),
+            free_port(),
+            free_port(),
             free_port(),
             free_port(),
             free_port(),
@@ -170,15 +198,27 @@ impl Cluster {
             replication: SocketAddr::from(([127, 0, 0, 1], ports[2])),
             redis: SocketAddr::from(([127, 0, 0, 1], ports[3])),
             postgresql: SocketAddr::from(([127, 0, 0, 1], ports[4])),
+            cassandra: SocketAddr::from(([127, 0, 0, 1], ports[5])),
+            s3: SocketAddr::from(([127, 0, 0, 1], ports[6])),
+            webdav: SocketAddr::from(([127, 0, 0, 1], ports[7])),
+            mongodb: SocketAddr::from(([127, 0, 0, 1], ports[8])),
             data_dir,
             config_path,
             log_path: PathBuf::new(),
             root: node_root,
             incarnation: 0,
+            process_env: BTreeMap::new(),
         };
         node.spawn_child();
         self.nodes.push(node);
         self.nodes.len() - 1
+    }
+
+    /// Extra environment variables passed to the next spawn/restart of `index`.
+    pub fn set_daemon_env(&mut self, index: usize, key: &str, value: &str) {
+        self.nodes[index]
+            .process_env
+            .insert(key.to_string(), value.to_string());
     }
 
     pub fn name(&self, index: usize) -> &str {
@@ -215,6 +255,22 @@ impl Cluster {
 
     pub fn postgresql_addr(&self, index: usize) -> SocketAddr {
         self.nodes[index].postgresql
+    }
+
+    pub fn cassandra_addr(&self, index: usize) -> SocketAddr {
+        self.nodes[index].cassandra
+    }
+
+    pub fn s3_addr(&self, index: usize) -> SocketAddr {
+        self.nodes[index].s3
+    }
+
+    pub fn webdav_addr(&self, index: usize) -> SocketAddr {
+        self.nodes[index].webdav
+    }
+
+    pub fn mongodb_addr(&self, index: usize) -> SocketAddr {
+        self.nodes[index].mongodb
     }
 
     pub fn data_dir(&self, index: usize) -> &Path {
@@ -291,6 +347,38 @@ impl Cluster {
 
     /// Poll one node's `namespace_describe` until the committed container is
     /// projected into that node's local catalog.
+    pub fn wait_container_absent(
+        &self,
+        index: usize,
+        namespace: &str,
+        container: &str,
+    ) {
+        let deadline = Instant::now() + ADMIN_TIMEOUT;
+        let mut last = String::new();
+        loop {
+            match self.admin(index).try_namespace_describe(namespace) {
+                Ok(body) => {
+                    let described = body["containers"].as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row["name"].as_str() == Some(container))
+                    });
+                    if !described {
+                        return;
+                    }
+                    last = format!("container {container} still present in {body}");
+                }
+                Err(error) => last = error,
+            }
+            if Instant::now() > deadline {
+                self.panic_with_logs(&format!(
+                    "{} still describes {namespace}/{container}: {last}",
+                    self.name(index)
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     pub fn wait_container_described(
         &self,
         index: usize,
@@ -437,9 +525,13 @@ impl RunningNode {
             .root
             .join(format!("daemon-{}-{}.log", self.name, self.incarnation));
         let log_file = File::create(&self.log_path).expect("create the daemon log");
-        let child = Command::new(env!("CARGO_BIN_EXE_spacestoraged"))
-            .arg("--config")
-            .arg(&self.config_path)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_spacestoraged"));
+        cmd.arg("--config")
+            .arg(&self.config_path);
+        for (key, value) in &self.process_env {
+            cmd.env(key, value);
+        }
+        let child = cmd
             .stdout(log_file.try_clone().expect("clone the log handle"))
             .stderr(log_file)
             .spawn()
@@ -555,14 +647,45 @@ impl Admin {
         replication_address: &str,
         quorum_domain: &str,
     ) -> Value {
-        self.op(&serde_json::json!({
+        self.admit_member_with_labels(
+            node_id,
+            node_name,
+            internodes_address,
+            replication_address,
+            quorum_domain,
+            None,
+        )
+    }
+
+    pub fn admit_member_with_labels(
+        &self,
+        node_id: &str,
+        node_name: &str,
+        internodes_address: &str,
+        replication_address: &str,
+        quorum_domain: &str,
+        labels: Option<&serde_json::Value>,
+    ) -> Value {
+        let mut body = serde_json::json!({
             "op": "admit_member",
             "node_id": node_id,
             "node_name": node_name,
             "internodes_address": internodes_address,
             "replication_address": replication_address,
             "quorum_domain": quorum_domain,
-        }))
+        });
+        if let Some(labels) = labels {
+            body["labels"] = labels.clone();
+        }
+        self.op(&body)
+    }
+
+    /// Raw `/metrics` exposition (`030` phase-10 observability tests).
+    pub fn metrics_text(&self) -> String {
+        let head = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        send(self.addr, head, b"", ADMIN_TIMEOUT)
+            .unwrap_or_else(|error| panic!("GET /metrics to {} failed: {error}", self.addr))
+            .text()
     }
 
     pub fn set_voters(&self, voters: &[String]) -> Value {
@@ -916,7 +1039,7 @@ fn config_text(
     join_secret: &Path,
     master_key: &Path,
     join_token: &Path,
-    ports: &[u16; 5],
+    ports: &[u16; 9],
     seed: Option<(&str, u16)>,
 ) -> String {
     let cluster = if plan.bootstrap {
@@ -966,6 +1089,14 @@ fn config_text(
          \n\
          entrypoint postgresql {{\n  address 127.0.0.1;\n  port {postgresql};\n  handler postgresql;\n  plaintext;\n}}\n\
          \n\
+         entrypoint cassandra {{\n  address 127.0.0.1;\n  port {cassandra};\n  handler cassandra;\n  plaintext;\n}}\n\
+         \n\
+         entrypoint s3 {{\n  address 127.0.0.1;\n  port {s3};\n  handler s3;\n  plaintext;\n}}\n\
+         \n\
+         entrypoint webdav {{\n  address 127.0.0.1;\n  port {webdav};\n  handler webdav;\n  plaintext;\n}}\n\
+         \n\
+         entrypoint mongodb {{\n  address 127.0.0.1;\n  port {mongodb};\n  handler mongodb;\n  plaintext;\n}}\n\
+         \n\
          storage {{\n  data_dir {data};\n  sync fdatasync;\n}}\n",
         name = plan.name,
         az = plan.az,
@@ -976,6 +1107,10 @@ fn config_text(
         replication = ports[2],
         redis = ports[3],
         postgresql = ports[4],
+        cassandra = ports[5],
+        s3 = ports[6],
+        webdav = ports[7],
+        mongodb = ports[8],
         data = data_dir.display(),
     )
 }
@@ -990,12 +1125,90 @@ fn tail_log(text: &str) -> String {
     lines[start..].join("\n")
 }
 
+/// POSIX fifo gate for `030` P9-14 commit failpoints (`crates/commit/src/failpoint.rs`).
+pub struct CommitFailpointGate {
+    fifo_path: PathBuf,
+    hit_path: PathBuf,
+}
+
+impl CommitFailpointGate {
+    pub fn new(root: &Path) -> Self {
+        let fifo_path = root.join("commit-failpoint.fifo");
+        let hit_path = PathBuf::from(format!("{}.hit", fifo_path.display()));
+        if fifo_path.exists() {
+            fs::remove_file(&fifo_path).expect("remove stale fifo");
+        }
+        if hit_path.exists() {
+            fs::remove_file(&hit_path).expect("remove stale hit marker");
+        }
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo for commit failpoint");
+        assert!(status.success(), "mkfifo {}", fifo_path.display());
+        Self {
+            fifo_path,
+            hit_path,
+        }
+    }
+
+    pub fn fifo_path(&self) -> &Path {
+        &self.fifo_path
+    }
+
+    pub fn hit_path(&self) -> &Path {
+        &self.hit_path
+    }
+
+    pub fn arm_node(&self, cluster: &mut Cluster, node: usize, site: &str) {
+        cluster.set_daemon_env(
+            node,
+            "SPACESTORAGE_COMMIT_FAILPOINT",
+            site,
+        );
+        cluster.set_daemon_env(
+            node,
+            "SPACESTORAGE_COMMIT_FAILPOINT_FIFO",
+            &self.fifo_path.to_string_lossy(),
+        );
+    }
+
+    /// Blocks until the daemon reaches the armed seam and opens the fifo for read.
+    pub fn wait_until_seam(&self) -> File {
+        OpenOptions::new()
+            .write(true)
+            .open(&self.fifo_path)
+            .unwrap_or_else(|error| panic!("open fifo {} for seam: {error}", self.fifo_path.display()))
+    }
+
+    pub fn after_durable_commit_before_reply() -> &'static str {
+        commit_failpoint_site::AFTER_DURABLE_COMMIT_BEFORE_CLIENT_REPLY
+    }
+
+    pub fn before_durable_commit() -> &'static str {
+        commit_failpoint_site::BEFORE_DURABLE_COMMIT
+    }
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("bind an ephemeral port")
         .local_addr()
         .unwrap()
         .port()
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create restore data dir");
+    for entry in fs::read_dir(src).expect("read snapshot") {
+        let entry = entry.expect("snapshot entry");
+        let to = dst.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_dir_recursive(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).expect("copy snapshot file");
+        }
+    }
 }
 
 fn get(addr: SocketAddr, path: &str) -> std::io::Result<Reply> {

@@ -80,6 +80,14 @@ impl RedisPortHandler {
         self
     }
 
+    pub fn with_key_lease_holder(
+        mut self,
+        holder: Arc<std::sync::RwLock<Option<uuid::Uuid>>>,
+    ) -> Self {
+        self.inner = self.inner.with_key_lease_holder(holder);
+        self
+    }
+
     /// `017` US4 T051: inject this node's real facts for the Redis `INFO`
     /// renderer (`server`/`memory`/`replication`).
     pub fn with_node_info(mut self, info: Arc<dyn NodeInfoProvider>) -> Self {

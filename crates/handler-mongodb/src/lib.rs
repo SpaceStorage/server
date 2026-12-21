@@ -13,6 +13,7 @@
 //! protocol conformance lives in `crates/conformance/tests/mongodb_*.rs`.
 
 pub mod auth;
+pub mod commit_path;
 pub mod command;
 pub mod cursor;
 pub mod error;

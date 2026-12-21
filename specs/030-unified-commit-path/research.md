@@ -284,6 +284,24 @@ Scans stay local. `object_scan` (`catalog_exec.rs:848`) and the SQL scan path ta
 
 ---
 
+## Decision 12 — Key-lease Raft forwarding when the CQL/Redis coordinator is not the cluster Raft leader
+
+**Decision.** Mutable-key coordination (`LPUSH`, Cassandra LWT, Redis `NX`/`XX` with leadership) acquires a per-key lease through `NodeCommit::ensure_key_lease_inner` (`crates/node/src/commit.rs`). The coordinator polls `cluster_snapshot()` for an existing lease, then calls `append_cluster_forward(AcquireKeyLease)` when it needs to win the lease. When forward fails because this process is not the cluster Raft leader, the loop **does not** treat that as immediate failure: it sleeps 5 ms, re-reads the snapshot, and returns `Ok` if a peer's lease entry now satisfies the holder/term fence. The outer `ensure_key_lease` wraps the inner future in `tokio::time::timeout(KEY_LEASE_ACQUIRE_TIMEOUT)` where `KEY_LEASE_ACQUIRE_TIMEOUT` is **750 ms**.
+
+**Bounded failure behaviour.**
+
+- **`key_lease_conflict`** on forward → immediate `CommitError::NotLeader { holder, term }` (another holder won the race).
+- **Snapshot fast-path** → return when the holder/term matches without appending.
+- **Forward `Ok`** → wait for apply, then `assert_active_key_lease`.
+- **Forward error (not leader / transient)** → poll snapshot until deadline; on timeout return `CommitError::Storage("key_lease_acquire_timeout")` or the last forward error string.
+- **Outer timeout** → `key_lease_acquire_timeout` even if the inner loop is still polling.
+
+This is a **workaround** for openraft apply visibility across processes: a non-leader coordinator cannot append the lease op itself, but it may still coordinate once cluster metadata shows the lease. Replacing polling with a subscription hook is **out of scope** unless an operational test demonstrates lease loss or liveness failure under this loop.
+
+**Satisfies.** FR-026 (mutable-key leadership), Cassandra LWT / Redis conditional paths in phase 9.
+
+---
+
 ## Resolved unknowns from Technical Context
 
 No `NEEDS CLARIFICATION` remains. The four items the spec explicitly left to `/speckit-plan` are:

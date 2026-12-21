@@ -123,6 +123,8 @@ fn map_exec_err(e: spacestorage_query::ExecError) -> ExecError {
 #[derive(Debug, Clone, Default)]
 pub struct SqlSessionSettings {
     pub read_consistency: Option<QuorumLevel>,
+    /// Session write quorum for the next DML (`030`); mirrors read_consistency.
+    pub write_consistency: Option<QuorumLevel>,
     pub idempotency_key: Option<IdempotencyToken>,
 }
 
@@ -157,7 +159,10 @@ pub fn parse_set_setting(sql: &str, settings: &mut SqlSessionSettings) -> Result
     let Some(setting) = lower.strip_prefix("spacestorage.") else {
         return Ok(false);
     };
-    if !matches!(setting, "read_consistency" | "idempotency_key") {
+    if !matches!(
+        setting,
+        "read_consistency" | "write_consistency" | "idempotency_key"
+    ) {
         return Ok(false);
     }
     idx += 1;
@@ -184,6 +189,15 @@ pub fn parse_set_setting(sql: &str, settings: &mut SqlSessionSettings) -> Result
             };
             settings.read_consistency = Some(level);
         }
+        "write_consistency" => {
+            let Some(level) = QuorumLevel::parse(&value) else {
+                return Err(ExecError {
+                    sqlstate: FEATURE_NOT_SUPPORTED.into(),
+                    message: format!("unknown_write_consistency:{value}"),
+                });
+            };
+            settings.write_consistency = Some(level);
+        }
         "idempotency_key" => {
             let token = IdempotencyToken::parse_hex(&value).map_err(|_| ExecError {
                 sqlstate: FEATURE_NOT_SUPPORTED.into(),
@@ -200,6 +214,9 @@ fn build_options(settings: &SqlSessionSettings, principal: Option<&str>) -> Quer
     let mut options = QueryOptions::default();
     if let Some(level) = settings.read_consistency {
         options.quorum_read = Sourced::Session(quorum_level_canonical(level));
+    }
+    if let Some(level) = settings.write_consistency {
+        options.quorum_write = Sourced::Session(quorum_level_canonical(level));
     }
     if let Some(token) = settings.idempotency_key {
         options.idempotency = Some(token);

@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod auth;
 pub mod cluster;
+mod committed_schema;
 mod cql;
 mod dispatch;
 pub mod engine;
@@ -10,7 +11,8 @@ pub mod events;
 pub mod error;
 pub mod exec;
 pub mod framing;
-mod frame;
+pub mod frame;
+pub mod idempotency;
 mod handler;
 pub mod keys;
 pub mod lexer;
@@ -25,7 +27,7 @@ mod vector;
 
 pub use error::{CassandraError, Result as CassandraResult};
 
-pub use dispatch::{CassandraReply, SessionState, dispatch, dispatch_cql};
+pub use dispatch::{CassandraReply, SessionState, dispatch, dispatch_async, dispatch_cql};
 pub use handler::CassandraHandler;
 pub use timeseries::emit_timeseries_type_op;
 pub use vector::emit_vector_type_op;

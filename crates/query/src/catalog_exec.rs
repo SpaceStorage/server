@@ -1,13 +1,13 @@
 //! Catalog-backed auto-commit SQL / row helpers used by PlannerEngine.
 
 use crate::error::ExecError;
-use crate::options::{IsolationLevel, QueryOptions};
+use crate::options::{IsolationLevel, QueryOptions, Sourced};
 use crate::request::CopyFormat;
 #[cfg(feature = "query-distributed")]
 use crate::request::{AggFn, JoinKind};
 use serde_json::{Map, Value};
 use spacestorage_commit::{
-    CommitRequest, CommitService, Committed, Mutation, QuorumLevel, ReadRequest,
+    CommitRequest, CommitService, Committed, Mutation, QuorumLevel, ReadRequest, ReadResult,
 };
 use spacestorage_types::{
     ContainerCatalog, ContainerDefinition, ContainerDefinitionRecord, ContainerSchema, Field,
@@ -17,6 +17,43 @@ use std::sync::{Arc, RwLock};
 
 pub type SharedCatalog = Arc<RwLock<ContainerCatalog>>;
 
+/// Counted acknowledgements from the commit path (`030` FR-015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuorumAck {
+    pub durable_acks: u32,
+    pub non_durable_acks: u32,
+    pub required: u32,
+    pub applied_level: QuorumLevel,
+    pub crash_durable: bool,
+    pub interim: spacestorage_commit::Interim,
+}
+
+impl From<&Committed> for QuorumAck {
+    fn from(c: &Committed) -> Self {
+        Self {
+            durable_acks: c.durable_acks,
+            non_durable_acks: c.non_durable_acks,
+            required: c.required,
+            applied_level: c.applied_level,
+            crash_durable: c.crash_durable,
+            interim: c.interim,
+        }
+    }
+}
+
+impl From<&ReadResult> for QuorumAck {
+    fn from(r: &ReadResult) -> Self {
+        Self {
+            durable_acks: r.durable_acks,
+            non_durable_acks: r.non_durable_acks,
+            required: r.required,
+            applied_level: r.applied_level,
+            crash_durable: r.crash_durable,
+            interim: spacestorage_commit::Interim::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct QueryResult {
     pub tag: String,
@@ -24,6 +61,8 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Option<String>>>,
     /// Raw bytes for a byte-safe point read (`KeyGet`). `None` = absent key.
     pub blob: Option<Vec<u8>>,
+    /// Populated when the request went through `CommitService` (`030` phase 7).
+    pub quorum_ack: Option<QuorumAck>,
 }
 
 pub fn execute_adhoc_sql(
@@ -80,6 +119,17 @@ fn commit_error(error: spacestorage_commit::CommitError) -> ExecError {
     ExecError::Msg(error.to_string())
 }
 
+/// Effective write level for `CommitService::commit`.
+///
+/// Built-in `QueryOptions` defaults are planner baselines, not an explicit
+/// client `w`/consistency (`030`); `None` defers to [`ReplicaView::level_write`].
+fn commit_write_level(options: &QueryOptions) -> Option<QuorumLevel> {
+    match &options.quorum_write {
+        Sourced::BuiltIn(_) => None,
+        other => QuorumLevel::parse(other.value()),
+    }
+}
+
 fn write_request(
     namespace: &str,
     container: &str,
@@ -92,7 +142,7 @@ fn write_request(
         container: container.into(),
         key: key.as_bytes().to_vec(),
         mutation,
-        level: None,
+        level: commit_write_level(options),
         idempotency: options.idempotency,
         expected: None,
         leadership: None,
@@ -115,14 +165,14 @@ fn project_committed(
     .map_err(|error| ExecError::Msg(error.to_string()))
 }
 
-async fn read_point_value(
+async fn read_point_result(
     commit: &Arc<dyn CommitService>,
     namespace: &str,
     container: &str,
     key: &str,
     level: QuorumLevel,
-) -> Result<Option<Vec<u8>>, ExecError> {
-    let result = commit
+) -> Result<ReadResult, ExecError> {
+    commit
         .read_point(ReadRequest {
             namespace: namespace.into(),
             container: container.into(),
@@ -130,7 +180,17 @@ async fn read_point_value(
             level: Some(level),
         })
         .await
-        .map_err(commit_error)?;
+        .map_err(commit_error)
+}
+
+async fn read_point_value(
+    commit: &Arc<dyn CommitService>,
+    namespace: &str,
+    container: &str,
+    key: &str,
+    level: QuorumLevel,
+) -> Result<Option<Vec<u8>>, ExecError> {
+    let result = read_point_result(commit, namespace, container, key, level).await?;
     if result.tombstone {
         Ok(None)
     } else {
@@ -617,9 +677,14 @@ pub async fn object_put_async(
         options,
     );
     let committed = commit.commit(request).await.map_err(commit_error)?;
+    spacestorage_commit::failpoint::block_at_site(
+        spacestorage_commit::failpoint::site::AFTER_DURABLE_COMMIT_BEFORE_CLIENT_REPLY,
+    );
+    let quorum_ack = QuorumAck::from(&committed);
     project_committed(catalog, &committed, &bytes, false)?;
     Ok(QueryResult {
         tag: "PUT 1".into(),
+        quorum_ack: Some(quorum_ack),
         ..Default::default()
     })
 }
@@ -647,9 +712,11 @@ pub async fn object_delete_async(
     };
     let request = write_request(namespace, container, key, Mutation::Delete, options);
     let committed = commit.commit(request).await.map_err(commit_error)?;
+    let quorum_ack = QuorumAck::from(&committed);
     project_committed(catalog, &committed, &[], true)?;
     Ok(QueryResult {
         tag: format!("DELETE {}", usize::from(prior)),
+        quorum_ack: Some(quorum_ack),
         ..Default::default()
     })
 }
@@ -669,14 +736,18 @@ pub async fn key_get_async(
     let Some(commit) = commit else {
         return key_get(catalog, namespace, container, key);
     };
-    match read_point_value(commit, namespace, container, key, level).await? {
-        Some(value) => Ok(QueryResult {
+    let result = read_point_result(commit, namespace, container, key, level).await?;
+    let quorum_ack = QuorumAck::from(&result);
+    match result.value {
+        Some(value) if !result.tombstone => Ok(QueryResult {
             tag: "GET 1".into(),
             blob: Some(value),
+            quorum_ack: Some(quorum_ack),
             ..Default::default()
         }),
-        None => Ok(QueryResult {
+        _ => Ok(QueryResult {
             tag: "GET 0".into(),
+            quorum_ack: Some(quorum_ack),
             ..Default::default()
         }),
     }
@@ -705,9 +776,11 @@ pub async fn key_delete_async(
     };
     let request = write_request(namespace, container, key, Mutation::Delete, options);
     let committed = commit.commit(request).await.map_err(commit_error)?;
+    let quorum_ack = QuorumAck::from(&committed);
     project_committed(catalog, &committed, &[], true)?;
     Ok(QueryResult {
         tag: format!("DELETE {}", usize::from(prior)),
+        quorum_ack: Some(quorum_ack),
         ..Default::default()
     })
 }
@@ -727,20 +800,24 @@ pub async fn object_get_async(
     let Some(commit) = commit else {
         return object_get(catalog, namespace, container, key);
     };
-    match read_point_value(commit, namespace, container, key, level).await? {
-        Some(value) => Ok(QueryResult {
+    let result = read_point_result(commit, namespace, container, key, level).await?;
+    let quorum_ack = QuorumAck::from(&result);
+    match result.value {
+        Some(value) if !result.tombstone => Ok(QueryResult {
             tag: "GET 1".into(),
             columns: vec!["key".into(), "value".into()],
             rows: vec![vec![
                 Some(key.into()),
                 Some(String::from_utf8_lossy(&value).into_owned()),
             ]],
+            quorum_ack: Some(quorum_ack),
             ..Default::default()
         }),
-        None => Ok(QueryResult {
+        _ => Ok(QueryResult {
             tag: "GET 0".into(),
             columns: vec!["key".into(), "value".into()],
             rows: Vec::new(),
+            quorum_ack: Some(quorum_ack),
             ..Default::default()
         }),
     }

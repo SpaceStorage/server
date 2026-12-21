@@ -21,6 +21,7 @@ bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+getrandom = { workspace = true }
 parking_lot = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true }

@@ -12,12 +12,9 @@
 //!    job-driver materialization each run against a production catalog and must
 //!    leave the counter at zero.
 //!
-//! The positive control builds the same production catalog shape the daemon
-//! arms (`spacestorage_node::commit_path_production`); T120 flips the daemon
-//! flag at the end of phase 8, once the six protocol handlers are converted and
-//! the production refusal can be armed without breaking the synchronous
-//! protocol paths. The final test couples the assertion to the daemon's own
-//! configuration.
+//! The positive control and `the_daemon_configuration_arms_the_refusal` build
+//! the production catalog shape from `spacestorage_node::commit_path_production`
+//! on a daemon-shaped [`node_config`], so the guard tracks the live seam.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
@@ -269,20 +266,137 @@ fn the_matrix_leaves_no_uncommitted_put() {
     });
 }
 
-/// The daemon coupling: the production catalog refuses a raw put with
-/// `commit_requires_async` and counts the refusal. T120 arms the daemon flag at
-/// the end of phase 8; until then the six protocol handlers still write through
-/// the synchronous catalog and `commit_path_production` stays `false`, so the
-/// refusal is exercised directly on a production catalog here.
+const CONVERTED_HANDLER_ROOTS: &[&str] = &[
+    "crates/handler-redis/src",
+    "crates/handler-postgresql/src",
+    "crates/handler-cassandra/src",
+    "crates/handler-s3/src",
+    "crates/handler-webdav/src",
+    "crates/handler-mongodb/src",
+];
+
+const SYNC_CATALOG_PATTERNS: &[(&str, &str)] = &[
+    ("cat.put(", "synchronous catalog put"),
+    ("catalog.put(", "synchronous catalog put"),
+    (".delete_row(", "synchronous catalog delete_row"),
+    ("put_mirrored(", "synchronous catalog put_mirrored"),
+    ("replace_rows(", "synchronous replace_rows without RowMaterialization"),
+];
+
+const FORBIDDEN_DURABLE_SYMBOLS: &[(&str, &str)] = &[
+    ("DurablePutHook", "private durable put hook"),
+    ("WriteQuorum", "private WriteQuorum trait"),
+    ("LIVE_REPLICAS", "clamped MongoDB replica count"),
+    ("LIVE: u32 = 1", "clamped S3 live-replica constant"),
+    ("session_read_quorum_met", "session_read_quorum_met fake read quorum"),
+];
+
+/// First-binary catalog fallbacks on otherwise converted handlers (`030` T111).
+const ALLOWED_SYNC_LINES: &[(&str, &str)] = &[];
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn strip_test_module(text: &str) -> String {
+    let mut offset = 0usize;
+    for line in text.lines() {
+        let start = offset;
+        offset += line.len() + 1;
+        if line.trim() != "#[cfg(test)]" {
+            continue;
+        }
+        let tail: String = text[offset..].lines().take(2).collect::<Vec<_>>().join("\n");
+        if tail.contains("mod ") {
+            return text[..start].to_string();
+        }
+    }
+    text.to_string()
+}
+
+fn rust_sources(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(rust_sources(&path));
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[test]
+fn converted_handlers_do_not_reintroduce_synchronous_catalog_writes() {
+    let root = workspace_root();
+    let mut defects = Vec::new();
+    for entry in CONVERTED_HANDLER_ROOTS {
+        let dir = root.join(entry);
+        for file in rust_sources(&dir) {
+            let relative = file
+                .strip_prefix(&root)
+                .expect("inside workspace")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&file).expect("read source");
+            let source = strip_test_module(&text);
+            for (number, line) in source.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for (token, what) in SYNC_CATALOG_PATTERNS {
+                    if !line.contains(token) {
+                        continue;
+                    }
+                    if ALLOWED_SYNC_LINES
+                        .iter()
+                        .any(|(path, snippet)| relative == *path && line.contains(snippet))
+                    {
+                        continue;
+                    }
+                    defects.push(format!(
+                        "{relative}:{}: {what} (`{token}`) on a converted path: {trimmed}",
+                        number + 1,
+                    ));
+                }
+                for (token, what) in FORBIDDEN_DURABLE_SYMBOLS {
+                    if line.contains(token) {
+                        defects.push(format!(
+                            "{relative}:{}: {what} (`{token}`) on a converted path: {trimmed}",
+                            number + 1,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        defects.is_empty(),
+        "anti-regression scan failed:\n{}",
+        defects.join("\n")
+    );
+}
+
+/// The daemon configuration arms production refusal (`030` T120/T121).
 #[test]
 fn the_daemon_configuration_arms_the_refusal() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = node_config(dir.path());
     assert!(
-        !spacestorage_node::commit_path_production(&cfg),
-        "the daemon flag is deferred to T120 (end of phase 8)"
+        spacestorage_node::commit_path_production(&cfg),
+        "commit_path_production must be true on the daemon configuration seam"
     );
-    let mut catalog = ContainerCatalog::complete_product().with_production(true);
+    let mut catalog = ContainerCatalog::complete_product()
+        .with_production(spacestorage_node::commit_path_production(&cfg));
     let id = catalog
         .create(
             "acme",
@@ -295,7 +409,7 @@ fn the_daemon_configuration_arms_the_refusal() {
         .expect("container");
     let err = catalog
         .put(id, "raw", b"value".to_vec())
-        .expect_err("the daemon catalog refuses a raw put");
+        .expect_err("the daemon-shaped catalog refuses a synchronous persistent put");
     assert_eq!(err.to_string(), "commit_requires_async");
     assert_eq!(catalog.uncommitted_put_count(), 1);
 }

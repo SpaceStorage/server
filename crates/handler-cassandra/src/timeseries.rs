@@ -30,7 +30,7 @@ pub const DIALECT: &str = "cassandra";
 /// fail-closed rule the S3/`019` read path applies (`004` FR-009) — a declared
 /// quorum that needs more acknowledgements than there are live replicas is
 /// refused rather than answered from too few.
-const LIVE_REPLICAS: u32 = 1;
+const CQL_SESSION_REPLICA_COUNT: u32 = 1;
 
 /// Render a dialect element refusal as the `FR-074` reply.
 pub fn refusal_reply(refusal: DialectElementRefusal) -> CassandraReply {
@@ -77,8 +77,8 @@ pub fn consistency_declaration(
     level: spacestorage_protocol_core::CassandraConsistency,
 ) -> Result<ConsistencyDeclaration, CassandraReply> {
     let mapped = level.quorum_level().map_err(refusal_reply)?;
-    let required_acks = level.required_acks(LIVE_REPLICAS);
-    if required_acks > LIVE_REPLICAS {
+    let required_acks = level.required_acks(CQL_SESSION_REPLICA_COUNT);
+    if required_acks > CQL_SESSION_REPLICA_COUNT {
         return Err(CassandraReply::Error {
             code: "quorum_unsatisfiable".into(),
             message: format!("quorum_unsatisfiable:{mapped}"),

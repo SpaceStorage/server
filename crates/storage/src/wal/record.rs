@@ -126,12 +126,9 @@ pub fn parse_records(data: &[u8], start: usize) -> Result<(Vec<WalRecord>, u64),
         let body = &frame[4..];
         let crc = crc32fast::hash(body);
         if crc != crc_stored {
-            // Mid-log vs tail: if this is the last frame attempt, treat as torn;
-            // if more bytes follow, corrupt.
-            if i + len >= data.len() {
-                torn += 1;
-                break;
-            }
+            // A complete frame (the declared length is present) with a bad CRC
+            // is corruption, including when it is the last frame. A torn tail
+            // is only an incomplete length or a truncated body.
             return Err(StorageError::WalCorrupt(format!(
                 "crc mismatch at offset {}",
                 i - 4

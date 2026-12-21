@@ -646,6 +646,7 @@ impl PlannerEngine {
             columns: typed.schema.into_iter().map(|meta| meta.name).collect(),
             rows: Vec::new(),
             blob: None,
+            ..Default::default()
         })
     }
 

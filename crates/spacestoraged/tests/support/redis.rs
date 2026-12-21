@@ -4,6 +4,17 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+pub fn idempotency(addr: SocketAddr, token_hex: &str) -> Result<(), String> {
+    with_auth(addr, |stream| {
+        let reply = roundtrip(stream, &["IDEMPOTENCY", token_hex])?;
+        if reply == "OK" {
+            Ok(())
+        } else {
+            Err(reply)
+        }
+    })
+}
+
 pub fn set(addr: SocketAddr, key: &str, value: &str) -> Result<(), String> {
     with_auth(addr, |stream| {
         let reply = roundtrip(stream, &["SET", key, value])?;
@@ -30,12 +41,149 @@ pub fn set_with_consistency(
     value: &str,
     consistency: &str,
 ) -> Result<(), String> {
+    set_with_consistency_and_token(addr, key, value, consistency, None)
+}
+
+pub fn set_xx_with_consistency(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+    consistency: &str,
+) -> Result<Option<String>, String> {
     if !consistency.eq_ignore_ascii_case("two") {
         return Err(format!(
             "write consistency {consistency} is not the harness query_defaults.write_quorum (TWO)"
         ));
     }
-    set(addr, key, value)
+    with_auth(addr, |stream| {
+        let reply = roundtrip(stream, &["SET", key, value, "XX"])?;
+        if reply == "OK" {
+            Ok(Some("OK".into()))
+        } else if reply == "$-1" || reply == "(nil)" {
+            Ok(None)
+        } else if reply.starts_with("ERR") || reply.starts_with("NOAUTH") {
+            Err(reply)
+        } else {
+            Err(format!("SET XX unexpected reply: {reply:?}"))
+        }
+    })
+}
+
+pub fn commitack(addr: SocketAddr) -> Result<Option<String>, String> {
+    with_auth(addr, |stream| {
+        let reply = roundtrip(stream, &["COMMITACK"])?;
+        if reply == "$-1" || reply == "(nil)" {
+            Ok(None)
+        } else if reply.starts_with("ERR") {
+            Err(reply)
+        } else {
+            Ok(Some(reply))
+        }
+    })
+}
+
+/// Same TCP session as the write — `COMMITACK` is per-connection state (`030` T106).
+pub fn set_with_commit_report(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+    consistency: &str,
+) -> Result<String, String> {
+    if !consistency.eq_ignore_ascii_case("two") {
+        return Err(format!(
+            "write consistency {consistency} is not the harness query_defaults.write_quorum (TWO)"
+        ));
+    }
+    with_auth(addr, |stream| {
+        let set = roundtrip(stream, &["SET", key, value])?;
+        if set != "OK" {
+            return Err(format!("SET unexpected reply: {set}"));
+        }
+        let ack = roundtrip(stream, &["COMMITACK"])?;
+        if ack.starts_with("ERR") {
+            Err(ack)
+        } else if ack == "$-1" || ack == "(nil)" {
+            Err("COMMITACK nil after SET".into())
+        } else {
+            Ok(ack)
+        }
+    })
+}
+
+pub fn lpush_with_commit_report(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
+    with_auth(addr, |stream| {
+        let push = roundtrip(stream, &["LPUSH", key, value])?;
+        if push.starts_with("ERR") {
+            return Err(push);
+        }
+        let ack = roundtrip(stream, &["COMMITACK"])?;
+        if ack.starts_with("ERR") {
+            Err(ack)
+        } else if ack == "$-1" || ack == "(nil)" {
+            Err("COMMITACK nil after LPUSH".into())
+        } else {
+            Ok(ack)
+        }
+    })
+}
+
+pub fn set_nx_with_consistency(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+    consistency: &str,
+) -> Result<Option<String>, String> {
+    if !consistency.eq_ignore_ascii_case("two") {
+        return Err(format!(
+            "write consistency {consistency} is not the harness query_defaults.write_quorum (TWO)"
+        ));
+    }
+    with_auth(addr, |stream| {
+        let reply = roundtrip(stream, &["SET", key, value, "NX"])?;
+        if reply == "OK" {
+            Ok(Some("OK".into()))
+        } else if reply == "$-1" || reply == "(nil)" {
+            Ok(None)
+        } else if reply.starts_with("ERR") || reply.starts_with("NOAUTH") {
+            Err(reply)
+        } else {
+            Err(format!("SET NX unexpected reply: {reply:?}"))
+        }
+    })
+}
+
+pub fn set_with_consistency_and_token(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+    consistency: &str,
+    idempotency: Option<&str>,
+) -> Result<(), String> {
+    if !consistency.eq_ignore_ascii_case("two") {
+        return Err(format!(
+            "write consistency {consistency} is not the harness query_defaults.write_quorum (TWO)"
+        ));
+    }
+    with_auth(addr, |stream| {
+        if let Some(token) = idempotency {
+            let idem = roundtrip(stream, &["IDEMPOTENCY", token])?;
+            if idem != "OK" {
+                return Err(idem);
+            }
+        }
+        let reply = roundtrip(stream, &["SET", key, value])?;
+        if reply == "OK" {
+            Ok(())
+        } else if reply.starts_with("ERR") || reply.starts_with("NOAUTH") {
+            Err(reply)
+        } else {
+            Err(format!("SET unexpected reply: {reply}"))
+        }
+    })
 }
 
 pub fn get(addr: SocketAddr, key: &str) -> Result<Option<String>, String> {

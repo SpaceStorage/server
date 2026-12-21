@@ -13,7 +13,8 @@ mod wire;
 pub use auth::{UserStore, refuse_database_open};
 pub use serve::{exec_sql_sync, serve};
 pub use sql::{
-    ExecError, ExecResult, SharedCatalog, execute_sql, execute_sql_session, execute_sql_vector,
+    ExecError, ExecResult, SharedCatalog, SqlSessionSettings, execute_sql,
+    execute_sql_cancel_tenancy_async, execute_sql_session, execute_sql_vector,
 };
 pub use wire::FEATURE_NOT_SUPPORTED;
 

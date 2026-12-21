@@ -5,9 +5,7 @@
 
 mod support;
 
-use spacestorage_compat::DialectProfile;
-use spacestorage_handler_postgresql::execute_sql;
-use std::sync::Arc;
+use support::lab_session::{one_node_pg_settings, pg_exec};
 use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
@@ -17,17 +15,19 @@ async fn wal_kill_reboot_reread_postgresql_content() {
     let lab = boot_with_storage(dir.path()).await;
     commit_container(&lab, "demo", "wal_docs", "document_store").await;
 
-    let p = DialectProfile::FirstBinary;
-    let cat = Arc::clone(&lab.node.catalog);
-    execute_sql(
-        p,
-        &cat,
-        "demo",
+    let mut settings = one_node_pg_settings();
+    pg_exec(
+        &lab,
         "INSERT INTO wal_docs VALUES ('row1', '{\"v\":\"wal-pg-payload\"}')",
+        &mut settings,
     )
-    .expect("pre-kill INSERT");
-    let pre = execute_sql(p, &cat, "demo", "SELECT * FROM wal_docs WHERE id = 'row1'")
-        .expect("pre-kill SELECT");
+    .await;
+    let pre = pg_exec(
+        &lab,
+        "SELECT * FROM wal_docs WHERE id = 'row1'",
+        &mut settings,
+    )
+    .await;
     assert_eq!(pre.rows.len(), 1, "pre-kill rows={pre:?}");
     assert_eq!(pre.rows[0][0].as_deref(), Some("row1"), "pre-kill={pre:?}");
     assert_eq!(
@@ -37,9 +37,13 @@ async fn wal_kill_reboot_reread_postgresql_content() {
     );
 
     let lab = reboot_with_storage(lab).await;
-    let cat = Arc::clone(&lab.node.catalog);
-    let post = execute_sql(p, &cat, "demo", "SELECT * FROM wal_docs WHERE id = 'row1'")
-        .expect("post-reboot SELECT");
+    let mut settings = one_node_pg_settings();
+    let post = pg_exec(
+        &lab,
+        "SELECT * FROM wal_docs WHERE id = 'row1'",
+        &mut settings,
+    )
+    .await;
     assert_eq!(
         post.rows.len(),
         1,

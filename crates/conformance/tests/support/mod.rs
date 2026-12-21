@@ -3,9 +3,13 @@ pub mod s3_live;
 /// Shared boot/reboot helpers for WAL kill→reboot client-content gates.
 pub mod wal_reboot;
 
+/// Booted-lab in-process Redis/PostgreSQL wired to `NodeCommit`.
+pub mod lab_session;
+
 /// `026` T005: live loopback MongoDB entrypoint over a shared catalog, SCRAM
 /// principal with namespace binding, and OP_MSG request helpers.
 pub mod mongodb_live;
+pub mod mongodb_lab_commit;
 
 /// `025` W4 T176–T178: real control plane + real columnar engines + real
 /// internode framing for the `Distributed` gates.

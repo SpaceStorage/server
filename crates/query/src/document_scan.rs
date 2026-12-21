@@ -717,6 +717,117 @@ pub fn sweep_expired_by_namespace(
     removed.into_iter().collect()
 }
 
+/// TTL sweep that commits durable deletes when a commit service is wired (`030` T123).
+pub async fn sweep_expired_committed(
+    catalog: &std::sync::Arc<std::sync::RwLock<spacestorage_types::ContainerCatalog>>,
+    commit: std::sync::Arc<dyn spacestorage_commit::CommitService>,
+    now_millis: i64,
+    _quorum: &str,
+) -> Vec<(String, usize)> {
+    let targets: Vec<(ContainerId, String, String)> = catalog
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .list()
+        .filter(|container| container.model == L3Model::DocumentStore)
+        .map(|container| {
+            (
+                container.id,
+                container.namespace.as_str().to_string(),
+                container.name.as_str().to_string(),
+            )
+        })
+        .collect();
+    let mut removed: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for (id, namespace, table) in targets {
+        let (defs, sidecar, keys, sidecar_name) = {
+            let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+            let defs = index_defs(&cat, &namespace, &table);
+            if !defs.iter().any(|def| def.expire_after_seconds.is_some()) {
+                continue;
+            }
+            let sidecar = index_sidecar(&cat, &namespace, &table);
+            let sidecar_name = index_sidecar_name(&table);
+            let keys = cat.keys(id).unwrap_or_default();
+            (defs, sidecar, keys, sidecar_name)
+        };
+        for key in keys {
+            let document = {
+                let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+                let Ok(Some(raw)) = cat.get(id, &key) else {
+                    continue;
+                };
+                Document::from_reader(raw).ok()
+            };
+            let Some(document) = document else {
+                continue;
+            };
+            if !hidden_by_ttl(&defs, &document, now_millis) {
+                continue;
+            }
+            let mut index_ok = true;
+            if let Some(sidecar) = sidecar {
+                for def in &defs {
+                    for order_key in order_keys(def, &document) {
+                        let entry = index_entry_key(def, &order_key, &key);
+                        if commit
+                            .commit(spacestorage_commit::CommitRequest {
+                                namespace: namespace.clone(),
+                                container: sidecar_name.clone(),
+                                key: entry.as_bytes().to_vec(),
+                                mutation: spacestorage_commit::Mutation::Delete,
+                                level: None,
+                                idempotency: None,
+                                expected: None,
+                                leadership: None,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            index_ok = false;
+                            break;
+                        }
+                        catalog
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .delete_applied(sidecar, &entry);
+                    }
+                    if !index_ok {
+                        break;
+                    }
+                }
+            }
+            if !index_ok {
+                continue;
+            }
+            if commit
+                .commit(spacestorage_commit::CommitRequest {
+                    namespace: namespace.clone(),
+                    container: table.clone(),
+                    key: key.as_bytes().to_vec(),
+                    mutation: spacestorage_commit::Mutation::Delete,
+                    level: None,
+                    idempotency: None,
+                    expected: None,
+                    leadership: None,
+                })
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if catalog
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .delete_applied(id, &key)
+            {
+                *removed.entry(namespace.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    removed.into_iter().collect()
+}
+
 fn literal_to_bson(value: &LiteralValue) -> Result<Bson, ExecError> {
     Ok(match value {
         LiteralValue::UInt(v) => Bson::Int64(*v as i64),

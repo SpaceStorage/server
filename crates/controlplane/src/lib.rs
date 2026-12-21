@@ -24,7 +24,9 @@ use crate::group::GroupId;
 use crate::lease::fence_ordered_append;
 use crate::membership::{MembershipOp, VoterSet};
 use crate::metrics_agg::MetricsAggregator;
-use crate::openraft_adapter::{RaftAppRequest, app_request_to_record};
+use crate::openraft_adapter::{
+    RaftAppRequest, app_request_to_record, client_write_registered, forward_cluster_client_write,
+};
 use crate::openraft_store::SharedApplyEngine;
 use crate::raft_net::{InProcessRaftNet, RaftAppend, RaftRpc, RaftVote};
 use crate::raft_store::{RaftBody, RaftLogRecord, RaftStore};
@@ -351,6 +353,14 @@ impl RaftGroup {
             Err(ControlPlaneError::Minority { group: self.group })
         }
     }
+}
+
+fn append_forward_retryable(error: &ControlPlaneError) -> bool {
+    let message = error.to_string();
+    message.contains("has to forward request")
+        || message.contains("ForwardToLeader")
+        || message.contains("not_leader")
+        || message.contains("LeaderChanged")
 }
 
 /// Control-plane handle: cluster + namespace groups; implements ClusterStore semantics.
@@ -753,33 +763,129 @@ impl ControlPlane {
 
     /// Append a cluster op via the leader path, or `client_write` when this node is not leader
     /// (used for the first `CommitReplicaList` from any coordinator, Principle VI).
+    /// Block until the cluster openraft state machine has applied at least `index`.
+    ///
+    /// `append_cluster_forward` may return as soon as the entry is committed while
+    /// `cluster_snapshot()` still reflects a pre-apply view on followers.
+    pub async fn wait_cluster_applied_at_least(&self, index: u64) -> Result<()> {
+        const MAX_POLLS: u32 = 200;
+        let step = Duration::from_millis(10);
+        for _ in 0..MAX_POLLS {
+            let applied = {
+                let g = self.cluster_group.lock().await;
+                let cg = g.as_ref().ok_or_else(|| {
+                    ControlPlaneError::Msg("cluster group not started".into())
+                })?;
+                let metrics = cg.raft.metrics();
+                let m = metrics.borrow_watched();
+                m.last_applied.map(|id| id.index()).unwrap_or(0)
+            };
+            if applied >= index {
+                return Ok(());
+            }
+            tokio::time::sleep(step).await;
+        }
+        Err(ControlPlaneError::Msg(format!(
+            "cluster state machine did not apply index {index} locally"
+        )))
+    }
+
     pub async fn append_cluster_forward(&self, op: ClusterOp) -> Result<u64> {
         self.validate_cluster_op(&op)?;
-        match self.append_cluster(op.clone()).await {
-            Ok(index) => Ok(index),
-            Err(ControlPlaneError::NotLeader { .. }) => {
-                let hlc = self.next_hlc();
-                let body = RaftBody::Cluster(
-                    serde_json::to_value(&op).map_err(|e| ControlPlaneError::Msg(e.to_string()))?,
-                );
-                let req = RaftAppRequest {
-                    group: GroupId::Cluster,
-                    body,
-                    hlc: hlc.clone(),
-                };
-                let mut g = self.cluster_group.lock().await;
-                let cg = g
-                    .as_mut()
-                    .ok_or_else(|| ControlPlaneError::Msg("cluster group not started".into()))?;
-                let resp = cg
-                    .raft
-                    .client_write(req)
-                    .await
-                    .map_err(|e| ControlPlaneError::Msg(format!("client_write: {e}")))?;
-                Ok(resp.log_id.index())
+        const MAX_ATTEMPTS: u32 = 80;
+        let step = Duration::from_millis(25);
+        for _ in 0..MAX_ATTEMPTS {
+            match self.append_cluster(op.clone()).await {
+                Ok(index) => return Ok(index),
+                Err(ControlPlaneError::NotLeader { leader, .. }) => {
+                    let req = self.cluster_app_request(&op)?;
+                    match self.submit_cluster_app_write(leader, req).await {
+                        Ok(index) => return Ok(index),
+                        Err(ControlPlaneError::NotLeader { .. }) => {
+                            tokio::time::sleep(step).await;
+                        }
+                        Err(error) if append_forward_retryable(&error) => {
+                            tokio::time::sleep(step).await;
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+                Err(other) => return Err(other),
             }
-            Err(other) => Err(other),
         }
+        Err(ControlPlaneError::Msg("append_cluster_forward_timeout".into()))
+    }
+
+    fn cluster_app_request(&self, op: &ClusterOp) -> Result<RaftAppRequest> {
+        let hlc = self.next_hlc();
+        let body = RaftBody::Cluster(
+            serde_json::to_value(op).map_err(|e| ControlPlaneError::Msg(e.to_string()))?,
+        );
+        Ok(RaftAppRequest {
+            group: GroupId::Cluster,
+            body,
+            hlc,
+        })
+    }
+
+    async fn cluster_raft_leader(&self) -> Option<Uuid> {
+        let g = self.cluster_group.lock().await;
+        let cg = g.as_ref()?;
+        let m = cg.raft.metrics().borrow_watched().clone();
+        m.current_leader.or(cg.leader)
+    }
+
+    async fn leader_internode_addr(&self, leader_id: Uuid) -> Option<String> {
+        let g = self.cluster_group.lock().await;
+        let cg = g.as_ref()?;
+        let m = cg.raft.metrics().borrow_watched().clone();
+        for (node_id, node) in m.membership_config.membership().nodes() {
+            if *node_id == leader_id {
+                return spacestorage_internode::tcp_dial_addr(&node.addr);
+            }
+        }
+        None
+    }
+
+    async fn submit_cluster_app_write(
+        &self,
+        hinted_leader: Option<Uuid>,
+        req: RaftAppRequest,
+    ) -> Result<u64> {
+        let leader = match hinted_leader.or(self.cluster_raft_leader().await) {
+            Some(id) => id,
+            None => return Err(ControlPlaneError::NotLeader {
+                group: GroupId::Cluster,
+                leader: None,
+            }),
+        };
+        if leader == self.node_id {
+            let mut g = self.cluster_group.lock().await;
+            let cg = g
+                .as_mut()
+                .ok_or_else(|| ControlPlaneError::Msg("cluster group not started".into()))?;
+            let resp = cg
+                .raft
+                .client_write(req)
+                .await
+                .map_err(|e| ControlPlaneError::Msg(format!("client_write: {e}")))?;
+            return Ok(resp.log_id.index());
+        }
+        if self.raft_registry.get(leader).is_some() {
+            return client_write_registered(&self.raft_registry, leader, req).await;
+        }
+        if let Some(addr) = self.leader_internode_addr(leader).await {
+            return forward_cluster_client_write(
+                &addr,
+                self.join_secret.as_slice(),
+                &req,
+            )
+            .await;
+        }
+        Err(ControlPlaneError::NotLeader {
+            group: GroupId::Cluster,
+            leader: Some(leader),
+        })
     }
 
     pub async fn append_cluster(&self, op: ClusterOp) -> Result<u64> {

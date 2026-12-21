@@ -13,7 +13,7 @@ mod resp;
 mod session;
 mod stats;
 
-pub use commands::{MUST_COMMANDS, RedisReply, SessionState, dispatch};
+pub use commands::{MUST_COMMANDS, RedisReply, SessionState, dispatch, dispatch_async};
 pub use commands::txn::{QueuedCommand, TransactionSession, TxnState};
 pub use block::{BlockKind, BlockRegistry, BlockRequest, BlockingWait, effective_timeout, parse_block};
 pub use expiry::{Deadline, TtlInstant, now_unix_millis, report_ttl};

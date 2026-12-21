@@ -28,6 +28,32 @@ pub use definitions::{
 };
 pub use disk::{DiskState, DriveDiskState};
 pub use error::StorageError;
+
+/// Whether a conditional compare allowed the append (`030` FR-009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditionalCommit {
+    Applied { durable: bool },
+    ExpectedMismatch,
+}
+
+fn expected_version_matches(
+    stored: Option<&version_log::StoredVersion>,
+    expected: &spacestorage_types::ExpectedVersion,
+) -> bool {
+    use spacestorage_clocks::HlcStamp;
+    let current = stored.map(|version| {
+        (
+            version.op_id,
+            HlcStamp {
+                domain_id: version.domain_id.clone(),
+                physical_micros: version.physical_micros,
+                logical: version.logical,
+                node_id: version.node_id,
+            },
+        )
+    });
+    expected.matches(current.as_ref().map(|(op, hlc)| (op, hlc)))
+}
 pub use legal_hold::{EraseRecord, EraseRequest, LegalError, LegalHold, LegalHoldStore};
 pub use metrics::WalMetrics;
 pub use mode::StorageMode;
@@ -214,134 +240,6 @@ impl StorageEngine {
         Ok(acks)
     }
 
-    /// Synchronous durable put for the catalog durable hook (`013`).
-    ///
-    /// Appends + fsyncs every open drive and updates content on the calling
-    /// (blocking) thread. It never re-enters the runtime and never waits on the
-    /// Tokio timer, so it is safe to call while the caller holds the catalog
-    /// `std::sync::RwLock`: the nested-`Handle::block_on` deadlock on the
-    /// blocking pool cannot occur.
-    pub fn put_kv_durable_blocking(
-        &self,
-        container_id: uuid::Uuid,
-        key: &str,
-        value: &[u8],
-    ) -> Result<(), StorageError> {
-        let drives: Vec<Arc<DriveWal>> = {
-            let guard = self.drives.blocking_read();
-            guard.values().cloned().collect()
-        };
-        if drives.is_empty() {
-            return Err(StorageError::WalCorrupt("no drive open".into()));
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        for wal in &drives {
-            crate::kv_put::put_durable_blocking(
-                wal,
-                container_id,
-                stamp,
-                key.as_bytes(),
-                value,
-                spacestorage_types::StorageModeChoice::Persistent,
-            )?;
-        }
-        let mut content = self.content.blocking_write();
-        content.register_mode(container_id, StorageMode::Persistent);
-        content.put(container_id, key.as_bytes().to_vec(), value.to_vec());
-        Ok(())
-    }
-
-    /// Sync durable-put hook installed on the catalog (`013`).
-    ///
-    /// The hook may be invoked from a runtime worker (ingest / syslog) or from a
-    /// blocking-pool thread (S3 `execute_blocking`). [`run_blocking`] moves a
-    /// worker aside when one is present and is a no-op elsewhere, so the fsync
-    /// always runs outside the async scheduler and the append needs no runtime
-    /// driver.
-    ///
-    /// Deprecated by `030`: a client row write is committed through the
-    /// asynchronous commit path (`CommitService`), and the catalog is a
-    /// projection. A **production** catalog installs no put hook; the phase-1
-    /// daemon still does, because its catalog is not production until phase 2.
-    #[deprecated(
-        note = "030 phase 10 removes it: a row write is a commit, not a synchronous WAL append from the catalog lock"
-    )]
-    pub fn durable_put_hook(self: &Arc<Self>) -> spacestorage_types::DurablePutHook {
-        let engine = Arc::clone(self);
-        Arc::new(move |id, _mode, key, val| {
-            let engine = Arc::clone(&engine);
-            run_blocking(move || {
-                engine
-                    .put_kv_durable_blocking(id, key, val)
-                    .map_err(|e| e.to_string())
-            })
-        })
-    }
-
-    /// Synchronous durable delete for the catalog durable-delete hook (`026`).
-    ///
-    /// Same contract as [`Self::put_kv_durable_blocking`]: append a
-    /// `WalRecordType::Delete` record and fsync every open drive on the calling
-    /// (blocking) thread before the catalog removes the in-memory row.
-    ///
-    /// Deprecated by `030`: a row delete is `Mutation::Delete` on the commit
-    /// path. A production catalog installs no delete hook; the phase-1 daemon
-    /// still does, because its catalog is not production until phase 2.
-    #[deprecated(
-        note = "030 phase 10 removes it: a row delete is a commit, not a synchronous WAL append from the catalog lock"
-    )]
-    pub fn delete_kv_durable_blocking(
-        &self,
-        container_id: uuid::Uuid,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        let drives: Vec<Arc<DriveWal>> = {
-            let guard = self.drives.blocking_read();
-            guard.values().cloned().collect()
-        };
-        if drives.is_empty() {
-            return Err(StorageError::WalCorrupt("no drive open".into()));
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        for wal in &drives {
-            crate::kv_delete::delete_durable_blocking(
-                wal,
-                container_id,
-                stamp,
-                key.as_bytes(),
-                spacestorage_types::StorageModeChoice::Persistent,
-            )?;
-        }
-        let mut content = self.content.blocking_write();
-        content.delete(container_id, key.as_bytes());
-        Ok(())
-    }
-
-    /// Sync durable-delete hook installed on the catalog (`026` T018).
-    ///
-    /// Retained only for the non-production callers that still wire it (tests).
-    /// It delegates to the deprecated blocking delete, which `030` phase 10
-    /// removes with the rest of the synchronous row path.
-    #[allow(deprecated)]
-    pub fn durable_delete_hook(self: &Arc<Self>) -> spacestorage_types::DurableDeleteHook {
-        let engine = Arc::clone(self);
-        Arc::new(move |id, key| {
-            let engine = Arc::clone(&engine);
-            let key = key.to_string();
-            run_blocking(move || {
-                engine
-                    .delete_kv_durable_blocking(id, &key)
-                    .map_err(|e| e.to_string())
-            })
-        })
-    }
-
     /// Note a WAL stamp so the domain clock floor can cover catalog puts as well
     /// as replication HLCs. Millisecond stamps are scaled up to microseconds.
     pub fn observe_wal_stamp(&self, stamp: u64) {
@@ -363,6 +261,44 @@ impl StorageEngine {
         })
         .await
         .map_err(|e| StorageError::Join(e.to_string()))?
+    }
+
+    /// Project every persisted version-log row into the in-memory content index.
+    ///
+    /// After a restart the version log is authoritative for commit-path rows;
+    /// WAL replay may already have populated content, and this pass reconciles
+    /// from `versions.jsonl` before catalog hydration runs (`030` T117).
+    pub async fn hydrate_content_from_version_log(&self) {
+        let rows: Vec<StoredVersion> = {
+            self.versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .all_versions()
+        };
+        let mut content = self.content.write().await;
+        for version in rows {
+            if matches!(
+                version.storage_mode,
+                spacestorage_types::StorageModeChoice::Memory
+            ) {
+                continue;
+            }
+            let mode = match version.storage_mode {
+                spacestorage_types::StorageModeChoice::Memory => StorageMode::Memory,
+                spacestorage_types::StorageModeChoice::Persistent => StorageMode::Persistent,
+                spacestorage_types::StorageModeChoice::Hybrid => StorageMode::Hybrid,
+            };
+            content.register_mode(version.container_id, mode);
+            if version.tombstone {
+                content.delete(version.container_id, &version.key);
+            } else {
+                content.put(
+                    version.container_id,
+                    version.key.clone(),
+                    version.value.clone(),
+                );
+            }
+        }
     }
 
     pub fn stored_version(&self, container: uuid::Uuid, key: &[u8]) -> Option<StoredVersion> {
@@ -424,6 +360,25 @@ impl StorageEngine {
     /// drive WAL and the version log on the blocking pool. Memory updates the
     /// in-process index only and returns `false` (it does not count as durable).
     pub async fn commit_version(&self, version: StoredVersion) -> Result<bool, StorageError> {
+        match self
+            .commit_version_checked(None, version)
+            .await?
+        {
+            ConditionalCommit::Applied { durable } => Ok(durable),
+            ConditionalCommit::ExpectedMismatch => Err(StorageError::WalCorrupt(
+                "expected_version_mismatch".into(),
+            )),
+        }
+    }
+
+    /// Like [`commit_version`](Self::commit_version), but when `expected` is
+    /// `Some` the compare and the version-log append run atomically on the
+    /// blocking pool under the version-index lock.
+    pub async fn commit_version_checked(
+        &self,
+        expected: Option<&spacestorage_types::ExpectedVersion>,
+        version: StoredVersion,
+    ) -> Result<ConditionalCommit, StorageError> {
         let durable = matches!(
             version.storage_mode,
             spacestorage_types::StorageModeChoice::Persistent
@@ -436,7 +391,17 @@ impl StorageEngine {
             }
             let versions = Arc::clone(&self.versions);
             let pending = version.clone();
-            tokio::task::spawn_blocking(move || {
+            let expected = expected.cloned();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut log = versions.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(expected) = expected.as_ref() {
+                    let current = log.get(pending.container_id, &pending.key);
+                    if !expected_version_matches(current, expected) {
+                        return Ok::<ConditionalCommit, StorageError>(
+                            ConditionalCommit::ExpectedMismatch,
+                        );
+                    }
+                }
                 for wal in &drives {
                     if pending.tombstone {
                         crate::kv_delete::delete_durable_blocking(
@@ -457,20 +422,27 @@ impl StorageEngine {
                         )?;
                     }
                 }
-                versions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .append_fsync(&pending)?;
-                Ok::<(), StorageError>(())
+                log.append_fsync(&pending)?;
+                Ok::<ConditionalCommit, StorageError>(ConditionalCommit::Applied {
+                    durable: true,
+                })
             })
             .await
             .map_err(|e| StorageError::Join(e.to_string()))??;
-            self.observe_wal_stamp(version.physical_micros);
+            if matches!(outcome, ConditionalCommit::Applied { .. }) {
+                self.observe_wal_stamp(version.physical_micros);
+            } else {
+                return Ok(outcome);
+            }
         } else {
-            self.versions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert_memory(version.clone());
+            let mut log = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(expected) = expected {
+                let current = log.get(version.container_id, &version.key);
+                if !expected_version_matches(current, expected) {
+                    return Ok(ConditionalCommit::ExpectedMismatch);
+                }
+            }
+            log.insert_memory(version.clone());
         }
         let mode = match version.storage_mode {
             spacestorage_types::StorageModeChoice::Memory => StorageMode::Memory,
@@ -488,7 +460,7 @@ impl StorageEngine {
                 version.value.clone(),
             );
         }
-        Ok(durable)
+        Ok(ConditionalCommit::Applied { durable })
     }
 }
 
@@ -554,6 +526,8 @@ mod commit_version_tests {
             node_id: Uuid::from_u128(1),
             storage_mode: StorageModeChoice::Persistent,
             placement_generation: 1,
+            token: None,
+            format_major: version_log::VERSION_LOG_FORMAT_MAJOR,
         };
         assert!(engine.commit_version(version).await.unwrap());
         let floor = engine.hlc_floor("lab").unwrap();
@@ -582,6 +556,8 @@ mod commit_version_tests {
             node_id: Uuid::nil(),
             storage_mode: StorageModeChoice::Memory,
             placement_generation: 0,
+            token: None,
+            format_major: version_log::VERSION_LOG_FORMAT_MAJOR,
         };
         assert!(!engine.commit_version(version).await.unwrap());
     }

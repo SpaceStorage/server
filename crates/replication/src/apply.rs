@@ -3,7 +3,7 @@
 use crate::record::ReplicationRecord;
 use serde::{Deserialize, Serialize};
 use spacestorage_clocks::{HlcCompareError, HlcStamp};
-use spacestorage_types::StorageModeChoice;
+use spacestorage_types::{IdempotencyToken, StorageModeChoice};
 use std::cmp::Ordering;
 use uuid::Uuid;
 
@@ -19,6 +19,7 @@ pub struct VersionedValue {
     pub storage_mode: StorageModeChoice,
     pub domain: String,
     pub placement_generation: u64,
+    pub idempotency: Option<IdempotencyToken>,
 }
 
 impl VersionedValue {
@@ -33,6 +34,7 @@ impl VersionedValue {
             storage_mode: record.storage_mode(),
             domain: record.domain().to_string(),
             placement_generation: record.placement_generation(),
+            idempotency: record.idempotency(),
         }
     }
 
@@ -46,6 +48,7 @@ impl VersionedValue {
             && self.storage_mode == other.storage_mode
             && self.domain == other.domain
             && self.placement_generation == other.placement_generation
+            && self.idempotency == other.idempotency
     }
 
     pub fn to_record(&self) -> ReplicationRecord {
@@ -58,7 +61,7 @@ impl VersionedValue {
                 storage_mode: self.storage_mode,
                 domain: self.domain.clone(),
                 placement_generation: self.placement_generation,
-                idempotency: None,
+                idempotency: self.idempotency,
                 expected: None,
             }
         } else {
@@ -71,7 +74,7 @@ impl VersionedValue {
                 storage_mode: self.storage_mode,
                 domain: self.domain.clone(),
                 placement_generation: self.placement_generation,
-                idempotency: None,
+                idempotency: self.idempotency,
                 expected: None,
             }
         }
@@ -82,6 +85,8 @@ impl VersionedValue {
 pub enum ApplyOutcome {
     Applied(VersionedValue),
     Duplicate,
+    /// Same client token as the stored version but different encoded bytes or tombstone bit.
+    IdempotencyConflict,
     RejectedConflict,
     StaleNoop,
 }
@@ -117,6 +122,19 @@ pub fn apply_record(
     let Some(stored) = stored else {
         return Ok(ApplyOutcome::Applied(incoming_version));
     };
+    if let (Some(in_tok), Some(st_tok)) = (incoming.idempotency(), stored.idempotency) {
+        if in_tok == st_tok {
+            return if stored.container_id == incoming_version.container_id
+                && stored.key == incoming_version.key
+                && stored.value == incoming_version.value
+                && stored.tombstone == incoming_version.tombstone
+            {
+                Ok(ApplyOutcome::Duplicate)
+            } else {
+                Ok(ApplyOutcome::IdempotencyConflict)
+            };
+        }
+    }
     if stored.op_id == incoming_version.op_id {
         return if stored.same_body(&incoming_version) {
             Ok(ApplyOutcome::Duplicate)
@@ -338,10 +356,77 @@ mod tests {
                 }
                 ApplyOutcome::Duplicate
                 | ApplyOutcome::StaleNoop
-                | ApplyOutcome::RejectedConflict => {}
+                | ApplyOutcome::RejectedConflict
+                | ApplyOutcome::IdempotencyConflict => {}
             }
         }
         (stored, appended)
+    }
+
+    fn put_with_token(
+        op: u128,
+        physical: u64,
+        value: &[u8],
+        token: IdempotencyToken,
+    ) -> ReplicationRecord {
+        let mut record = put(op, physical, value);
+        if let ReplicationRecord::Put {
+            idempotency, ..
+        } = &mut record
+        {
+            *idempotency = Some(token);
+        }
+        record
+    }
+
+    #[test]
+    fn same_token_and_body_replays_stored_op_id() {
+        let token = IdempotencyToken::from_bytes([7; 16]);
+        let stored = {
+            let first = put_with_token(1, 10, b"v", token);
+            let mut version = VersionedValue::from_record(&first);
+            version.idempotency = Some(token);
+            version
+        };
+        let retry = put_with_token(2, 99, b"v", token);
+        assert_eq!(
+            apply_record(Some(&stored), &retry).unwrap(),
+            ApplyOutcome::Duplicate
+        );
+        assert_eq!(stored.op_id, Uuid::from_u128(1));
+    }
+
+    #[test]
+    fn same_token_different_bytes_is_idempotency_conflict() {
+        let token = IdempotencyToken::from_bytes([8; 16]);
+        let stored = {
+            let first = put_with_token(1, 10, b"v", token);
+            let mut version = VersionedValue::from_record(&first);
+            version.idempotency = Some(token);
+            version
+        };
+        let conflict = put_with_token(2, 99, b"other", token);
+        assert_eq!(
+            apply_record(Some(&stored), &conflict).unwrap(),
+            ApplyOutcome::IdempotencyConflict
+        );
+    }
+
+    #[test]
+    fn same_op_id_different_token_is_op_id_conflict() {
+        let token_a = IdempotencyToken::from_bytes([1; 16]);
+        let token_b = IdempotencyToken::from_bytes([2; 16]);
+        let stored = {
+            let first = put_with_token(1, 10, b"v", token_a);
+            let mut version = VersionedValue::from_record(&first);
+            version.idempotency = Some(token_a);
+            version
+        };
+        let incoming = put_with_token(1, 10, b"v", token_b);
+        assert_eq!(
+            apply_record(Some(&stored), &incoming).unwrap(),
+            ApplyOutcome::RejectedConflict
+        );
     }
 
     #[test]

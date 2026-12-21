@@ -1,3 +1,12 @@
+## 2026-12-20 — specs/030-unified-commit-path
+
+- One async commit primitive (`crates/commit`, `NodeCommit`, `coordinate_write_pinned`) for acknowledged persistent writes; production catalog refuses sync `put`/`delete_row` with `commit_requires_async` once `commit_path_production` is true.
+- Converted six surfaces: Redis encoded-entry writers, PostgreSQL document rows, Cassandra (including non-demo keyspaces and committed CQL DDL), S3, WebDAV, and MongoDB. ClickHouse, OpenSearch, vector, and timeseries stay outside the converted set and report no applied level.
+- Container create/drop and replica lists are Raft cluster metadata; follower metadata writes forward with `MSG_RAFT_FORWARD`. Idempotency tokens, Cassandra LWT / Redis `NX`/`XX` `ExpectedVersion`, and honest applied quorum levels.
+- MongoDB `renameCollection` inventories replica-visible rows, recommits under the new container identity, and drops the source only after those commits succeed. Failed drop/index/TTL commits do not report success or `delete_applied`.
+- Convergence Phases 11–16 (T121–T140): production arming, async S3/WebDAV request paths, MongoDB/Cassandra metadata and row commit, and rename/drop/index honesty.
+- Gates: `cargo test -p spacestorage-conformance` and `--features complete-product`; `operational_cluster_commit` (44), `operational_cluster_definitions` (3), `operational_cluster_restore` (1). Speckit cycle clean (T001–T140, 0 open). `007`/`009` deferred rows left untouched.
+
 ## 2026-12-13 — specs/029-replica-drain-rebalance
 
 - Per-container committed replica list on `GroupId::Cluster` (not the full admitted roster); `placement_generation_changed` on generation pin mismatch; `propose_replica_set_removal` beside unchanged `propose_replica_set_change` / `028` predicates.

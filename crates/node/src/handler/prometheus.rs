@@ -29,6 +29,11 @@ pub struct PrometheusPortHandler {
 impl PrometheusPortHandler {
     /// Build the adapter from the validated node configuration.
     pub fn from_config(cfg: &NodeConfig) -> Self {
+        Self::from_config_with_registry(cfg, EngineRegistry::new())
+    }
+
+    /// Same as [`Self::from_config`], sharing the node's engine registry.
+    pub fn from_config_with_registry(cfg: &NodeConfig, engines: EngineRegistry) -> Self {
         let namespace = cfg
             .namespaces
             .first()
@@ -37,7 +42,7 @@ impl PrometheusPortHandler {
             .unwrap_or_else(|| "default".into());
         let routing = routing_from_config(&cfg.protocols.prometheus.routing, &namespace);
         Self {
-            inner: PrometheusHandler::new(namespace, routing, EngineRegistry::new()),
+            inner: PrometheusHandler::new(namespace, routing, engines),
         }
     }
 

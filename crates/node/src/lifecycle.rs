@@ -103,9 +103,55 @@ pub fn sync_from_cluster(
     node: &Node,
     state: &spacestorage_controlplane::ClusterState,
 ) -> Result<(), String> {
+    use spacestorage_types::StorageModeChoice;
+    use std::collections::BTreeSet;
+
     let records: Vec<spacestorage_types::ContainerDefinitionRecord> =
         state.containers.values().cloned().collect();
+    let committed_names: BTreeSet<(String, String)> = records
+        .iter()
+        .map(|record| (record.namespace.clone(), record.name.clone()))
+        .collect();
     let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
+    fn committed_projection(container: &spacestorage_types::Container) -> bool {
+        use spacestorage_types::{L3Model, SEARCH_INDEX_TYPE};
+        if container.model == L3Model::CassandraTable {
+            return true;
+        }
+        if container.model == L3Model::DocumentStore {
+            return true;
+        }
+        if container.model == L3Model::KvStore
+            && container.name.as_str().starts_with("__mdb.idx.")
+        {
+            return true;
+        }
+        let type_name = container.model.machine_name();
+        matches!(
+            type_name,
+            "table" | "cassandra_table" | "relational_table"
+        ) && type_name != SEARCH_INDEX_TYPE
+    }
+    let stale: Vec<(String, String)> = cat
+        .list()
+        .filter(|container| {
+            container.mode == StorageModeChoice::Persistent
+                && committed_projection(container)
+                && !committed_names.contains(&(
+                    container.namespace.as_str().to_string(),
+                    container.name.as_str().to_string(),
+                ))
+        })
+        .map(|container| {
+            (
+                container.namespace.as_str().to_string(),
+                container.name.as_str().to_string(),
+            )
+        })
+        .collect();
+    for (namespace, name) in stale {
+        let _ = cat.drop_container(&namespace, &name);
+    }
     for record in &records {
         if let Err(error) = cat.install_committed(record) {
             warn!(
@@ -114,6 +160,17 @@ pub fn sync_from_cluster(
                 "committed definition could not be projected into the catalog"
             );
         }
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let engine_slot = node.cassandra.clone();
+        let records = records.clone();
+        handle.spawn(async move {
+            if let Some(engine) = engine_slot.read().await.clone() {
+                if let Err(error) = engine.merge_committed_schema(&records).await {
+                    warn!(%error, "committed CQL schema could not be merged");
+                }
+            }
+        });
     }
     Ok(())
 }
@@ -211,17 +268,9 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
     }
     *node.storage.write().await = Some(Arc::clone(&engine));
 
-    // Wire the durable hooks the daemon path keeps (`030` T015).
-    //
-    // A production catalog gets the container-definition cache hook only: a
-    // client row write is committed through the asynchronous commit path, so a
-    // row hook would be dead code and a `put` is refused by name instead.
-    //
-    // While the daemon catalog is **not** production (until T120 arms the flag
-    // at the end of phase 8), the row hooks stay installed: the phases between
-    // here and the last protocol conversion still acknowledge through the
-    // synchronous `put`, and dropping their WAL fsync would turn that into a
-    // lie. T120 removes the non-production branch.
+    // Wire the durable hooks the daemon path keeps (`030` T015/T120): the
+    // container-definition cache hook only. Row writes commit through the
+    // asynchronous path, so `put`/`delete_row` refuse with `commit_requires_async`.
     if let Some(dir) = data_dir.clone() {
         let create_hook: spacestorage_types::DurableCreateHook = Arc::new(
             move |record: &spacestorage_types::ContainerDefinitionRecord| {
@@ -253,6 +302,12 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
                 );
                 continue;
             }
+            if matches!(
+                record.mode(),
+                spacestorage_types::StorageModeChoice::Memory
+            ) {
+                continue;
+            }
             let exported = content.export_durable(record.container_id);
             let mut rows = std::collections::HashMap::new();
             for (k, v) in exported {
@@ -280,6 +335,33 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
             .load_version_log(version_path)
             .await
             .map_err(|e| e.to_string())?;
+        engine.hydrate_content_from_version_log().await;
+        // Version-log rows are the commit-path authority. Re-project them onto
+        // the catalog after hydration so a crash between the WAL fsync and the
+        // version-log fsync cannot leave catalog rows ahead of the log.
+        if !committed_records.is_empty() {
+            let content = engine.content.read().await;
+            let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
+            for record in &committed_records {
+                if matches!(
+                    record.mode(),
+                    spacestorage_types::StorageModeChoice::Memory
+                ) {
+                    continue;
+                }
+                let exported = content.export_durable(record.container_id);
+                let mut rows = std::collections::HashMap::new();
+                for (k, v) in exported {
+                    let key = String::from_utf8_lossy(&k).into_owned();
+                    rows.insert(key, v);
+                }
+                let _ = cat.replace_rows(
+                    record.container_id,
+                    rows,
+                    spacestorage_types::RowMaterialization::Hydration,
+                );
+            }
+        }
         floor_domain_clock(node, &engine, dir, &cfg).await?;
     }
 
@@ -300,23 +382,8 @@ pub(crate) fn install_daemon_durable_hooks(
     engine: Option<&Arc<spacestorage_storage::StorageEngine>>,
     create: Option<spacestorage_types::DurableCreateHook>,
 ) {
-    if catalog.is_production() {
-        catalog.set_durable_hooks(None, create);
-        catalog.set_durable_delete_hook(None);
-        return;
-    }
-    // Non-production catalog: used until T120 arms the production flag at the
-    // end of phase 8. The row hooks stay installed so the phases in between do
-    // not acknowledge `durable: true` from a synchronous `put` without an fsync.
-    let (put, delete) = match engine {
-        Some(engine) => (
-            Some(engine.durable_put_hook()),
-            Some(engine.durable_delete_hook()),
-        ),
-        None => (None, None),
-    };
-    catalog.set_durable_hooks(put, create);
-    catalog.set_durable_delete_hook(delete);
+    catalog.set_durable_hooks(None, create);
+    catalog.set_durable_delete_hook(None);
 }
 
 /// Before ready, the domain clock floor is `max(clock file, WAL / version-log HLC)`.
@@ -354,6 +421,88 @@ async fn floor_domain_clock(
     }
     *node.domain_clock.write().await = Some(std::sync::Arc::new(clock));
     Ok(())
+}
+
+/// Open the node's vector engine before `Ready` (`020` FR-120).
+///
+/// With `storage.data_dir`, the engine is persistent and replays its WAL.
+/// Without a data directory the engine stays memory-only, matching a lab node
+/// that has no durable drives.
+pub async fn open_vector(node: &Node) -> Result<(), String> {
+    let cfg = node.config.load();
+    let engine = if let Some(root) = cfg.storage_data_dir.as_ref() {
+        let dir = PathBuf::from(root).join("vector");
+        tokio::task::spawn_blocking(move || {
+            spacestorage_vector::VectorEngine::open_persistent_now(dir)
+        })
+        .await
+        .map_err(|error| format!("vector_open_join: {error}"))?
+        .map_err(|error| format!("vector_recovery_failed: {error}"))?
+    } else {
+        info!("no storage.data_dir; vector engine stays memory-only");
+        spacestorage_vector::VectorEngine::new()
+    };
+    *node
+        .vector
+        .write()
+        .map_err(|error| format!("vector slot: {error}"))? = Some(Arc::new(engine));
+    info!(
+        persistent = node
+            .vector
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|engine| engine.is_persistent()))
+            .unwrap_or(false),
+        "vector engine: ready"
+    );
+    Ok(())
+}
+
+/// Open catalog `timeseries` containers into the shared registry before `Ready`.
+pub async fn open_timeseries(node: &Node) -> Result<(), String> {
+    let opened = node.timeseries.reconcile().await?;
+    info!(opened, "timeseries engines: ready");
+    Ok(())
+}
+
+/// Push `/metrics` to the configured OTLP endpoint on the declared interval.
+pub fn spawn_otel_export(node: Arc<Node>) {
+    let cfg = node.config.load();
+    let Some(endpoint) = cfg.metrics.otel_endpoint.clone() else {
+        return;
+    };
+    let interval = cfg
+        .metrics
+        .otel_interval
+        .unwrap_or_else(|| Duration::from_secs(30));
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        warn!("otel export deferred: no tokio runtime");
+        return;
+    };
+    handle.spawn(async move {
+        let exporter = spacestorage_observability::OtelExporter::new();
+        let otel = spacestorage_observability::OtelConfig { endpoint, interval };
+        if let Err(error) = otel.validate() {
+            warn!(%error, "otel export not started");
+            return;
+        }
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = node.cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    let series = node.metrics.registry().snapshot();
+                    if let Err(error) = exporter
+                        .push(&otel, &series, None, &node.config.load().node_name)
+                        .await
+                    {
+                        warn!(%error, "otel export failed");
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// `025` T132: open the columnar drive and finish recovery before `Ready`.

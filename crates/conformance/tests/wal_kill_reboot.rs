@@ -5,10 +5,12 @@
 
 mod support;
 
-use spacestorage_handler_redis::{RedisReply, SessionState, dispatch};
-use spacestorage_types::{L3Model, StorageModeChoice};
-use std::sync::Arc;
-use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
+use spacestorage_handler_redis::{RedisReply, dispatch_async};
+use spacestorage_types::StorageModeChoice;
+use support::lab_session::redis_session;
+use support::wal_reboot::{
+    boot_with_storage, commit_container, commit_container_with_mode, reboot_with_storage,
+};
 use tempfile::tempdir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -19,28 +21,28 @@ async fn wal_kill_reboot_reread_redis_content() {
     let lab = boot_with_storage(work).await;
     commit_container(&lab, "demo", "redis", "kv_store").await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = redis_session(&lab, "redis");
         assert!(matches!(
-            dispatch(&mut s, "AUTH", &["demo", "demo"]),
+            dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
             RedisReply::Ok
         ));
         assert!(matches!(
-            dispatch(&mut s, "SET", &["durable-key", "wal-payload-v1"]),
+            dispatch_async(&mut s, "SET", &["durable-key", "wal-payload-v1"]).await,
             RedisReply::Ok
         ));
-        match dispatch(&mut s, "GET", &["durable-key"]) {
+        match dispatch_async(&mut s, "GET", &["durable-key"]).await {
             RedisReply::Bulk(Some(v)) => assert_eq!(v, b"wal-payload-v1"),
             other => panic!("pre-kill GET: {other:?}"),
         }
     }
     let lab = reboot_with_storage(lab).await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = redis_session(&lab, "redis");
         assert!(matches!(
-            dispatch(&mut s, "AUTH", &["demo", "demo"]),
+            dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
             RedisReply::Ok
         ));
-        match dispatch(&mut s, "GET", &["durable-key"]) {
+        match dispatch_async(&mut s, "GET", &["durable-key"]).await {
             RedisReply::Bulk(Some(v)) => assert_eq!(
                 v, b"wal-payload-v1",
                 "client content must survive kill→reboot via WAL"
@@ -56,30 +58,19 @@ async fn wal_kill_reboot_memory_mode_does_not_survive() {
     let dir = tempdir().unwrap();
     let lab = boot_with_storage(dir.path()).await;
 
+    commit_container_with_mode(&lab, "demo", "memkv", "kv_store", StorageModeChoice::Memory).await;
+    // Memory-mode K/V acknowledges through commit but is not crash-durable.
     {
-        let mut cat = lab.node.catalog.write().expect("catalog");
-        cat.create(
-            "demo",
-            "memkv",
-            L3Model::KvStore,
-            false,
-            None,
-            StorageModeChoice::Memory,
-        )
-        .expect("admin-create memory K/V");
-    }
-    {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
-        s.container = "memkv".into();
+        let mut s = redis_session(&lab, "memkv");
         assert!(matches!(
-            dispatch(&mut s, "AUTH", &["demo", "demo"]),
+            dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
             RedisReply::Ok
         ));
         assert!(matches!(
-            dispatch(&mut s, "SET", &["ephemeral", "must-vanish"]),
+            dispatch_async(&mut s, "SET", &["ephemeral", "must-vanish"]).await,
             RedisReply::Ok
         ));
-        match dispatch(&mut s, "GET", &["ephemeral"]) {
+        match dispatch_async(&mut s, "GET", &["ephemeral"]).await {
             RedisReply::Bulk(Some(v)) => assert_eq!(v, b"must-vanish"),
             other => panic!("pre-kill memory GET: {other:?}"),
         }
@@ -87,13 +78,12 @@ async fn wal_kill_reboot_memory_mode_does_not_survive() {
 
     let lab = reboot_with_storage(lab).await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
-        s.container = "memkv".into();
+        let mut s = redis_session(&lab, "memkv");
         assert!(matches!(
-            dispatch(&mut s, "AUTH", &["demo", "demo"]),
+            dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
             RedisReply::Ok
         ));
-        match dispatch(&mut s, "GET", &["ephemeral"]) {
+        match dispatch_async(&mut s, "GET", &["ephemeral"]).await {
             RedisReply::Bulk(None) => {}
             other => panic!("memory-mode content must not survive reboot: {other:?}"),
         }
@@ -108,20 +98,19 @@ async fn wal_kill_reboot_multi_key_only_acked_survive() {
     commit_container(&lab, "demo", "redis", "kv_store").await;
 
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = redis_session(&lab, "redis");
         assert!(matches!(
-            dispatch(&mut s, "AUTH", &["demo", "demo"]),
+            dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
             RedisReply::Ok
         ));
-        // Successive SETs (each acked) — FirstBinary dispatch has no MSET path here.
         for (k, v) in [("k1", "v1"), ("k2", "v2"), ("k3", "v3")] {
             assert!(
-                matches!(dispatch(&mut s, "SET", &[k, v]), RedisReply::Ok),
+                matches!(dispatch_async(&mut s, "SET", &[k, v]).await, RedisReply::Ok),
                 "SET {k}"
             );
         }
         for (k, v) in [("k1", b"v1"), ("k2", b"v2"), ("k3", b"v3")] {
-            match dispatch(&mut s, "GET", &[k]) {
+            match dispatch_async(&mut s, "GET", &[k]).await {
                 RedisReply::Bulk(Some(got)) => assert_eq!(got.as_slice(), v),
                 other => panic!("pre-kill GET {k}: {other:?}"),
             }
@@ -130,13 +119,13 @@ async fn wal_kill_reboot_multi_key_only_acked_survive() {
 
     let lab = reboot_with_storage(lab).await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = redis_session(&lab, "redis");
         assert!(matches!(
-            dispatch(&mut s, "AUTH", &["demo", "demo"]),
+            dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
             RedisReply::Ok
         ));
         for (k, v) in [("k1", b"v1"), ("k2", b"v2"), ("k3", b"v3")] {
-            match dispatch(&mut s, "GET", &[k]) {
+            match dispatch_async(&mut s, "GET", &[k]).await {
                 RedisReply::Bulk(Some(got)) => assert_eq!(
                     got.as_slice(),
                     v,

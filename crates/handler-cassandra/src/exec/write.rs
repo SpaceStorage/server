@@ -7,11 +7,24 @@
 
 use super::*;
 
+/// How the engine resolves `ExpectedVersion` for a successful LWT write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LwtCompare {
+    /// `UPDATE … IF EXISTS` (no column predicate).
+    AnyPresent,
+    /// `UPDATE … IF col = …` / conditional `DELETE`: exact version from `read_point`.
+    ExactFromRead,
+}
+
 /// Mutations and the statement's reply, produced before anything is durable.
 #[derive(Debug, Clone)]
 pub struct WriteOutcome {
     pub mutations: Vec<Mutation>,
     pub result: ExecResult,
+    /// Compare wired onto the commit request (LWT / phase-9 compare path).
+    pub expected: Option<spacestorage_types::ExpectedVersion>,
+    /// When set, the engine loads the compare from the commit service before dialing.
+    pub lwt_compare: Option<LwtCompare>,
 }
 
 impl WriteOutcome {
@@ -19,6 +32,8 @@ impl WriteOutcome {
         Self {
             mutations: Vec::new(),
             result: ExecResult::Void,
+            expected: None,
+            lwt_compare: None,
         }
     }
 
@@ -26,6 +41,8 @@ impl WriteOutcome {
         Self {
             mutations: vec![mutation],
             result,
+            expected: None,
+            lwt_compare: None,
         }
     }
 }
@@ -370,12 +387,14 @@ impl<'a> Executor<'a> {
         }
         let partition = keys::encode_partition_key(table, &values);
         let clustering = keys::encode_clustering(table, &values);
-        if if_not_exists {
+        if if_not_exists && !self.access.commit_lwt_enabled() {
             let existing = self.rows_for(table, &values)?;
             if let Some(row) = existing.iter().find(|r| r.clustering == clustering) {
                 return Ok(WriteOutcome {
                     mutations: Vec::new(),
                     result: self.conditional_result(table, false, Some(row)),
+                    expected: None,
+                    lwt_compare: None,
                 });
             }
         }
@@ -387,12 +406,16 @@ impl<'a> Executor<'a> {
                 self.push_tombstone(&mut mutation, col, &clustering, Vec::new())?;
             }
         }
-        let result = if if_not_exists {
+        let result = if if_not_exists && !self.access.commit_lwt_enabled() {
             self.conditional_result(table, true, None)
         } else {
             ExecResult::Void
         };
-        Ok(WriteOutcome::one(mutation, result))
+        let mut outcome = WriteOutcome::one(mutation, result);
+        if if_not_exists {
+            outcome.expected = Some(spacestorage_types::ExpectedVersion::Absent);
+        }
+        Ok(outcome)
     }
 
     // -- UPDATE ------------------------------------------------------------
@@ -411,12 +434,19 @@ impl<'a> Executor<'a> {
             return Ok(WriteOutcome {
                 mutations: Vec::new(),
                 result: self.conditional_result(table, false, None),
+                expected: None,
+                lwt_compare: None,
             });
         }
-        if !s.conditions.is_empty() && !self.conditions_hold(table, current, &s.conditions)? {
+        if !self.access.commit_lwt_enabled()
+            && !s.conditions.is_empty()
+            && !self.conditions_hold(table, current, &s.conditions)?
+        {
             return Ok(WriteOutcome {
                 mutations: Vec::new(),
                 result: self.conditional_result(table, false, current),
+                expected: None,
+                lwt_compare: None,
             });
         }
         let mut mutation = Mutation::new(&table.keyspace, &table.name, partition, ts);
@@ -426,12 +456,31 @@ impl<'a> Executor<'a> {
         if mutation.ops.is_empty() {
             return Ok(WriteOutcome::void());
         }
-        let result = if conditional {
+        if self.access.commit_lwt_enabled()
+            && conditional
+            && !self.conditions_hold(table, current, &s.conditions)?
+        {
+            return Ok(WriteOutcome {
+                mutations: Vec::new(),
+                result: self.conditional_result(table, false, current),
+                expected: None,
+                lwt_compare: None,
+            });
+        }
+        let result = if conditional && !self.access.commit_lwt_enabled() {
             self.conditional_result(table, true, None)
         } else {
             ExecResult::Void
         };
-        Ok(WriteOutcome::one(mutation, result))
+        let mut outcome = WriteOutcome::one(mutation, result);
+        if self.access.commit_lwt_enabled() && conditional {
+            outcome.lwt_compare = Some(if s.conditions.is_empty() {
+                LwtCompare::AnyPresent
+            } else {
+                LwtCompare::ExactFromRead
+            });
+        }
+        Ok(outcome)
     }
 
     fn collection_assignment(
@@ -920,17 +969,29 @@ impl<'a> Executor<'a> {
             return Ok(WriteOutcome {
                 mutations: Vec::new(),
                 result,
+                expected: None,
+                lwt_compare: None,
             });
         }
-        result = if conditional {
+        result = if conditional && !self.access.commit_lwt_enabled() {
             self.conditional_result(table, true, None)
         } else {
             ExecResult::Void
         };
-        Ok(WriteOutcome {
+        let mut outcome = WriteOutcome {
             mutations,
             result,
-        })
+            expected: None,
+            lwt_compare: None,
+        };
+        if self.access.commit_lwt_enabled() && conditional && !outcome.mutations.is_empty() {
+            outcome.lwt_compare = Some(if s.conditions.is_empty() {
+                LwtCompare::AnyPresent
+            } else {
+                LwtCompare::ExactFromRead
+            });
+        }
+        Ok(outcome)
     }
 
     // -- BATCH -------------------------------------------------------------
@@ -999,8 +1060,34 @@ impl<'a> Executor<'a> {
         Ok(WriteOutcome {
             mutations,
             result: ExecResult::Void,
+            expected: None,
+            lwt_compare: None,
         })
     }
+}
+
+/// `[applied]` row for LWT on the commit compare path (`030` T106).
+pub(crate) fn lwt_applied_result(
+    _table: &Table,
+    applied: bool,
+    committed: Option<&spacestorage_commit::Committed>,
+) -> ExecResult {
+    let mut columns = vec![
+        ColumnSpec::new("", "", "[applied]", CqlType::Boolean),
+        ColumnSpec::new("", "", "[crash_durable]", CqlType::Boolean),
+        ColumnSpec::new("", "", "[interim]", CqlType::Text),
+    ];
+    let mut set = RowSet::empty(columns);
+    let crash = committed.is_some_and(|c| c.crash_durable);
+    let interim = committed
+        .map(|c| spacestorage_commit::interim_label(c.interim))
+        .unwrap_or("none");
+    set.rows.push(vec![
+        Some(vec![u8::from(applied)]),
+        Some(vec![u8::from(crash)]),
+        Some(interim.as_bytes().to_vec()),
+    ]);
+    ExecResult::Rows(set)
 }
 
 /// Whether the `WHERE` clause restricts at least one clustering column.

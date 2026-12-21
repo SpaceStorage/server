@@ -39,6 +39,7 @@ fn code_name(code: i32) -> &'static str {
         TOO_MANY_CONNECTIONS => "TooManyConnections",
         INVALID_NAMESPACE => "InvalidNamespace",
         UNSATISFIABLE_WRITE_CONCERN => "UnsatisfiableWriteConcern",
+        189 => "NotEnoughReplicas",
         COMMAND_NOT_SUPPORTED => "CommandNotSupported",
         MECHANISM_UNAVAILABLE => "MechanismUnavailable",
         DUPLICATE_KEY => "DuplicateKey",
@@ -160,6 +161,16 @@ impl MongoError {
             UNSATISFIABLE_WRITE_CONCERN,
             format!("quorum_unsatisfiable:{what}"),
         )
+    }
+
+    /// Explicit `w` above the durable replica count (`030` SC-004).
+    pub fn not_enough_replicas() -> Self {
+        Self {
+            code: 189,
+            code_name: "NotEnoughReplicas",
+            errmsg: "not_enough_replicas".into(),
+            extra: Vec::new(),
+        }
     }
 
     pub fn schema_required(model: &str) -> Self {

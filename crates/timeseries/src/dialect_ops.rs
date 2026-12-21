@@ -167,6 +167,7 @@ fn payload_result(container: &str, op: &str, payload: Value) -> QueryResult {
         columns: vec!["payload".into()],
         rows: vec![vec![Some(rendered.clone())]],
         blob: Some(rendered.into_bytes()),
+        ..Default::default()
     }
 }
 

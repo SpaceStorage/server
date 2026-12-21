@@ -18,6 +18,7 @@ pub struct CassandraPortHandler {
     inner: CassandraHandler,
     /// Shared handle to the node's Cassandra engine, opened during startup.
     engine: Option<Arc<tokio::sync::RwLock<Option<Arc<CassandraEngine>>>>>,
+    commit: Option<Arc<dyn spacestorage_commit::CommitService>>,
 }
 
 impl CassandraPortHandler {
@@ -78,14 +79,21 @@ impl CassandraPortHandler {
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
         self.inner.timeseries.as_ref()
     }
+
+    /// `030` T072: inject the node's shared commit service into the CQL engine.
+    pub fn with_commit(mut self, commit: Arc<dyn spacestorage_commit::CommitService>) -> Self {
+        self.commit = Some(commit);
+        self
+    }
 }
 
 fn speak(mut inner: CassandraHandler) -> CassandraPortHandler {
     inner.profile = super::client_dialect();
-    CassandraPortHandler {
-        inner,
-        engine: None,
-    }
+        CassandraPortHandler {
+            inner,
+            engine: None,
+            commit: None,
+        }
 }
 
 #[async_trait]
@@ -108,7 +116,14 @@ impl Handler for CassandraPortHandler {
             None => None,
         };
         match engine {
-            Some(engine) => self.inner.for_engine(engine).serve(stream, cancel).await,
+            Some(engine) => {
+                let engine = if let Some(commit) = &self.commit {
+                    Arc::clone(&engine).with_commit(Arc::clone(commit))
+                } else {
+                    engine
+                };
+                self.inner.for_engine(engine).serve(stream, cancel).await
+            }
             None => self.inner.serve(stream, cancel).await,
         }
     }

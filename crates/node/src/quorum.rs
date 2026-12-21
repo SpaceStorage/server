@@ -3,9 +3,11 @@
 //! The coordinator runs on the async handler task. It never dials from the
 //! synchronous catalog `durable_put` hook.
 
-use std::sync::{Arc, Weak};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use spacestorage_clocks::HlcStamp;
 use spacestorage_clocks::stamp::wall_micros;
 use spacestorage_controlplane::ContainerPlacement;
@@ -14,7 +16,7 @@ use spacestorage_replication::{
     ApplyError, ApplyOutcome, DurableAccept, ReplicaAck, ReplicaTarget, ReplicationApply,
     ReplicationFrame, VersionedValue, apply_record,
 };
-use spacestorage_storage::StoredVersion;
+use spacestorage_storage::{ConditionalCommit, StoredVersion};
 use spacestorage_types::StorageModeChoice;
 use uuid::Uuid;
 
@@ -194,6 +196,26 @@ pub(crate) async fn tick_hlc(node: &Node, domain: &str, node_id: Uuid) -> HlcSta
     }
 }
 
+fn conditional_apply_locks(
+) -> &'static Mutex<HashMap<(Uuid, Vec<u8>), Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<(Uuid, Vec<u8>), Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn lock_conditional_key(
+    container_id: Uuid,
+    key: &[u8],
+) -> OwnedMutexGuard<()> {
+    let key_owned = key.to_vec();
+    let per_key = {
+        let mut map = conditional_apply_locks().lock().await;
+        map.entry((container_id, key_owned))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    per_key.lock_owned().await
+}
+
 async fn apply_on_node(
     node: &Node,
     frame: &ReplicationFrame,
@@ -203,9 +225,32 @@ async fn apply_on_node(
         return Err("storage not open".into());
     };
     if let Some(record) = frame.record() {
+        let expected_compare = match &record {
+            spacestorage_replication::ReplicationRecord::Put { expected, .. }
+            | spacestorage_replication::ReplicationRecord::Delete { expected, .. } => {
+                expected.clone()
+            }
+        };
+        let _conditional_guard = if expected_compare.is_some() {
+            Some(
+                lock_conditional_key(record.container_id(), record.key()).await,
+            )
+        } else {
+            None
+        };
         let stored = engine
             .stored_version(record.container_id(), record.key())
             .map(|v| versioned_from_stored(&v));
+        if let Some(expected) = expected_compare.as_ref() {
+            let current = stored
+                .as_ref()
+                .map(|version| (&version.op_id, &version.hlc));
+            if !expected.matches(current) {
+                let ack = ReplicaAck::conflict("expected_version_mismatch");
+                return Ok(serde_json::to_vec(&ack)
+                    .map_err(|error| error.to_string())?);
+            }
+        }
         let outcome = apply_record(stored.as_ref(), &record).map_err(|err| match err {
             ApplyError::CrossDomain => "cross_domain".to_string(),
         })?;
@@ -215,15 +260,37 @@ async fn apply_on_node(
         );
         let (outcome_name, version, durable) = match outcome {
             ApplyOutcome::Applied(version) => {
-                let durable = engine
-                    .commit_version(stored_from_versioned(&version))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let stored_row = stored_from_versioned(&version);
+                let durable = if expected_compare.is_some() {
+                    match engine
+                        .commit_version_checked(expected_compare.as_ref(), stored_row)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        ConditionalCommit::Applied { durable } => durable,
+                        ConditionalCommit::ExpectedMismatch => {
+                            let ack = ReplicaAck::conflict("expected_version_mismatch");
+                            return Ok(serde_json::to_vec(&ack)
+                                .map_err(|error| error.to_string())?);
+                        }
+                    }
+                } else {
+                    engine
+                        .commit_version(stored_row)
+                        .await
+                        .map_err(|e| e.to_string())?
+                };
                 if update_catalog {
                     note_catalog(node, &version);
                 }
                 observe_clock(node, &version.hlc).await;
                 ("applied", Some(version), durable)
+            }
+            ApplyOutcome::Duplicate | ApplyOutcome::StaleNoop
+                if expected_compare.is_some() =>
+            {
+                let ack = ReplicaAck::conflict("expected_version_mismatch");
+                return Ok(serde_json::to_vec(&ack).map_err(|error| error.to_string())?);
             }
             ApplyOutcome::Duplicate => (
                 "duplicate",
@@ -235,6 +302,10 @@ async fn apply_on_node(
                 let ack = ReplicaAck::conflict("");
                 return Ok(serde_json::to_vec(&ack)
                     .unwrap_or_else(|_| br#"{"ok":false,"error":"op_id_conflict"}"#.to_vec()));
+            }
+            ApplyOutcome::IdempotencyConflict => {
+                let ack = ReplicaAck::conflict("idempotency_conflict");
+                return Ok(serde_json::to_vec(&ack).map_err(|e| e.to_string())?);
             }
         };
         let ack = ack_for(outcome_name, durable, version);
@@ -319,6 +390,7 @@ async fn apply_on_node(
             placement_generation: Some(*placement_generation),
             container_id: Some(*container_id),
             key: Some(key.clone()),
+            idempotency: None,
         },
         Some(v) => {
             let version = versioned_from_stored(&v);
@@ -355,6 +427,15 @@ fn note_catalog(node: &Node, version: &VersionedValue) {
 }
 
 async fn observe_clock(node: &Node, hlc: &HlcStamp) {
+    let cfg = node.config.load();
+    let mut local_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, cfg.node_name.as_bytes());
+    if let Some(svc) = node.membership.read().await.as_ref() {
+        if let Some(id) = svc.node_id() {
+            local_id = id;
+        }
+    }
+    node.stats.replication_lag().set_local_node_id(local_id);
+    node.stats.replication_lag().observe_hlc(hlc);
     if let Some(clock) = node.domain_clock.read().await.clone() {
         let _ = clock.observe(hlc);
     }
@@ -378,6 +459,7 @@ fn ack_for(outcome: &str, durable: bool, version: Option<VersionedValue>) -> Rep
             placement_generation: None,
             container_id: None,
             key: None,
+            idempotency: None,
         },
         Some(v) => ReplicaAck {
             ok: true,
@@ -395,11 +477,12 @@ fn ack_for(outcome: &str, durable: bool, version: Option<VersionedValue>) -> Rep
             placement_generation: Some(v.placement_generation),
             container_id: Some(v.container_id),
             key: Some(v.key),
+            idempotency: v.idempotency,
         },
     }
 }
 
-fn versioned_from_stored(v: &StoredVersion) -> VersionedValue {
+pub(crate) fn versioned_from_stored(v: &StoredVersion) -> VersionedValue {
     VersionedValue {
         op_id: v.op_id,
         container_id: v.container_id,
@@ -415,6 +498,7 @@ fn versioned_from_stored(v: &StoredVersion) -> VersionedValue {
         storage_mode: v.storage_mode,
         domain: v.domain_id.clone(),
         placement_generation: v.placement_generation,
+        idempotency: v.token,
     }
 }
 
@@ -431,5 +515,7 @@ fn stored_from_versioned(v: &VersionedValue) -> StoredVersion {
         node_id: v.hlc.node_id,
         storage_mode: v.storage_mode,
         placement_generation: v.placement_generation,
+        token: v.idempotency,
+        format_major: spacestorage_storage::version_log::VERSION_LOG_FORMAT_MAJOR,
     }
 }

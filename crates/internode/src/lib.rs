@@ -16,7 +16,7 @@ pub use auth::verify_join_secret;
 pub use fanout::{count_durable_ok, local_memory_ack, local_write_ack};
 pub use frame::{decode_frame, encode_frame, Frame, FrameError, CURRENT_VERSION};
 pub use heartbeat::{FailureDetectorView, PeerStatus};
-pub use raft_client::{raft_rpc, tcp_dial_addr};
+pub use raft_client::{raft_forward_rpc, raft_rpc, tcp_dial_addr};
 pub use raft_wire::{
     decode_raft_body, decode_raft_frame, encode_raft_payload, is_raft_peer_rpc, RaftRpcKind,
     RaftWireError,
@@ -36,6 +36,11 @@ use thiserror::Error;
 #[async_trait]
 pub trait RaftPeerHandler: Send + Sync {
     async fn handle_raft(&self, kind: RaftRpcKind, payload: &[u8]) -> Result<Vec<u8>, String>;
+
+    /// Apply a cluster-metadata `client_write` on the local Raft leader (`MSG_RAFT_FORWARD`).
+    async fn handle_app_forward(&self, _payload: &[u8]) -> Result<Vec<u8>, String> {
+        Err("raft_forward_unsupported".into())
+    }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

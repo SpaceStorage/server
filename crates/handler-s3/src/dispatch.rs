@@ -11,9 +11,9 @@ use spacestorage_compat::{
 };
 use spacestorage_query::options::Sourced;
 use spacestorage_query::{
-    CancelToken, LogicalRequest, PlannerEngine, QueryEngine, QueryOptions, QueryResult,
+    CancelToken, LogicalRequest, PlannerEngine, QueryEngine, QueryOptions, QueryResult, QuorumAck,
 };
-use spacestorage_types::ContainerCatalog;
+use spacestorage_types::{ContainerCatalog, ContainerId};
 
 use crate::etag::{multipart_etag, single_part_etag};
 use crate::meta::{self, ObjectMeta};
@@ -89,6 +89,8 @@ pub struct SessionState {
     /// `030` T042: wired commit service; when present, container creation is
     /// committed asynchronously and the synchronous create path refuses.
     pub commit: Option<Arc<dyn CommitService>>,
+    /// Last counted acks from a commit-path `exec_async` / quorum read (`030` T077).
+    pub last_quorum_ack: Option<QuorumAck>,
 }
 
 impl SessionState {
@@ -113,6 +115,7 @@ impl SessionState {
             requested_type: None,
             requested_opts: Vec::new(),
             commit: None,
+            last_quorum_ack: None,
         }
     }
 
@@ -151,14 +154,99 @@ impl SessionState {
         options
     }
 
-    /// Catalog / durable path — never block Tokio workers when a runtime is present (T023a).
-    fn exec(&self, req: LogicalRequest) -> Result<QueryResult, S3Reply> {
+    fn capture_quorum(&mut self, result: &QueryResult) {
+        self.last_quorum_ack = result.quorum_ack;
+    }
+
+    /// `X-SpaceStorage-Applied-Quorum` from counted acks (`030` FR-015).
+    pub fn applied_quorum_headers(&self) -> Vec<(String, String)> {
+        let Some(ack) = self.last_quorum_ack else {
+            return Vec::new();
+        };
+        vec![(
+            "X-SpaceStorage-Applied-Quorum".into(),
+            format_applied_quorum_header(&ack),
+        )]
+    }
+
+    fn is_persistent_write(&self, req: &LogicalRequest) -> bool {
+        let container = match req {
+            LogicalRequest::Object { container, .. }
+            | LogicalRequest::Mutate { container, .. }
+            | LogicalRequest::KeyDelete { container, .. } => container.as_str(),
+            _ => return false,
+        };
+        self.catalog
+            .read()
+            .expect("catalog")
+            .describe(&self.namespace, container)
+            .map(|c| {
+                matches!(
+                    c.mode,
+                    spacestorage_types::StorageModeChoice::Persistent
+                        | spacestorage_types::StorageModeChoice::Hybrid
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    fn needs_async_execute(&self, req: &LogicalRequest) -> bool {
+        if self.commit.is_none() {
+            return false;
+        }
+        if self.is_persistent_write(req) {
+            return true;
+        }
+        match req {
+            LogicalRequest::Point { .. } | LogicalRequest::KeyGet { .. } => {
+                spacestorage_query::nonlocal_read_level(&self.exec_opts()).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    async fn run_query_fut(
+        engine: PlannerEngine,
+        namespace: String,
+        req: LogicalRequest,
+        opts: QueryOptions,
+        cancel: CancelToken,
+        async_path: bool,
+    ) -> Result<QueryResult, spacestorage_query::ExecError> {
+        if async_path {
+            engine
+                .execute(&namespace, "s3", "s3", req, opts, cancel)
+                .await
+        } else {
+            tokio::task::spawn_blocking(move || {
+                engine.execute_blocking(&namespace, "s3", "s3", req, opts, cancel)
+            })
+            .await
+            .unwrap_or_else(|join| {
+                Err(spacestorage_query::ExecError::NotSupported(join.to_string()))
+            })
+        }
+    }
+
+    fn run_query(&mut self, req: LogicalRequest) -> Result<QueryResult, S3Reply> {
         let engine = self.engine();
         let namespace = self.namespace.clone();
         let opts = self.exec_opts();
         let cancel = CancelToken::new();
+        let async_path = self.needs_async_execute(&req);
 
-        let run = move || engine.execute_blocking(&namespace, "s3", "s3", req, opts, cancel);
+        // Persistent writes with a commit service must be awaited (`030` T122).
+        // Never `Handle::block_on` a request-path write.
+        if self.commit.is_some() && self.is_persistent_write(&req) {
+            return Err(map_exec_error(spacestorage_query::ExecError::NotSupported(
+                "commit_requires_async".into(),
+            )));
+        }
+        if self.commit.is_some() && async_path {
+            return Err(map_exec_error(spacestorage_query::ExecError::NotSupported(
+                "commit_requires_async".into(),
+            )));
+        }
 
         let outcome: Result<QueryResult, spacestorage_query::ExecError> =
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -166,31 +254,70 @@ impl SessionState {
                     handle.runtime_flavor(),
                     tokio::runtime::RuntimeFlavor::MultiThread
                 );
-                if multithreaded {
-                    // Durable `execute_blocking` runs on the spawn_blocking pool (T075 / R8).
-                    // Bare `Handle::block_on(spawn_blocking)` deadlocks Suite A
-                    // (`worker_threads = 2`): every worker sits in `block_on` and never
-                    // polls the JoinHandle. `block_in_place` moves this worker aside so
-                    // `block_on` can drive that JoinHandle on the blocking thread.
+                if multithreaded && async_path {
                     tokio::task::block_in_place(|| {
-                        handle.block_on(async move {
-                            tokio::task::spawn_blocking(run)
-                                .await
-                                .unwrap_or_else(|join| {
-                                    Err(spacestorage_query::ExecError::NotSupported(
-                                        join.to_string(),
-                                    ))
-                                })
-                        })
+                        handle.block_on(Self::run_query_fut(
+                            engine, namespace, req, opts, cancel, async_path,
+                        ))
                     })
+                } else if async_path {
+                    Err(spacestorage_query::ExecError::NotSupported(
+                        "commit_requires_async".into(),
+                    ))
                 } else {
-                    run()
+                    engine.execute_blocking(&namespace, "s3", "s3", req, opts, cancel)
                 }
+            } else if async_path {
+                Err(spacestorage_query::ExecError::NotSupported(
+                    "commit_requires_async".into(),
+                ))
             } else {
-                run()
+                engine.execute_blocking(&namespace, "s3", "s3", req, opts, cancel)
             };
 
-        outcome.map_err(map_exec_error)
+        let result = outcome.map_err(map_exec_error)?;
+        self.capture_quorum(&result);
+        Ok(result)
+    }
+
+    /// Awaited query execution for async protocol handlers (WebDAV, S3 `dispatch_async`).
+    pub async fn run_query_async(&mut self, req: LogicalRequest) -> Result<QueryResult, S3Reply> {
+        let engine = self.engine();
+        let namespace = self.namespace.clone();
+        let opts = self.exec_opts();
+        let cancel = CancelToken::new();
+        let async_path = self.needs_async_execute(&req);
+        let outcome = Self::run_query_fut(engine, namespace, req, opts, cancel, async_path).await;
+        let result = outcome.map_err(map_exec_error)?;
+        self.capture_quorum(&result);
+        Ok(result)
+    }
+
+    /// Read-path catalog access — refuses persistent writes when a commit
+    /// service is wired (`030` T076).
+    fn exec(&mut self, req: LogicalRequest) -> Result<QueryResult, S3Reply> {
+        if self.commit.is_some() && self.is_persistent_write(&req) {
+            return Err(map_exec_error(spacestorage_query::ExecError::NotSupported(
+                "commit_requires_async".into(),
+            )));
+        }
+        self.run_query(req)
+    }
+
+    /// Durable write path. With a commit service, persistent writes must use
+    /// [`Self::run_query_async`] (`030` T122); this sync wrapper refuses them.
+    fn exec_async(&mut self, req: LogicalRequest) -> Result<QueryResult, S3Reply> {
+        if self.commit.is_some() && self.is_persistent_write(&req) {
+            return Err(map_exec_error(spacestorage_query::ExecError::NotSupported(
+                "commit_requires_async".into(),
+            )));
+        }
+        self.run_query(req)
+    }
+
+    #[cfg(test)]
+    fn test_exec(&mut self, req: LogicalRequest) -> Result<QueryResult, S3Reply> {
+        self.exec(req)
     }
 
     /// `030` T042: async create-or-describe. With a commit service wired, this
@@ -227,10 +354,20 @@ impl SessionState {
             });
         }
         let op = type_op.unwrap_or(self.bucket_type_op.as_str());
-        self.exec(LogicalRequest::TypeOp {
-            container: bucket.into(),
-            op: op.into(),
-        })?;
+        let engine = self.engine();
+        engine
+            .execute_blocking(
+                &self.namespace,
+                "s3",
+                "s3",
+                LogicalRequest::TypeOp {
+                    container: bucket.into(),
+                    op: op.into(),
+                },
+                self.exec_opts(),
+                CancelToken::new(),
+            )
+            .map_err(map_exec_error)?;
         Ok(())
     }
 
@@ -272,7 +409,7 @@ impl SessionState {
         match self.ensure_bucket(bucket, Some(&op)).await {
             Ok(()) => {
                 if !opts.is_empty() {
-                    store_bucket_opts(self, bucket, &opts);
+                    store_bucket_opts_async(self, bucket, &opts).await;
                 }
                 S3Reply::Ok
             }
@@ -318,9 +455,15 @@ impl SessionState {
             .is_ok()
     }
 
-    fn bucket_empty(&self, bucket: &str) -> Result<bool, S3Reply> {
+    fn bucket_empty(&mut self, bucket: &str) -> Result<bool, S3Reply> {
         let keys = self.user_keys(bucket)?;
         let uploads = merged_multipart_uploads(self, bucket)?;
+        Ok(keys.is_empty() && uploads.is_empty())
+    }
+
+    async fn bucket_empty_async(&mut self, bucket: &str) -> Result<bool, S3Reply> {
+        let keys = self.user_keys_async(bucket).await?;
+        let uploads = merged_multipart_uploads_async(self, bucket).await?;
         Ok(keys.is_empty() && uploads.is_empty())
     }
 
@@ -329,17 +472,57 @@ impl SessionState {
     /// overwrite a key the session could not confirm (FR-009).
     ///
     /// Public so the `object_layer` facade exposes it to non-S3 dialects (022 R2).
-    pub fn object_key_exists(&self, bucket: &str, key: &str) -> Result<bool, S3Reply> {
+    pub fn object_key_exists(&mut self, bucket: &str, key: &str) -> Result<bool, S3Reply> {
         if !self.bucket_exists(bucket) {
             return Ok(false);
         }
-        require_read_quorum(self)?;
+        require_read_quorum(self, bucket)?;
         match self.exec(LogicalRequest::Point {
             container: bucket.into(),
             key: key.into(),
         }) {
             Ok(r) => Ok(!r.rows.is_empty()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Awaited [`Self::object_key_exists`] for request-path writes (`030` T122).
+    pub async fn object_key_exists_async(
+        &mut self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<bool, S3Reply> {
+        if !self.bucket_exists(bucket) {
+            return Ok(false);
+        }
+        require_read_quorum_async(self, bucket).await?;
+        match self
+            .run_query_async(LogicalRequest::Point {
+                container: bucket.into(),
+                key: key.into(),
+            })
+            .await
+        {
+            Ok(r) => Ok(!r.rows.is_empty()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `key` is present in the local catalog row map (no quorum read).
+    /// Used on write paths only for HTTP semantics (e.g. WebDAV `201` vs `204`)
+    /// where a session `X-SpaceStorage-Quorum` write override must not force a
+    /// nested blocking quorum read inside an async handler.
+    pub fn local_object_key_present(&self, bucket: &str, key: &str) -> bool {
+        if !self.bucket_exists(bucket) {
+            return false;
+        }
+        let cat = self.catalog.read().expect("catalog");
+        let Ok(described) = cat.describe(&self.namespace, bucket) else {
+            return false;
+        };
+        match cat.keys(described.id) {
+            Ok(keys) => keys.iter().any(|k| k == key),
+            Err(_) => false,
         }
     }
 
@@ -353,7 +536,22 @@ impl SessionState {
                 message: bucket.into(),
             });
         }
-        require_read_quorum(self)?;
+        require_read_quorum(self, bucket)?;
+        self.user_keys_local(bucket)
+    }
+
+    async fn user_keys_async(&self, bucket: &str) -> Result<Vec<String>, S3Reply> {
+        if !self.bucket_exists(bucket) {
+            return Err(S3Reply::Error {
+                code: "NoSuchBucket".into(),
+                message: bucket.into(),
+            });
+        }
+        require_read_quorum_async(self, bucket).await?;
+        self.user_keys_local(bucket)
+    }
+
+    fn user_keys_local(&self, bucket: &str) -> Result<Vec<String>, S3Reply> {
         let cat = self.catalog.read().expect("catalog");
         let described = cat
             .describe(&self.namespace, bucket)
@@ -379,6 +577,34 @@ impl SessionState {
             })
         }
     }
+}
+
+/// Wire format for `X-SpaceStorage-Applied-Quorum` (`030` SC-004).
+pub fn format_applied_quorum_header(ack: &QuorumAck) -> String {
+    let committed = spacestorage_commit::Committed {
+        container_id: ContainerId::nil(),
+        key: Vec::new(),
+        version: spacestorage_commit::CommittedVersion {
+            op_id: ContainerId::nil(),
+            hlc: spacestorage_commit::HlcStamp {
+                domain_id: String::new(),
+                physical_micros: 0,
+                logical: 0,
+                node_id: ContainerId::nil(),
+            },
+            tombstone: false,
+            token: None,
+        },
+        durable_acks: ack.durable_acks,
+        required: ack.required,
+        non_durable_acks: ack.non_durable_acks,
+        applied_level: ack.applied_level,
+        crash_durable: ack.crash_durable,
+        interim: ack.interim,
+        idempotent_replay: false,
+        attempts: 1,
+    };
+    spacestorage_commit::format_surface_report(&committed)
 }
 
 fn map_exec_error(e: spacestorage_query::ExecError) -> S3Reply {
@@ -429,12 +655,13 @@ pub fn compat_must_not_reply(verb: &str) -> S3Reply {
     )
 }
 
-/// Thread `X-SpaceStorage-Quorum` / `X-SpaceStorage-Timeout` into session options (FR-009).
+/// Thread `X-SpaceStorage-Quorum` / `X-SpaceStorage-Timeout` / idempotency into session options.
 pub fn apply_query_headers(
     session: &mut SessionState,
     quorum: Option<&str>,
     timeout: Option<&str>,
-) {
+    idempotency: Option<&str>,
+) -> Result<(), &'static str> {
     if let Some(q) = quorum {
         session.query_options.quorum_write = Sourced::Session(q.to_string());
         session.query_options.quorum_read = Sourced::Session(q.to_string());
@@ -444,6 +671,13 @@ pub fn apply_query_headers(
             session.query_options.timeout = Sourced::Session(std::time::Duration::from_secs(secs));
         }
     }
+    if let Some(raw) = idempotency {
+        session.query_options.idempotency =
+            Some(spacestorage_types::IdempotencyToken::parse_hex(raw).map_err(|_| {
+                "idempotency_token"
+            })?);
+    }
+    Ok(())
 }
 
 pub fn put_object_bytes(
@@ -453,6 +687,64 @@ pub fn put_object_bytes(
     body: Vec<u8>,
 ) -> S3Reply {
     put_object_with_meta(session, bucket, key, body, ObjectMeta::default())
+}
+
+pub async fn put_object_with_meta_async(
+    session: &mut SessionState,
+    bucket: &str,
+    key: &str,
+    body: Vec<u8>,
+    mut meta: ObjectMeta,
+) -> S3Reply {
+    if let Err(e) = session.require_grant(Verb::WRITE) {
+        return e;
+    }
+    if !session.namespace_bound {
+        return S3Reply::Error {
+            code: "AccessDenied".into(),
+            message: "UnboundCredential".into(),
+        };
+    }
+    let limits = session.limit_services.limits();
+    if let Err(e) = limits.check_key(key.len() as u64) {
+        return S3Reply::Error {
+            code: "limit_exceeded".into(),
+            message: e.to_string(),
+        };
+    }
+    if let Err(e) = limits.check_value(body.len() as u64) {
+        return S3Reply::Error {
+            code: "limit_exceeded".into(),
+            message: e.to_string(),
+        };
+    }
+    if !session.bucket_exists(bucket) {
+        if let Err(e) = session.ensure_bucket_if_missing(bucket, None).await {
+            return e;
+        }
+    }
+    if meta.etag.is_empty() {
+        meta.etag = single_part_etag(&body);
+    }
+    if meta.last_modified == 0 {
+        meta.last_modified = crate::sigv4::now_unix();
+    }
+    let stored = meta::store_value(&meta, &body);
+    match session
+        .run_query_async(LogicalRequest::Object {
+            container: bucket.into(),
+            key: key.into(),
+            bytes: stored,
+        })
+        .await
+    {
+        Ok(_) => {
+            let mut headers = vec![("ETag".into(), meta.etag.clone())];
+            headers.extend(session.applied_quorum_headers());
+            S3Reply::OkHeaders(headers)
+        }
+        Err(e) => e,
+    }
 }
 
 pub fn put_object_with_meta(
@@ -496,18 +788,49 @@ pub fn put_object_with_meta(
         meta.last_modified = crate::sigv4::now_unix();
     }
     let stored = meta::store_value(&meta, &body);
-    match session.exec(LogicalRequest::Object {
+    match session.exec_async(LogicalRequest::Object {
         container: bucket.into(),
         key: key.into(),
         bytes: stored,
     }) {
-        Ok(_) => S3Reply::OkHeaders(vec![("ETag".into(), meta.etag.clone())]),
+        Ok(_) => {
+            let mut headers = vec![("ETag".into(), meta.etag.clone())];
+            headers.extend(session.applied_quorum_headers());
+            S3Reply::OkHeaders(headers)
+        }
         Err(e) => e,
     }
 }
 
 /// `x-amz-acl` and `x-amz-grant-*` are ignored. They do not widen authz or
 /// cross-namespace visibility; canned ACL subresources stay MustNot (T079).
+
+pub async fn stage_object_chunk_async(
+    session: &mut SessionState,
+    bucket: &str,
+    staging: &str,
+    index: u32,
+    bytes: Vec<u8>,
+) -> Result<(), S3Reply> {
+    if bytes.len() > crate::stream::CHUNK_WINDOW {
+        return Err(S3Reply::Error {
+            code: "InternalError".into(),
+            message: "chunk exceeds pump window".into(),
+        });
+    }
+    if !session.bucket_exists(bucket) {
+        session.ensure_bucket_if_missing(bucket, None).await?;
+    }
+    let stored = meta::store_value(&ObjectMeta::default(), &bytes);
+    session
+        .run_query_async(LogicalRequest::Object {
+            container: bucket.into(),
+            key: crate::stream::chunk_object_key(staging, index),
+            bytes: stored,
+        })
+        .await
+        .map(|_| ())
+}
 
 pub fn stage_object_chunk(
     session: &mut SessionState,
@@ -527,7 +850,7 @@ pub fn stage_object_chunk(
     }
     let stored = meta::store_value(&ObjectMeta::default(), &bytes);
     session
-        .exec(LogicalRequest::Object {
+        .exec_async(LogicalRequest::Object {
             container: bucket.into(),
             key: crate::stream::chunk_object_key(staging, index),
             bytes: stored,
@@ -537,11 +860,28 @@ pub fn stage_object_chunk(
 
 pub fn abort_staged_chunks(session: &mut SessionState, bucket: &str, staging: &str, count: u32) {
     for index in 0..count {
-        let _ = session.exec(LogicalRequest::Mutate {
+        let _ = session.exec_async(LogicalRequest::Mutate {
             container: bucket.into(),
             op: "delete".into(),
             sql: crate::stream::chunk_object_key(staging, index),
         });
+    }
+}
+
+pub async fn abort_staged_chunks_async(
+    session: &mut SessionState,
+    bucket: &str,
+    staging: &str,
+    count: u32,
+) {
+    for index in 0..count {
+        let _ = session
+            .run_query_async(LogicalRequest::Mutate {
+                container: bucket.into(),
+                op: "delete".into(),
+                sql: crate::stream::chunk_object_key(staging, index),
+            })
+            .await;
     }
 }
 
@@ -589,6 +929,50 @@ pub fn commit_staged_object(
     reply
 }
 
+pub async fn commit_staged_object_async(
+    session: &mut SessionState,
+    bucket: &str,
+    key: &str,
+    meta: ObjectMeta,
+    staging: &str,
+    total: u64,
+    window: usize,
+    chunks: u32,
+) -> S3Reply {
+    if let Err(e) = session.limit_services.limits().check_value(total) {
+        abort_staged_chunks_async(session, bucket, staging, chunks).await;
+        return S3Reply::Error {
+            code: "limit_exceeded".into(),
+            message: e.to_string(),
+        };
+    }
+    if let Err(e) = session.limit_services.limits().check_key(key.len() as u64) {
+        abort_staged_chunks_async(session, bucket, staging, chunks).await;
+        return S3Reply::Error {
+            code: "limit_exceeded".into(),
+            message: e.to_string(),
+        };
+    }
+    let previous = load_stored_async(session, bucket, key).await;
+    let manifest = crate::stream::encode_manifest(staging, total, window, chunks);
+    let reply = put_object_with_meta_async(session, bucket, key, manifest, meta).await;
+    if !matches!(
+        reply,
+        S3Reply::Ok | S3Reply::OkHeaders(_) | S3Reply::NoContent
+    ) {
+        abort_staged_chunks_async(session, bucket, staging, chunks).await;
+        return reply;
+    }
+    if let Some((_, old_body)) = previous {
+        if let Some((old_staging, _, _, old_chunks)) = crate::stream::parse_manifest(&old_body) {
+            if old_staging != staging {
+                abort_staged_chunks_async(session, bucket, &old_staging, old_chunks).await;
+            }
+        }
+    }
+    reply
+}
+
 pub fn read_staged_chunk(
     session: &mut SessionState,
     bucket: &str,
@@ -599,6 +983,36 @@ pub fn read_staged_chunk(
         container: bucket.into(),
         key: crate::stream::chunk_object_key(staging, index),
     }) {
+        Ok(r) if r.rows.is_empty() => Err(S3Reply::Error {
+            code: "InternalError".into(),
+            message: format!("missing chunk {index}"),
+        }),
+        Ok(r) => {
+            let raw = r.rows[0]
+                .get(1)
+                .and_then(|x| x.as_ref())
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default();
+            let (_, body) = meta::load_value(&raw);
+            Ok(body)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn read_staged_chunk_async(
+    session: &mut SessionState,
+    bucket: &str,
+    staging: &str,
+    index: u32,
+) -> Result<Vec<u8>, S3Reply> {
+    match session
+        .run_query_async(LogicalRequest::Point {
+            container: bucket.into(),
+            key: crate::stream::chunk_object_key(staging, index),
+        })
+        .await
+    {
         Ok(r) if r.rows.is_empty() => Err(S3Reply::Error {
             code: "InternalError".into(),
             message: format!("missing chunk {index}"),
@@ -628,17 +1042,43 @@ pub fn read_stored_object(
     load_stored(session, bucket, key)
 }
 
-fn load_stored(
+pub async fn read_stored_object_async(
     session: &mut SessionState,
     bucket: &str,
     key: &str,
 ) -> Option<(ObjectMeta, Vec<u8>)> {
+    load_stored_async(session, bucket, key).await
+}
+
+fn load_stored(session: &mut SessionState, bucket: &str, key: &str) -> Option<(ObjectMeta, Vec<u8>)> {
     let raw = session
         .exec(LogicalRequest::Point {
             container: bucket.into(),
             key: key.into(),
         })
         .ok()?;
+    decode_stored_row(&raw)
+}
+
+async fn load_stored_async(
+    session: &mut SessionState,
+    bucket: &str,
+    key: &str,
+) -> Option<(ObjectMeta, Vec<u8>)> {
+    if session.commit.is_some() {
+        require_read_quorum_async(session, bucket).await.ok()?;
+    }
+    let raw = session
+        .run_query_async(LogicalRequest::Point {
+            container: bucket.into(),
+            key: key.into(),
+        })
+        .await
+        .ok()?;
+    decode_stored_row(&raw)
+}
+
+fn decode_stored_row(raw: &QueryResult) -> Option<(ObjectMeta, Vec<u8>)> {
     if raw.rows.is_empty() {
         return None;
     }
@@ -656,7 +1096,7 @@ fn etag_matches(stored: &str, presented: &str) -> bool {
 }
 
 fn merged_multipart_uploads(
-    session: &SessionState,
+    session: &mut SessionState,
     bucket: &str,
 ) -> Result<Vec<(String, String, String)>, S3Reply> {
     let mut uploads = session
@@ -674,8 +1114,27 @@ fn merged_multipart_uploads(
     Ok(uploads)
 }
 
+async fn merged_multipart_uploads_async(
+    session: &mut SessionState,
+    bucket: &str,
+) -> Result<Vec<(String, String, String)>, S3Reply> {
+    let mut uploads = session
+        .multipart
+        .read()
+        .expect("multipart")
+        .list_for_bucket(bucket, &session.namespace);
+    let mut seen: std::collections::HashSet<String> =
+        uploads.iter().map(|(_, id, _)| id.clone()).collect();
+    for (key, upload_id, initiator) in list_persisted_uploads_async(session, bucket).await? {
+        if seen.insert(upload_id.clone()) {
+            uploads.push((key, upload_id, initiator));
+        }
+    }
+    Ok(uploads)
+}
+
 fn list_persisted_uploads(
-    session: &SessionState,
+    session: &mut SessionState,
     bucket: &str,
 ) -> Result<Vec<(String, String, String)>, S3Reply> {
     let keys = match session.user_keys(UPLOAD_CONTAINER) {
@@ -721,43 +1180,149 @@ fn list_persisted_uploads(
     Ok(out)
 }
 
-const UPLOAD_CONTAINER: &str = "__s3_uploads";
-
-/// This process answers catalog reads from one local replica. A session read
-/// quorum that needs more acknowledgements cannot be met (FR-009).
-fn session_read_quorum_met(level: &str) -> bool {
-    const LIVE: u32 = 1;
-    let required = match level.trim().to_ascii_uppercase().as_str() {
-        "ONE" | "LOCAL_ONE" => 1u32,
-        "TWO" => 2,
-        "QUORUM" => LIVE / 2 + 1,
-        "ALL" => LIVE,
-        other => {
-            if let Some(rest) = other
-                .strip_prefix("ACKS(")
-                .and_then(|r| r.strip_suffix(')'))
-            {
-                match rest.parse::<u32>() {
-                    Ok(n) => n,
-                    Err(_) => return false,
-                }
-            } else {
-                return false;
-            }
-        }
+async fn list_persisted_uploads_async(
+    session: &mut SessionState,
+    bucket: &str,
+) -> Result<Vec<(String, String, String)>, S3Reply> {
+    let keys = match session.user_keys_async(UPLOAD_CONTAINER).await {
+        Ok(k) => k,
+        Err(S3Reply::Error { code, .. }) if code == "NoSuchBucket" => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    required > 0 && LIVE >= required
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(upload_id) = key.strip_prefix("m/") else {
+            continue;
+        };
+        if session
+            .multipart
+            .read()
+            .expect("multipart")
+            .contains(upload_id)
+        {
+            continue;
+        }
+        let r = session
+            .run_query_async(LogicalRequest::Point {
+                container: UPLOAD_CONTAINER.into(),
+                key: format!("m/{upload_id}"),
+            })
+            .await?;
+        let raw = r
+            .rows
+            .first()
+            .and_then(|row| row.get(1))
+            .and_then(|x| x.clone())
+            .unwrap_or_default()
+            .into_bytes();
+        let (_, meta_body) = meta::load_value(&raw);
+        let Some((id, namespace, upload_bucket, object_key)) =
+            MultipartRegistry::decode_meta_fields(&meta_body)
+        else {
+            continue;
+        };
+        if upload_bucket != bucket || namespace != session.namespace {
+            continue;
+        }
+        out.push((object_key, id, String::new()));
+    }
+    Ok(out)
 }
 
-fn require_read_quorum(session: &SessionState) -> Result<(), S3Reply> {
-    let level = session.query_options.quorum_read.value().as_str();
-    if session_read_quorum_met(level) {
-        Ok(())
-    } else {
-        Err(S3Reply::Error {
+const UPLOAD_CONTAINER: &str = "__s3_uploads";
+
+fn require_read_quorum(session: &SessionState, container: &str) -> Result<(), S3Reply> {
+    use spacestorage_commit::QuorumLevel;
+
+    let level_str = session.query_options.quorum_read.value();
+    let Some(level) = QuorumLevel::parse(level_str) else {
+        return Ok(());
+    };
+    if matches!(level, QuorumLevel::One | QuorumLevel::LocalOne) {
+        return Ok(());
+    }
+    if let Some(commit) = &session.commit {
+        // Reads may still consult replica_view; request-path writes never
+        // `block_on` (`030` T122). Keep this helper off the write path.
+        let view = match block_commit(
+            commit.replica_view(&session.namespace, container),
+        ) {
+            Ok(view) => view,
+            Err(error) => {
+                return Err(map_commit_error(error));
+            }
+        };
+        if view.level_read(Some(level)).is_err() {
+            return Err(S3Reply::Error {
+                code: "QuorumUnsatisfiable".into(),
+                message: format!("quorum_unsatisfiable:{level_str}"),
+            });
+        }
+    } else if level.required_acks(1) > 1 {
+        return Err(S3Reply::Error {
             code: "QuorumUnsatisfiable".into(),
-            message: format!("quorum_unsatisfiable:{level}"),
-        })
+            message: format!("quorum_unsatisfiable:{level_str}"),
+        });
+    }
+    Ok(())
+}
+
+async fn require_read_quorum_async(
+    session: &SessionState,
+    container: &str,
+) -> Result<(), S3Reply> {
+    use spacestorage_commit::QuorumLevel;
+
+    let level_str = session.query_options.quorum_read.value();
+    let Some(level) = QuorumLevel::parse(level_str) else {
+        return Ok(());
+    };
+    if matches!(level, QuorumLevel::One | QuorumLevel::LocalOne) {
+        return Ok(());
+    }
+    if let Some(commit) = &session.commit {
+        let view = commit
+            .replica_view(&session.namespace, container)
+            .await
+            .map_err(map_commit_error)?;
+        if view.level_read(Some(level)).is_err() {
+            return Err(S3Reply::Error {
+                code: "QuorumUnsatisfiable".into(),
+                message: format!("quorum_unsatisfiable:{level_str}"),
+            });
+        }
+    } else if level.required_acks(1) > 1 {
+        return Err(S3Reply::Error {
+            code: "QuorumUnsatisfiable".into(),
+            message: format!("quorum_unsatisfiable:{level_str}"),
+        });
+    }
+    Ok(())
+}
+
+fn block_commit<T>(future: impl std::future::Future<Output = T>) -> T {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(future))
+    } else {
+        panic!("commit service requires a Tokio runtime");
+    }
+}
+
+fn map_commit_error(error: spacestorage_commit::CommitError) -> S3Reply {
+    use spacestorage_commit::CommitError;
+    match error {
+        CommitError::QuorumUnsatisfiable { .. } => S3Reply::Error {
+            code: "QuorumUnsatisfiable".into(),
+            message: error.to_string(),
+        },
+        CommitError::ContainerNotFound | CommitError::ContainerNotCommitted => S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: error.to_string(),
+        },
+        other => S3Reply::Error {
+            code: "InternalError".into(),
+            message: other.to_string(),
+        },
     }
 }
 
@@ -791,11 +1356,39 @@ fn persist_upload(session: &mut SessionState, upload_id: &str) -> Result<(), S3R
         &ObjectMeta::default(),
         &crate::multipart::MultipartRegistry::encode_meta(upload_id, &upload),
     );
-    session.exec(LogicalRequest::Object {
+    session.exec_async(LogicalRequest::Object {
         container: UPLOAD_CONTAINER.into(),
         key: format!("m/{upload_id}"),
         bytes: meta_bytes,
     })?;
+    Ok(())
+}
+
+async fn persist_upload_async(session: &mut SessionState, upload_id: &str) -> Result<(), S3Reply> {
+    let snapshot = {
+        let mp = session.multipart.read().expect("multipart");
+        mp.uploads_snapshot(upload_id)
+    };
+    let Some(upload) = snapshot else {
+        return Err(S3Reply::Error {
+            code: "NoSuchUpload".into(),
+            message: upload_id.into(),
+        });
+    };
+    session
+        .ensure_bucket_if_missing(UPLOAD_CONTAINER, Some("ensure_object_collection"))
+        .await?;
+    let meta_bytes = meta::store_value(
+        &ObjectMeta::default(),
+        &crate::multipart::MultipartRegistry::encode_meta(upload_id, &upload),
+    );
+    session
+        .run_query_async(LogicalRequest::Object {
+            container: UPLOAD_CONTAINER.into(),
+            key: format!("m/{upload_id}"),
+            bytes: meta_bytes,
+        })
+        .await?;
     Ok(())
 }
 
@@ -864,6 +1457,62 @@ pub fn open_upload_part(
     })
 }
 
+pub async fn open_upload_part_async(
+    session: &mut SessionState,
+    upload_id: &str,
+    part_number: u32,
+) -> Result<OpenUploadPart, S3Reply> {
+    if let Err(e) = session.require_grant(Verb::WRITE) {
+        return Err(e);
+    }
+    match load_upload_async(session, upload_id).await? {
+        true => {}
+        false => {
+            let known = session
+                .multipart
+                .read()
+                .expect("multipart")
+                .same_namespace(upload_id, &session.namespace);
+            if !known {
+                return Err(S3Reply::Error {
+                    code: "NoSuchUpload".into(),
+                    message: upload_id.into(),
+                });
+            }
+        }
+    }
+    let (previous, old_size) = {
+        let mut mp = session.multipart.write().expect("multipart");
+        mp.expire_idle();
+        let Some(upload) = mp.get_for(upload_id, &session.namespace) else {
+            return Err(S3Reply::Error {
+                code: "NoSuchUpload".into(),
+                message: upload_id.into(),
+            });
+        };
+        if upload.parts.len() >= session.multipart_max_parts as usize
+            && !upload.parts.iter().any(|p| p.number == part_number)
+        {
+            return Err(S3Reply::Error {
+                code: "InvalidRequest".into(),
+                message: "max parts exceeded".into(),
+            });
+        }
+        let old_size = upload
+            .parts
+            .iter()
+            .find(|p| p.number == part_number)
+            .map(|p| p.size);
+        (upload.parts.clone(), old_size)
+    };
+    Ok(OpenUploadPart {
+        upload_id: upload_id.to_string(),
+        part_number,
+        previous,
+        old_size,
+    })
+}
+
 pub fn append_upload_part_window(
     session: &mut SessionState,
     part: &OpenUploadPart,
@@ -877,11 +1526,36 @@ pub fn append_upload_part_window(
         session.ensure_bucket_sync(UPLOAD_CONTAINER, Some("ensure_object_collection"))?;
     }
     let stored = meta::store_value(&ObjectMeta::default(), &window);
-    session.exec(LogicalRequest::Object {
+    session.exec_async(LogicalRequest::Object {
         container: UPLOAD_CONTAINER.into(),
         key: part_piece_key(&part.upload_id, part.part_number, index),
         bytes: stored,
     })?;
+    Ok(())
+}
+
+pub async fn append_upload_part_window_async(
+    session: &mut SessionState,
+    part: &OpenUploadPart,
+    index: u32,
+    window: Vec<u8>,
+) -> Result<(), S3Reply> {
+    if window.is_empty() {
+        return Ok(());
+    }
+    if index == 0 {
+        session
+            .ensure_bucket_if_missing(UPLOAD_CONTAINER, Some("ensure_object_collection"))
+            .await?;
+    }
+    let stored = meta::store_value(&ObjectMeta::default(), &window);
+    session
+        .run_query_async(LogicalRequest::Object {
+            container: UPLOAD_CONTAINER.into(),
+            key: part_piece_key(&part.upload_id, part.part_number, index),
+            bytes: stored,
+        })
+        .await?;
     Ok(())
 }
 
@@ -894,7 +1568,7 @@ pub fn finish_upload_part(
     if let Some(old_size) = part.old_size {
         let new_n = piece_count(size);
         for index in new_n..piece_count(old_size) {
-            let _ = session.exec(LogicalRequest::Mutate {
+            let _ = session.exec_async(LogicalRequest::Mutate {
                 container: UPLOAD_CONTAINER.into(),
                 op: "delete".into(),
                 sql: part_piece_key(&part.upload_id, part.part_number, index),
@@ -938,6 +1612,61 @@ pub fn finish_upload_part(
     S3Reply::OkHeaders(vec![("ETag".into(), etag)])
 }
 
+pub async fn finish_upload_part_async(
+    session: &mut SessionState,
+    part: OpenUploadPart,
+    etag: String,
+    size: u64,
+) -> S3Reply {
+    if let Some(old_size) = part.old_size {
+        let new_n = piece_count(size);
+        for index in new_n..piece_count(old_size) {
+            let _ = session
+                .run_query_async(LogicalRequest::Mutate {
+                    container: UPLOAD_CONTAINER.into(),
+                    op: "delete".into(),
+                    sql: part_piece_key(&part.upload_id, part.part_number, index),
+                })
+                .await;
+        }
+    }
+    {
+        let mut mp = session.multipart.write().expect("multipart");
+        let Some(upload) = mp.get_for(&part.upload_id, &session.namespace) else {
+            return S3Reply::Error {
+                code: "NoSuchUpload".into(),
+                message: part.upload_id,
+            };
+        };
+        if let Some(existing) = upload
+            .parts
+            .iter_mut()
+            .find(|p| p.number == part.part_number)
+        {
+            existing.etag = etag.clone();
+            existing.size = size;
+        } else {
+            upload.parts.push(crate::multipart::PartRecord {
+                number: part.part_number,
+                etag: etag.clone(),
+                size,
+            });
+        }
+    }
+    if let Err(e) = persist_upload_async(session, &part.upload_id).await {
+        if let Some(upload) = session
+            .multipart
+            .write()
+            .expect("multipart")
+            .get_for(&part.upload_id, &session.namespace)
+        {
+            upload.parts = part.previous;
+        }
+        return e;
+    }
+    S3Reply::OkHeaders(vec![("ETag".into(), etag)])
+}
+
 fn read_part_piece(
     session: &mut SessionState,
     upload_id: &str,
@@ -948,6 +1677,36 @@ fn read_part_piece(
         container: UPLOAD_CONTAINER.into(),
         key: part_piece_key(upload_id, part_number, index),
     }) {
+        Ok(r) if r.rows.is_empty() => Err(S3Reply::Error {
+            code: "InternalError".into(),
+            message: format!("missing part {part_number} piece {index}"),
+        }),
+        Ok(r) => {
+            let raw = r.rows[0]
+                .get(1)
+                .and_then(|x| x.as_ref())
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default();
+            let (_, body) = meta::load_value(&raw);
+            Ok(body)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn read_part_piece_async(
+    session: &mut SessionState,
+    upload_id: &str,
+    part_number: u32,
+    index: u32,
+) -> Result<Vec<u8>, S3Reply> {
+    match session
+        .run_query_async(LogicalRequest::Point {
+            container: UPLOAD_CONTAINER.into(),
+            key: part_piece_key(upload_id, part_number, index),
+        })
+        .await
+    {
         Ok(r) if r.rows.is_empty() => Err(S3Reply::Error {
             code: "InternalError".into(),
             message: format!("missing part {part_number} piece {index}"),
@@ -1029,7 +1788,7 @@ fn load_upload(session: &mut SessionState, upload_id: &str) -> Result<bool, S3Re
             return Ok(true);
         }
     }
-    require_read_quorum(session)?;
+    require_read_quorum(session, UPLOAD_CONTAINER)?;
     if !session.bucket_exists(UPLOAD_CONTAINER) {
         return Ok(false);
     }
@@ -1060,23 +1819,89 @@ fn load_upload(session: &mut SessionState, upload_id: &str) -> Result<bool, S3Re
     Ok(true)
 }
 
+async fn load_upload_async(session: &mut SessionState, upload_id: &str) -> Result<bool, S3Reply> {
+    {
+        let mp = session.multipart.read().expect("multipart");
+        if mp.same_namespace(upload_id, &session.namespace) {
+            return Ok(true);
+        }
+    }
+    require_read_quorum_async(session, UPLOAD_CONTAINER).await?;
+    if !session.bucket_exists(UPLOAD_CONTAINER) {
+        return Ok(false);
+    }
+    let r = session
+        .run_query_async(LogicalRequest::Point {
+            container: UPLOAD_CONTAINER.into(),
+            key: format!("m/{upload_id}"),
+        })
+        .await?;
+    if r.rows.is_empty() {
+        return Ok(false);
+    }
+    let meta = r.rows[0]
+        .get(1)
+        .and_then(|x| x.clone())
+        .unwrap_or_default()
+        .into_bytes();
+    let (_, meta_body) = meta::load_value(&meta);
+    let Some((id, upload)) = crate::multipart::MultipartRegistry::decode_meta(&meta_body) else {
+        return Ok(false);
+    };
+    if upload.namespace != session.namespace {
+        return Ok(false);
+    }
+    session
+        .multipart
+        .write()
+        .expect("multipart")
+        .insert_loaded(id, upload);
+    Ok(true)
+}
+
 fn delete_persisted_upload(
     session: &mut SessionState,
     upload_id: &str,
     parts: &[(u32, u64)],
 ) -> Result<(), S3Reply> {
-    session.exec(LogicalRequest::Mutate {
+    session.exec_async(LogicalRequest::Mutate {
         container: UPLOAD_CONTAINER.into(),
         op: "delete".into(),
         sql: format!("m/{upload_id}"),
     })?;
     for (n, size) in parts {
         for index in 0..piece_count(*size) {
-            session.exec(LogicalRequest::Mutate {
+            session.exec_async(LogicalRequest::Mutate {
                 container: UPLOAD_CONTAINER.into(),
                 op: "delete".into(),
                 sql: part_piece_key(upload_id, *n, index),
             })?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_persisted_upload_async(
+    session: &mut SessionState,
+    upload_id: &str,
+    parts: &[(u32, u64)],
+) -> Result<(), S3Reply> {
+    session
+        .run_query_async(LogicalRequest::Mutate {
+            container: UPLOAD_CONTAINER.into(),
+            op: "delete".into(),
+            sql: format!("m/{upload_id}"),
+        })
+        .await?;
+    for (n, size) in parts {
+        for index in 0..piece_count(*size) {
+            session
+                .run_query_async(LogicalRequest::Mutate {
+                    container: UPLOAD_CONTAINER.into(),
+                    op: "delete".into(),
+                    sql: part_piece_key(upload_id, *n, index),
+                })
+                .await?;
         }
     }
     Ok(())
@@ -1167,6 +1992,94 @@ pub fn upload_part_bytes(
     )
 }
 
+pub async fn upload_part_bytes_async(
+    session: &mut SessionState,
+    upload_id: &str,
+    part_number: u32,
+    body: Vec<u8>,
+) -> S3Reply {
+    if let Err(e) = session.require_grant(Verb::WRITE) {
+        return e;
+    }
+    match load_upload_async(session, upload_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let known = session
+                .multipart
+                .read()
+                .expect("multipart")
+                .same_namespace(upload_id, &session.namespace);
+            if !known {
+                return S3Reply::Error {
+                    code: "NoSuchUpload".into(),
+                    message: upload_id.into(),
+                };
+            }
+        }
+        Err(e) => return e,
+    }
+    let etag = single_part_etag(&body);
+    let size = body.len() as u64;
+    let previous = {
+        let mut mp = session.multipart.write().expect("multipart");
+        mp.expire_idle();
+        let Some(upload) = mp.get_for(upload_id, &session.namespace) else {
+            return S3Reply::Error {
+                code: "NoSuchUpload".into(),
+                message: upload_id.into(),
+            };
+        };
+        if upload.parts.len() >= session.multipart_max_parts as usize
+            && !upload.parts.iter().any(|p| p.number == part_number)
+        {
+            return S3Reply::Error {
+                code: "InvalidRequest".into(),
+                message: "max parts exceeded".into(),
+            };
+        }
+        let old_size = upload
+            .parts
+            .iter()
+            .find(|p| p.number == part_number)
+            .map(|p| p.size);
+        (upload.parts.clone(), old_size)
+    };
+    let mut off = 0;
+    let mut index = 0u32;
+    while off < body.len() {
+        let end = (off + crate::stream::CHUNK_WINDOW).min(body.len());
+        if let Err(e) = append_upload_part_window_async(
+            session,
+            &OpenUploadPart {
+                upload_id: upload_id.to_string(),
+                part_number,
+                previous: previous.0.clone(),
+                old_size: previous.1,
+            },
+            index,
+            body[off..end].to_vec(),
+        )
+        .await
+        {
+            return e;
+        }
+        index += 1;
+        off = end;
+    }
+    finish_upload_part_async(
+        session,
+        OpenUploadPart {
+            upload_id: upload_id.to_string(),
+            part_number,
+            previous: previous.0,
+            old_size: previous.1,
+        },
+        etag,
+        size,
+    )
+    .await
+}
+
 /// Prefix listing over the container row map, exposed through the `object_layer`
 /// facade (022 R2). Hidden `\0`-prefixed control keys are excluded.
 pub fn list_keys(
@@ -1175,6 +2088,18 @@ pub fn list_keys(
     prefix: &str,
 ) -> Result<Vec<String>, S3Reply> {
     let keys = session.user_keys(bucket)?;
+    Ok(keys
+        .into_iter()
+        .filter(|k| prefix.is_empty() || k.starts_with(prefix))
+        .collect())
+}
+
+pub async fn list_keys_async(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+) -> Result<Vec<String>, S3Reply> {
+    let keys = session.user_keys_async(bucket).await?;
     Ok(keys
         .into_iter()
         .filter(|k| prefix.is_empty() || k.starts_with(prefix))
@@ -1190,19 +2115,61 @@ struct ListItem {
     is_prefix: bool,
 }
 
-fn stored_etag(session: &SessionState, bucket: &str, key: &str) -> Result<String, S3Reply> {
+fn stored_etag(session: &mut SessionState, bucket: &str, key: &str) -> Result<String, S3Reply> {
     Ok(stored_object_stat(session, bucket, key)?.0)
 }
 
 /// `(etag, size, last_modified)` for one stored object; exposed through the
 /// `object_layer` facade so non-S3 dialects (WebDAV PROPFIND) compute live
 /// properties from the same stat S3 uses (022 R2/R10).
-pub fn stored_object_stat(
-    session: &SessionState,
+pub async fn stored_object_stat_async(
+    session: &mut SessionState,
     bucket: &str,
     key: &str,
 ) -> Result<(String, u64, u64), S3Reply> {
-    require_read_quorum(session)?;
+    require_read_quorum_async(session, bucket).await?;
+    match session
+        .run_query_async(LogicalRequest::Point {
+            container: bucket.into(),
+            key: key.into(),
+        })
+        .await
+    {
+        Ok(r) if !r.rows.is_empty() => {
+            let raw = r.rows[0]
+                .get(1)
+                .and_then(|x| x.as_ref())
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default();
+            let (meta, body) = meta::load_value(&raw);
+            if let Some((_, total, _, _)) = crate::stream::parse_manifest(&body) {
+                let etag = if meta.etag.is_empty() {
+                    "\"\"".into()
+                } else {
+                    meta.etag
+                };
+                Ok((etag, total, meta.last_modified))
+            } else {
+                let etag = if meta.etag.is_empty() {
+                    single_part_etag(&body)
+                } else {
+                    meta.etag
+                };
+                Ok((etag, body.len() as u64, meta.last_modified))
+            }
+        }
+        Ok(_) => Ok((String::new(), 0, 0)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Synchronous stat for unit tests and non-Tokio callers only.
+pub fn stored_object_stat(
+    session: &mut SessionState,
+    bucket: &str,
+    key: &str,
+) -> Result<(String, u64, u64), S3Reply> {
+    require_read_quorum(session, bucket)?;
     match session.exec(LogicalRequest::Point {
         container: bucket.into(),
         key: key.into(),
@@ -1235,8 +2202,66 @@ pub fn stored_object_stat(
     }
 }
 
+async fn build_listing_async(
+    session: &mut SessionState,
+    bucket: &str,
+    keys: Vec<String>,
+    prefix: &str,
+    delimiter: &str,
+) -> Result<Vec<ListItem>, S3Reply> {
+    if delimiter.is_empty() {
+        let mut items = Vec::with_capacity(keys.len());
+        for k in keys {
+            let (etag, size, last_modified) = stored_object_stat_async(session, bucket, &k).await?;
+            items.push(ListItem {
+                name: k,
+                etag,
+                size,
+                last_modified,
+                is_prefix: false,
+            });
+        }
+        return Ok(items);
+    }
+    let mut prefixes = Vec::new();
+    let mut plain = Vec::new();
+    for key in keys {
+        let rest = key.strip_prefix(prefix).unwrap_or(key.as_str());
+        if let Some(idx) = rest.find(delimiter) {
+            let cp = format!("{prefix}{}{delimiter}", &rest[..idx]);
+            if !prefixes.contains(&cp) {
+                prefixes.push(cp);
+            }
+        } else {
+            plain.push(key);
+        }
+    }
+    let mut items = Vec::new();
+    for k in plain {
+        let (etag, size, last_modified) = stored_object_stat_async(session, bucket, &k).await?;
+        items.push(ListItem {
+            name: k,
+            etag,
+            size,
+            last_modified,
+            is_prefix: false,
+        });
+    }
+    for p in prefixes {
+        items.push(ListItem {
+            name: p,
+            etag: String::new(),
+            size: 0,
+            last_modified: 0,
+            is_prefix: true,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(items)
+}
+
 fn build_listing(
-    session: &SessionState,
+    session: &mut SessionState,
     bucket: &str,
     keys: Vec<String>,
     prefix: &str,
@@ -1326,17 +2351,37 @@ pub fn store_bucket_opts(session: &mut SessionState, bucket: &str, opts: &[(Stri
         .collect::<Vec<_>>()
         .join("\n");
     let stored = meta::store_value(&ObjectMeta::default(), body.as_bytes());
-    let _ = session.exec(LogicalRequest::Object {
+    let _ = session.exec_async(LogicalRequest::Object {
         container: bucket.into(),
         key: OPTS_KEY.into(),
         bytes: stored,
     });
 }
 
+pub async fn store_bucket_opts_async(
+    session: &mut SessionState,
+    bucket: &str,
+    opts: &[(String, String)],
+) {
+    let body = opts
+        .iter()
+        .map(|(k, v)| format!("{k}\t{v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stored = meta::store_value(&ObjectMeta::default(), body.as_bytes());
+    let _ = session
+        .run_query_async(LogicalRequest::Object {
+            container: bucket.into(),
+            key: OPTS_KEY.into(),
+            bytes: stored,
+        })
+        .await;
+}
+
 /// Read the raw `name`/`value` container-options pairs from the S3 `\0opts`
 /// control record (022 R6). Unlike [`bucket_opt_headers`], keys keep their raw
 /// `name` (no `x-spacestorage-opt-` prefix). Absent record → empty vec.
-pub fn read_bucket_opts(session: &SessionState, bucket: &str) -> Vec<(String, String)> {
+pub fn read_bucket_opts(session: &mut SessionState, bucket: &str) -> Vec<(String, String)> {
     let raw = match session.exec(LogicalRequest::Point {
         container: bucket.into(),
         key: OPTS_KEY.into(),
@@ -1361,7 +2406,7 @@ pub fn read_bucket_opts(session: &SessionState, bucket: &str) -> Vec<(String, St
         .collect()
 }
 
-fn bucket_opt_headers(session: &SessionState, bucket: &str) -> Vec<(String, String)> {
+fn bucket_opt_headers(session: &mut SessionState, bucket: &str) -> Vec<(String, String)> {
     read_bucket_opts(session, bucket)
         .into_iter()
         .map(|(k, v)| (format!("x-spacestorage-opt-{k}"), v))
@@ -1371,6 +2416,134 @@ fn bucket_opt_headers(session: &SessionState, bucket: &str) -> Vec<(String, Stri
 fn uuid_simple() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     format!("{}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+pub async fn copy_object_async(
+    session: &mut SessionState,
+    dest_bucket: &str,
+    dest_key: &str,
+    copy_source: &str,
+    directive: &str,
+    replace: &ObjectMeta,
+) -> S3Reply {
+    let trimmed = copy_source.trim().trim_start_matches('/');
+    let Some((src_bucket, src_key)) = trimmed.split_once('/') else {
+        return S3Reply::Error {
+            code: "InvalidRequest".into(),
+            message: "bad x-amz-copy-source".into(),
+        };
+    };
+    if src_bucket != dest_bucket && !session.bucket_exists(src_bucket) {
+        return S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: src_bucket.into(),
+        };
+    }
+    let (bytes, meta) = match get_object_async(session, "GETOBJECT", &[src_bucket, src_key]).await {
+        S3Reply::Body(obj) => {
+            let meta = if directive.eq_ignore_ascii_case("REPLACE") {
+                let mut m = replace.clone();
+                m.etag.clear();
+                m
+            } else {
+                header_meta(&obj.headers)
+            };
+            (obj.bytes, meta)
+        }
+        S3Reply::ChunkedObject {
+            bucket: src_bucket_name,
+            staging,
+            total,
+            chunk_count,
+            window,
+            headers,
+            ..
+        } => {
+            let meta = if directive.eq_ignore_ascii_case("REPLACE") {
+                let mut m = replace.clone();
+                m.etag.clear();
+                m
+            } else {
+                header_meta(&headers)
+            };
+            let new_staging = uuid_simple();
+            for index in 0..chunk_count {
+                let chunk =
+                    match read_staged_chunk_async(session, &src_bucket_name, &staging, index).await {
+                        Ok(c) => c,
+                        Err(e) => return e,
+                    };
+                if let Err(e) = stage_object_chunk_async(
+                    session,
+                    dest_bucket,
+                    &new_staging,
+                    index,
+                    chunk,
+                )
+                .await
+                {
+                    abort_staged_chunks_async(session, dest_bucket, &new_staging, index).await;
+                    return e;
+                }
+            }
+            return match commit_staged_object_async(
+                session,
+                dest_bucket,
+                dest_key,
+                meta,
+                &new_staging,
+                total,
+                window,
+                chunk_count,
+            )
+            .await
+            {
+                S3Reply::OkHeaders(headers) => {
+                    let etag = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    S3Reply::Xml(format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                        crate::xml::xml_escape(&etag)
+                    ))
+                }
+                other => other,
+            };
+        }
+        S3Reply::Error { code, message } if code == "NoSuchKey" => {
+            return S3Reply::Error { code, message };
+        }
+        other => return other,
+    };
+    let dest_etag = meta.etag.clone();
+    match put_object_with_meta_async(session, dest_bucket, dest_key, bytes, meta).await {
+        S3Reply::OkHeaders(headers) => {
+            let etag = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or(dest_etag);
+            S3Reply::Xml(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                crate::xml::xml_escape(&etag)
+            ))
+        }
+        S3Reply::Ok => {
+            // Nested read on a request-path write must await (`030` T122).
+            let etag = match load_stored_async(session, dest_bucket, dest_key).await {
+                Some((meta, _)) if !meta.etag.is_empty() => meta.etag,
+                Some(_) => "\"\"".into(),
+                None => dest_etag,
+            };
+            S3Reply::Xml(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                crate::xml::xml_escape(&etag)
+            ))
+        }
+        other => other,
+    }
 }
 
 pub fn copy_object(
@@ -1543,11 +2716,31 @@ fn grant_for(op: &str) -> Verb {
     }
 }
 
-/// `030` T042: async dispatch for the handler. Bucket creation and the
-/// auto-create writes await `create_container`; the remaining verbs reuse the
-/// classified synchronous dispatcher.
+/// `030` T042/T122: async dispatch for the handler. Request-path writes await
+/// the commit path; remaining verbs reuse the classified synchronous dispatcher.
 pub async fn dispatch_async(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Reply {
     let upper = verb.to_ascii_uppercase().replace('-', "_");
+    match classify_outcome(session.profile, ProtocolId::S3, &upper) {
+        ClassifyOutcome::Must => {}
+        ClassifyOutcome::MustNot(err) => {
+            if matches!(upper.as_str(), "UPLOADPARTCOPY" | "GETOBJECTATTRIBUTES") {
+                return S3Reply::Error {
+                    code: "NotImplemented".into(),
+                    message: format!("{upper} is not yet implemented"),
+                };
+            }
+            return refuse(&upper, err);
+        }
+    }
+    if !session.namespace_bound && upper != "LISTBUCKETS" {
+        return S3Reply::Error {
+            code: "AccessDenied".into(),
+            message: "UnboundCredential".into(),
+        };
+    }
+    if let Err(e) = session.require_grant(grant_for(&upper)) {
+        return e;
+    }
     match upper.as_str() {
         "CREATEBUCKET" => {
             let bucket = args.first().copied().unwrap_or("bucket");
@@ -1560,22 +2753,562 @@ pub async fn dispatch_async(session: &mut SessionState, verb: &str, args: &[&str
             if let Err(e) = session.ensure_bucket_if_missing(bucket, None).await {
                 return e;
             }
-            put_object_bytes(session, bucket, key, body)
+            put_object_with_meta_async(session, bucket, key, body, ObjectMeta::default()).await
         }
-        "CREATEMULTIPARTUPLOAD" => {
+        "CREATEMULTIPARTUPLOAD" => create_multipart_upload_async(session, args).await,
+        "COMPLETEMULTIPARTUPLOAD" => complete_multipart_upload_async(session, args).await,
+        "UPLOADPART" => {
+            let upload_id = args.first().copied().unwrap_or("");
+            let part_number = args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            let body = args.get(2).copied().unwrap_or("").as_bytes().to_vec();
+            upload_part_bytes_async(session, upload_id, part_number, body).await
+        }
+        "DELETEOBJECT" => delete_object_async(session, args).await,
+        "DELETEOBJECTS" => delete_objects_async(session, args).await,
+        "GETOBJECT" | "HEADOBJECT" => get_object_async(session, &upper, args).await,
+        "LISTOBJECTSV2" | "LISTOBJECTS" => list_objects_async(session, &upper, args).await,
+        "HEADBUCKET" => {
             let bucket = args.first().copied().unwrap_or("bucket");
-            if let Err(e) = session.ensure_bucket_if_missing(bucket, None).await {
-                return e;
+            if session.bucket_exists(bucket) {
+                S3Reply::Head {
+                    content_length: 0,
+                    headers: bucket_opt_headers(session, bucket),
+                }
+            } else {
+                S3Reply::Error {
+                    code: "NoSuchBucket".into(),
+                    message: bucket.into(),
+                }
             }
-            if let Err(e) = session
-                .ensure_bucket_if_missing(UPLOAD_CONTAINER, Some("ensure_object_collection"))
-                .await
-            {
-                return e;
-            }
-            dispatch(session, verb, args)
         }
+        "GETBUCKETLOCATION" => {
+            let bucket = args.first().copied().unwrap_or("bucket");
+            if !session.bucket_exists(bucket) {
+                return S3Reply::Error {
+                    code: "NoSuchBucket".into(),
+                    message: bucket.into(),
+                };
+            }
+            S3Reply::Xml(bucket_location_xml(&session.region))
+        }
+        "LISTPARTS" => list_parts_async(session, args).await,
+        "LISTMULTIPARTUPLOADS" => list_multipart_uploads_async(session, args).await,
+        "COPYOBJECT" => {
+            let dest_bucket = args.first().copied().unwrap_or("bucket");
+            let dest_key = args.get(1).copied().unwrap_or("key");
+            let copy_source = args.get(2).copied().unwrap_or("");
+            copy_object_async(
+                session,
+                dest_bucket,
+                dest_key,
+                copy_source,
+                "COPY",
+                &ObjectMeta::default(),
+            )
+            .await
+        }
+        "ABORTMULTIPARTUPLOAD" => abort_multipart_upload_async(session, args).await,
+        "DELETEBUCKET" => delete_bucket_async(session, args).await,
         _ => dispatch(session, verb, args),
+    }
+}
+
+async fn create_multipart_upload_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let bucket = args.first().copied().unwrap_or("bucket");
+    let key = args.get(1).copied().unwrap_or("key");
+    if let Err(e) = session.ensure_bucket_if_missing(bucket, None).await {
+        return e;
+    }
+    if let Err(e) = session
+        .ensure_bucket_if_missing(UPLOAD_CONTAINER, Some("ensure_object_collection"))
+        .await
+    {
+        return e;
+    }
+    let upload_id = format!("mpu-{}", uuid_simple());
+    {
+        session.multipart.write().expect("multipart").create(
+            upload_id.clone(),
+            bucket.into(),
+            key.into(),
+            session.namespace.clone(),
+        );
+    }
+    match persist_upload_async(session, &upload_id).await {
+        Ok(()) => S3Reply::Xml(initiate_multipart_xml(&upload_id)),
+        Err(e) => {
+            session
+                .multipart
+                .write()
+                .expect("multipart")
+                .remove_for(&upload_id, &session.namespace);
+            e
+        }
+    }
+}
+
+async fn delete_object_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let bucket = args.first().copied().unwrap_or("bucket");
+    let key = args.get(1).copied().unwrap_or("key");
+    if !session.bucket_exists(bucket) {
+        return S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: bucket.into(),
+        };
+    }
+    let staged = load_stored_async(session, bucket, key).await.and_then(|(_, body)| {
+        crate::stream::parse_manifest(&body).map(|(staging, _, _, chunks)| (staging, chunks))
+    });
+    if let Err(e) = session
+        .run_query_async(LogicalRequest::Mutate {
+            container: bucket.into(),
+            op: "delete".into(),
+            sql: key.into(),
+        })
+        .await
+    {
+        return e;
+    }
+    if let Some((staging, chunks)) = staged {
+        abort_staged_chunks_async(session, bucket, &staging, chunks).await;
+    }
+    S3Reply::NoContent
+}
+
+async fn delete_objects_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let bucket = args.first().copied().unwrap_or("bucket");
+    let body = args.get(1).copied().unwrap_or("");
+    let (keys, quiet) = parse_delete_keys(body);
+    let mut deleted = Vec::new();
+    let mut errors = Vec::new();
+    for key in &keys {
+        match delete_object_async(session, &[bucket, key]).await {
+            S3Reply::NoContent => deleted.push(key.as_str()),
+            S3Reply::Error { code, message } => {
+                errors.push((key.clone(), code, message));
+            }
+            other => {
+                errors.push((
+                    key.clone(),
+                    "InternalError".into(),
+                    format!("unexpected delete reply: {other:?}"),
+                ));
+            }
+        }
+    }
+    S3Reply::Xml(delete_objects_result_xml(&deleted, &errors, quiet))
+}
+
+async fn abort_multipart_upload_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let upload_id = args.first().copied().unwrap_or("");
+    match load_upload_async(session, upload_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return S3Reply::Error {
+                code: "NoSuchUpload".into(),
+                message: upload_id.into(),
+            };
+        }
+        Err(e) => return e,
+    }
+    let upload = session
+        .multipart
+        .write()
+        .expect("multipart")
+        .get_for(upload_id, &session.namespace)
+        .cloned();
+    let Some(upload) = upload else {
+        return S3Reply::Error {
+            code: "NoSuchUpload".into(),
+            message: upload_id.into(),
+        };
+    };
+    let parts: Vec<(u32, u64)> = upload.parts.iter().map(|p| (p.number, p.size)).collect();
+    match delete_persisted_upload_async(session, upload_id, &parts).await {
+        Ok(()) => {
+            session
+                .multipart
+                .write()
+                .expect("multipart")
+                .remove_for(upload_id, &session.namespace);
+            S3Reply::NoContent
+        }
+        Err(e) => e,
+    }
+}
+
+async fn delete_bucket_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let bucket = args.first().copied().unwrap_or("bucket");
+    match session.bucket_empty_async(bucket).await {
+        Ok(true) => match session
+            .run_query_async(LogicalRequest::TypeOp {
+                container: bucket.into(),
+                op: "drop".into(),
+            })
+            .await
+        {
+            Ok(_) => S3Reply::NoContent,
+            Err(e) => e,
+        },
+        Ok(false) => S3Reply::Error {
+            code: "BucketNotEmpty".into(),
+            message: bucket.into(),
+        },
+        Err(e) => e,
+    }
+}
+
+async fn complete_multipart_upload_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let upload_id = args.first().copied().unwrap_or("");
+    let complete_xml = args.get(1).copied().unwrap_or("");
+    match load_upload_async(session, upload_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return S3Reply::Error {
+                code: "NoSuchUpload".into(),
+                message: upload_id.into(),
+            };
+        }
+        Err(e) => return e,
+    }
+    let upload = {
+        let mut mp = session.multipart.write().expect("multipart");
+        mp.expire_idle();
+        mp.get_for(upload_id, &session.namespace).cloned()
+    };
+    let Some(upload) = upload else {
+        return S3Reply::Error {
+            code: "NoSuchUpload".into(),
+            message: upload_id.into(),
+        };
+    };
+    let by_number: std::collections::HashMap<u32, crate::multipart::PartRecord> =
+        upload.parts.into_iter().map(|p| (p.number, p)).collect();
+
+    let selected: Vec<crate::multipart::PartRecord> = if complete_xml.is_empty() {
+        let mut parts: Vec<_> = by_number.into_values().collect();
+        parts.sort_by_key(|p| p.number);
+        parts
+    } else if let Some(listed) = parse_complete_multipart_parts(complete_xml) {
+        let mut prev = 0u32;
+        let mut picked = Vec::with_capacity(listed.len());
+        for (number, etag) in listed {
+            if number <= prev {
+                return S3Reply::Error {
+                    code: "InvalidPartOrder".into(),
+                    message: "parts out of order".into(),
+                };
+            }
+            prev = number;
+            let Some(part) = by_number.get(&number) else {
+                return S3Reply::Error {
+                    code: "InvalidPart".into(),
+                    message: format!("missing part {number}"),
+                };
+            };
+            if !etag_matches(&part.etag, &etag) {
+                return S3Reply::Error {
+                    code: "InvalidPart".into(),
+                    message: format!("etag mismatch for part {number}"),
+                };
+            }
+            picked.push(part.clone());
+        }
+        picked
+    } else {
+        return S3Reply::Error {
+            code: "MalformedXML".into(),
+            message: "invalid CompleteMultipartUpload".into(),
+        };
+    };
+
+    let min = session.multipart_min_part;
+    if selected.len() > 1 {
+        for part in &selected[..selected.len() - 1] {
+            if part.size < min {
+                return S3Reply::Error {
+                    code: "EntityTooSmall".into(),
+                    message: format!("part {} below minimum {}", part.number, min),
+                };
+            }
+        }
+    }
+
+    let total: u64 = selected.iter().map(|p| p.size).sum();
+    if let Err(e) = session.limit_services.limits().check_value(total) {
+        return S3Reply::Error {
+            code: "limit_exceeded".into(),
+            message: e.to_string(),
+        };
+    }
+    let Some(upload) = session
+        .multipart
+        .write()
+        .expect("multipart")
+        .remove_for(upload_id, &session.namespace)
+    else {
+        return S3Reply::Error {
+            code: "NoSuchUpload".into(),
+            message: upload_id.into(),
+        };
+    };
+
+    let mut etags = Vec::new();
+    let part_ids: Vec<(u32, u64)> = selected.iter().map(|p| (p.number, p.size)).collect();
+    for p in &selected {
+        etags.push(p.etag.clone());
+    }
+    let mut meta = ObjectMeta::default();
+    let etag = multipart_etag(&etags);
+    meta.etag = etag.clone();
+    let bucket = upload.bucket.clone();
+    let key = upload.key.clone();
+    let committed =
+        publish_completed_object_async(session, &bucket, &key, meta, upload_id, &selected, total)
+            .await;
+    match committed {
+        S3Reply::OkHeaders(_) | S3Reply::Ok => {
+            match delete_persisted_upload_async(session, upload_id, &part_ids).await {
+                Ok(()) => S3Reply::Xml(complete_multipart_upload_result(&bucket, &key, &etag)),
+                Err(e) => e,
+            }
+        }
+        other => other,
+    }
+}
+
+async fn publish_completed_object_async(
+    session: &mut SessionState,
+    bucket: &str,
+    key: &str,
+    meta: ObjectMeta,
+    upload_id: &str,
+    parts: &[crate::multipart::PartRecord],
+    total: u64,
+) -> S3Reply {
+    if total > crate::stream::CHUNK_WINDOW as u64 {
+        let staging = uuid_simple();
+        let mut index = 0u32;
+        for part in parts {
+            for ci in 0..piece_count(part.size) {
+                let bytes = match read_part_piece_async(session, upload_id, part.number, ci).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        abort_staged_chunks_async(session, bucket, &staging, index).await;
+                        return e;
+                    }
+                };
+                if let Err(e) =
+                    stage_object_chunk_async(session, bucket, &staging, index, bytes).await
+                {
+                    abort_staged_chunks_async(session, bucket, &staging, index).await;
+                    return e;
+                }
+                index += 1;
+            }
+        }
+        return commit_staged_object_async(
+            session,
+            bucket,
+            key,
+            meta,
+            &staging,
+            total,
+            crate::stream::CHUNK_WINDOW,
+            index,
+        )
+        .await;
+    }
+    let mut assembled = Vec::new();
+    for part in parts {
+        for ci in 0..piece_count(part.size) {
+            match read_part_piece_async(session, upload_id, part.number, ci).await {
+                Ok(bytes) => assembled.extend_from_slice(&bytes),
+                Err(e) => return e,
+            }
+        }
+    }
+    put_object_with_meta_async(session, bucket, key, assembled, meta).await
+}
+
+async fn list_objects_async(session: &mut SessionState, upper: &str, args: &[&str]) -> S3Reply {
+    let bucket = args.first().copied().unwrap_or("bucket");
+    let prefix = args.get(1).copied().unwrap_or("");
+    let (start_after, max_keys) = if upper == "LISTOBJECTS" {
+        let marker = args.get(2).filter(|s| !s.is_empty()).map(|s| *s);
+        let max_keys = args
+            .get(3)
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(1000);
+        (marker, max_keys)
+    } else {
+        let max_keys = args
+            .get(2)
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(1000);
+        let token = args.get(3).filter(|s| !s.is_empty()).map(|s| *s);
+        let start_after = args.get(6).filter(|s| !s.is_empty()).map(|s| *s);
+        (token.or(start_after), max_keys)
+    };
+    if !session.bucket_exists(bucket) {
+        return S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: bucket.into(),
+        };
+    }
+    if let Err(e) = require_read_quorum_async(session, bucket).await {
+        return e;
+    }
+    let keys = match list_keys_async(session, bucket, prefix).await {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
+    let delimiter = args.get(4).copied().unwrap_or("");
+    let encoding = args.get(5).map(|s| *s == "url").unwrap_or(false);
+    let legacy_v1 = upper == "LISTOBJECTS";
+    let items = match build_listing_async(session, bucket, keys, prefix, delimiter).await {
+        Ok(items) => items,
+        Err(e) => return e,
+    };
+    let (page, truncated) = paginate_items(&items, max_keys, start_after);
+    let cont = if truncated {
+        page.last().map(|i| i.name.as_str())
+    } else {
+        None
+    };
+    let page_keys: Vec<(String, String, u64, u64)> = page
+        .iter()
+        .filter(|i| !i.is_prefix)
+        .map(|i| (i.name.clone(), i.etag.clone(), i.size, i.last_modified))
+        .collect();
+    let prefixes: Vec<String> = page
+        .iter()
+        .filter(|i| i.is_prefix)
+        .map(|i| i.name.clone())
+        .collect();
+    S3Reply::Xml(list_objects_v2_xml(
+        bucket, &page_keys, &prefixes, truncated, cont, encoding, legacy_v1,
+    ))
+}
+
+async fn list_parts_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let upload_id = args.get(2).copied().unwrap_or("");
+    match load_upload_async(session, upload_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return S3Reply::Error {
+                code: "NoSuchUpload".into(),
+                message: upload_id.into(),
+            };
+        }
+        Err(e) => return e,
+    }
+    let mut mp = session.multipart.write().expect("multipart");
+    let Some(upload) = mp.get_for(upload_id, &session.namespace) else {
+        return S3Reply::Error {
+            code: "NoSuchUpload".into(),
+            message: upload_id.into(),
+        };
+    };
+    let parts: Vec<(u32, String)> = upload
+        .parts
+        .iter()
+        .map(|p| (p.number, p.etag.clone()))
+        .collect();
+    S3Reply::Xml(list_parts_xml(upload_id, &parts))
+}
+
+async fn list_multipart_uploads_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
+    let bucket = args.first().copied().unwrap_or("bucket");
+    if let Err(e) = require_read_quorum_async(session, bucket).await {
+        return e;
+    }
+    let uploads = match merged_multipart_uploads_async(session, bucket).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    S3Reply::Xml(list_multipart_uploads_xml(bucket, &uploads))
+}
+
+async fn get_object_async(session: &mut SessionState, upper: &str, args: &[&str]) -> S3Reply {
+    let bucket = args.first().copied().unwrap_or("bucket");
+    let key = args.get(1).copied().unwrap_or("key");
+    if !session.bucket_exists(bucket) {
+        return S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: bucket.into(),
+        };
+    }
+    if let Err(e) = require_read_quorum_async(session, bucket).await {
+        return e;
+    }
+    match session
+        .run_query_async(LogicalRequest::Point {
+            container: bucket.into(),
+            key: key.into(),
+        })
+        .await
+    {
+        Ok(r) => get_object_reply(upper, bucket, key, r),
+        Err(e) => e,
+    }
+}
+
+fn get_object_reply(upper: &str, bucket: &str, key: &str, r: QueryResult) -> S3Reply {
+    if r.rows.is_empty() {
+        return S3Reply::Error {
+            code: "NoSuchKey".into(),
+            message: key.into(),
+        };
+    }
+    let raw = r.rows[0]
+        .get(1)
+        .and_then(|x| x.as_ref())
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+    let (mut meta, body) = meta::load_value(&raw);
+    if let Some((staging, total, window, chunks)) = crate::stream::parse_manifest(&body) {
+        if meta.etag.is_empty() {
+            meta.etag = "\"\"".into();
+        }
+        let headers = meta::response_headers(&meta, total);
+        if upper == "HEADOBJECT" {
+            S3Reply::Head {
+                content_length: total,
+                headers,
+            }
+        } else {
+            S3Reply::ChunkedObject {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                staging,
+                total,
+                chunk_count: chunks,
+                window,
+                headers,
+                status: 200,
+                range: None,
+            }
+        }
+    } else {
+        if meta.etag.is_empty() {
+            meta.etag = single_part_etag(&body);
+        }
+        let headers = meta::response_headers(&meta, body.len() as u64);
+        if upper == "HEADOBJECT" {
+            S3Reply::Head {
+                content_length: body.len() as u64,
+                headers,
+            }
+        } else {
+            S3Reply::Body(ObjectReply {
+                bytes: body,
+                status: 200,
+                headers,
+            })
+        }
     }
 }
 
@@ -1685,68 +3418,14 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
                     message: bucket.into(),
                 };
             }
-            if let Err(e) = require_read_quorum(session) {
+            if let Err(e) = require_read_quorum(session, bucket) {
                 return e;
             }
             match session.exec(LogicalRequest::Point {
                 container: bucket.into(),
                 key: key.into(),
             }) {
-                Ok(r) if r.rows.is_empty() => S3Reply::Error {
-                    code: "NoSuchKey".into(),
-                    message: key.into(),
-                },
-                Ok(r) => {
-                    let raw = r.rows[0]
-                        .get(1)
-                        .and_then(|x| x.as_ref())
-                        .map(|s| s.as_bytes().to_vec())
-                        .unwrap_or_default();
-                    let (mut meta, body) = meta::load_value(&raw);
-                    if let Some((staging, total, window, chunks)) =
-                        crate::stream::parse_manifest(&body)
-                    {
-                        if meta.etag.is_empty() {
-                            meta.etag = "\"\"".into();
-                        }
-                        let headers = meta::response_headers(&meta, total);
-                        if upper == "HEADOBJECT" {
-                            S3Reply::Head {
-                                content_length: total,
-                                headers,
-                            }
-                        } else {
-                            S3Reply::ChunkedObject {
-                                bucket: bucket.to_string(),
-                                key: key.to_string(),
-                                staging,
-                                total,
-                                chunk_count: chunks,
-                                window,
-                                headers,
-                                status: 200,
-                                range: None,
-                            }
-                        }
-                    } else {
-                        if meta.etag.is_empty() {
-                            meta.etag = single_part_etag(&body);
-                        }
-                        let headers = meta::response_headers(&meta, body.len() as u64);
-                        if upper == "HEADOBJECT" {
-                            S3Reply::Head {
-                                content_length: body.len() as u64,
-                                headers,
-                            }
-                        } else {
-                            S3Reply::Body(ObjectReply {
-                                bytes: body,
-                                status: 200,
-                                headers,
-                            })
-                        }
-                    }
-                }
+                Ok(r) => get_object_reply(&upper, bucket, key, r),
                 Err(e) => e,
             }
         }
@@ -1763,7 +3442,7 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
                 crate::stream::parse_manifest(&body)
                     .map(|(staging, _, _, chunks)| (staging, chunks))
             });
-            if let Err(e) = session.exec(LogicalRequest::Mutate {
+            if let Err(e) = session.exec_async(LogicalRequest::Mutate {
                 container: bucket.into(),
                 op: "delete".into(),
                 sql: key.into(),
@@ -2532,5 +4211,179 @@ mod tests {
             S3Reply::Xml(x) => panic!("durable upload must be listed after reload: {x}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `030` T076: handler `dispatch_async` reaches the async query path for writes.
+    #[tokio::test]
+    async fn dispatch_async_putobject_reaches_async_query_path() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo(Arc::clone(&cat));
+        let reply = dispatch_async(&mut s, "PUTOBJECT", &["bbb", "w", "bytes"]).await;
+        assert!(matches!(reply, S3Reply::OkHeaders(_)), "{reply:?}");
+    }
+
+    struct RecordingCommit {
+        requests: std::sync::Mutex<Vec<spacestorage_commit::CommitRequest>>,
+    }
+
+    impl RecordingCommit {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommitService for RecordingCommit {
+        async fn commit(
+            &self,
+            req: spacestorage_commit::CommitRequest,
+        ) -> Result<spacestorage_commit::Committed, spacestorage_commit::CommitError> {
+            self.requests.lock().expect("requests").push(req);
+            Ok(spacestorage_commit::Committed {
+                container_id: spacestorage_types::container_id_for("demo", "obj"),
+                key: b"k".to_vec(),
+                version: spacestorage_commit::CommittedVersion {
+                    op_id: uuid::Uuid::from_u128(1),
+                    hlc: spacestorage_commit::HlcStamp {
+                        domain_id: "lab".into(),
+                        physical_micros: 1,
+                        logical: 0,
+                        node_id: uuid::Uuid::from_u128(1),
+                    },
+                    tombstone: false,
+                    token: None,
+                },
+                durable_acks: 1,
+                required: 1,
+                non_durable_acks: 0,
+                applied_level: spacestorage_commit::QuorumLevel::One,
+                crash_durable: true,
+                interim: spacestorage_commit::Interim::None,
+                idempotent_replay: false,
+                attempts: 1,
+            })
+        }
+
+        async fn read_point(
+            &self,
+            _req: spacestorage_commit::ReadRequest,
+        ) -> Result<spacestorage_commit::ReadResult, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn replica_view(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<spacestorage_commit::ReplicaView, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn create_container(
+            &self,
+            _def: spacestorage_types::ContainerDefinitionRecord,
+        ) -> Result<spacestorage_types::ContainerId, spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+
+        async fn drop_container(
+            &self,
+            _namespace: &str,
+            _container: &str,
+        ) -> Result<(), spacestorage_commit::CommitError> {
+            Err(spacestorage_commit::CommitError::ContainerNotFound)
+        }
+    }
+
+    /// `030` T076: synchronous `exec` refuses a persistent write when commit is wired.
+    #[test]
+    fn exec_refuses_persistent_write_when_commit_is_wired() {
+        use spacestorage_types::{L3Model, StorageModeChoice, container_id_for};
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        cat.write()
+            .expect("catalog")
+            .restore_container(
+                container_id_for("demo", "obj"),
+                "demo",
+                "obj",
+                L3Model::ObjectCollection,
+                StorageModeChoice::Persistent,
+                None,
+            )
+            .expect("container");
+        let mut s = SessionState::demo(Arc::clone(&cat))
+            .with_commit(RecordingCommit::new() as Arc<dyn CommitService>);
+        match s.test_exec(LogicalRequest::Object {
+            container: "obj".into(),
+            key: "k".into(),
+            bytes: b"x".to_vec(),
+        }) {
+            Err(S3Reply::Error { message, .. }) => {
+                assert!(
+                    message.contains("commit_requires_async"),
+                    "unexpected refusal: {message}"
+                );
+            }
+            other => panic!("expected sync exec refusal, got {other:?}"),
+        }
+    }
+
+    /// `030` T076: durable `PUTOBJECT` reaches `exec_async` and the commit service.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn put_object_bytes_records_commit_when_service_is_wired() {
+        use spacestorage_types::{L3Model, StorageModeChoice, container_id_for};
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        cat.write()
+            .expect("catalog")
+            .restore_container(
+                container_id_for("demo", "obj"),
+                "demo",
+                "obj",
+                L3Model::ObjectCollection,
+                StorageModeChoice::Persistent,
+                None,
+            )
+            .expect("container");
+        let commit = RecordingCommit::new();
+        let mut s = SessionState::demo(Arc::clone(&cat));
+        s.commit = Some(Arc::clone(&commit) as Arc<dyn CommitService>);
+        assert!(matches!(
+            put_object_with_meta_async(
+                &mut s,
+                "obj",
+                "k",
+                b"payload".to_vec(),
+                ObjectMeta::default()
+            )
+            .await,
+            S3Reply::OkHeaders(_)
+        ));
+        assert_eq!(commit.requests.lock().expect("requests").len(), 1);
+    }
+
+    #[test]
+    fn durable_writing_verbs_are_classified_write() {
+        use spacestorage_authz::Verb;
+        for verb in [
+            "PUTOBJECT",
+            "DELETEOBJECT",
+            "DELETEOBJECTS",
+            "UPLOADPART",
+            "COMPLETEMULTIPARTUPLOAD",
+            "CREATEMULTIPARTUPLOAD",
+            "COPYOBJECT",
+            "PUTOBJECTTAGGING",
+            "DELETEOBJECTTAGGING",
+        ] {
+            assert_eq!(
+                grant_for(verb),
+                Verb::WRITE,
+                "{verb} must route through the durable write path"
+            );
+        }
+        assert_eq!(grant_for("DELETEBUCKET"), Verb::DROP);
+        assert_eq!(grant_for("CREATEBUCKET"), Verb::CREATE);
     }
 }

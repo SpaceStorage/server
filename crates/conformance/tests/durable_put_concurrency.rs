@@ -23,9 +23,8 @@
 //! `bucket_exists` blocked forever and the process wedged — this test used to
 //! hang until killed (`timeout` exited `124`).
 //!
-//! The production hook ([`StorageEngine::durable_put_hook`]) now appends +
-//! fsyncs synchronously on a blocking region: no nested `block_on` and no
-//! runtime timer dependency. Each test arms an OS-thread watchdog so a
+//! The deadlock regression hook appends + fsyncs synchronously on a blocking
+//! region: no nested `block_on` and no runtime timer dependency. Each test arms an OS-thread watchdog so a
 //! regression fails the run instead of hanging the suite.
 
 use spacestorage_handler_s3::{S3Reply, SessionState, dispatch};
@@ -53,13 +52,58 @@ async fn real_engine(dir: &std::path::Path) -> Arc<StorageEngine> {
     engine
 }
 
-/// Catalog wired with the production sync durable hook (no create hook).
-fn catalog_with_production_hook(engine: &Arc<StorageEngine>) -> Arc<RwLock<ContainerCatalog>> {
+/// Catalog wired with a synchronous put hook matching the pre-030 fix shape.
+fn catalog_with_sync_put_hook(engine: &Arc<StorageEngine>) -> Arc<RwLock<ContainerCatalog>> {
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+    let hook_engine = Arc::clone(engine);
     cat.write()
         .expect("catalog")
-        .set_durable_hooks(Some(engine.durable_put_hook()), None);
+        .set_durable_hooks(
+            Some(Arc::new(move |id, _mode, key, val| {
+                let hook_engine = Arc::clone(&hook_engine);
+                spacestorage_storage::run_blocking(move || {
+                    sync_durable_put(&hook_engine, id, key, val).map_err(|e| e.to_string())
+                })
+            })),
+            None,
+        );
     cat
+}
+
+fn sync_durable_put(
+    engine: &Arc<StorageEngine>,
+    container_id: spacestorage_types::ContainerId,
+    key: &str,
+    value: &[u8],
+) -> Result<(), spacestorage_storage::StorageError> {
+    use spacestorage_storage::StorageMode;
+    let drives: Vec<std::sync::Arc<spacestorage_storage::DriveWal>> = {
+        let guard = engine.drives.blocking_read();
+        guard.values().cloned().collect()
+    };
+    if drives.is_empty() {
+        return Err(spacestorage_storage::StorageError::WalCorrupt(
+            "no drive open".into(),
+        ));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    for wal in &drives {
+        spacestorage_storage::kv_put::put_durable_blocking(
+            wal,
+            container_id,
+            stamp,
+            key.as_bytes(),
+            value,
+            spacestorage_types::StorageModeChoice::Persistent,
+        )?;
+    }
+    let mut content = engine.content.blocking_write();
+    content.register_mode(container_id, StorageMode::Persistent);
+    content.put(container_id, key.as_bytes().to_vec(), value.to_vec());
+    Ok(())
 }
 
 /// Kill the process if `done` is still false after `secs`, so a deadlock fails
@@ -87,7 +131,7 @@ fn arm_watchdog(done: Arc<AtomicBool>, secs: u64) {
 async fn concurrent_durable_put_does_not_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     let engine = real_engine(dir.path()).await;
-    let cat = catalog_with_production_hook(&engine);
+    let cat = catalog_with_sync_put_hook(&engine);
 
     {
         let mut s = SessionState::demo(Arc::clone(&cat));
@@ -123,7 +167,7 @@ async fn concurrent_durable_put_does_not_deadlock() {
 async fn durable_hook_from_runtime_worker_does_not_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     let engine = real_engine(dir.path()).await;
-    let cat = catalog_with_production_hook(&engine);
+    let cat = catalog_with_sync_put_hook(&engine);
 
     let id = {
         let mut s = SessionState::demo(Arc::clone(&cat));

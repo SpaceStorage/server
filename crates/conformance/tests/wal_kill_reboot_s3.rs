@@ -2,9 +2,11 @@
 
 mod support;
 
-use spacestorage_handler_s3::object_layer::read_stored_object;
-use spacestorage_handler_s3::{S3Reply, SessionState, put_object_bytes};
-use std::sync::Arc;
+use spacestorage_handler_s3::object_layer::{
+    put_object_with_meta_async, read_stored_object, ObjectMeta,
+};
+use spacestorage_handler_s3::S3Reply;
+use support::lab_session::s3_session;
 use support::wal_reboot::{boot_with_storage, commit_container, reboot_with_storage};
 use tempfile::tempdir;
 
@@ -16,8 +18,16 @@ async fn wal_kill_reboot_reread_s3_content() {
     let body = b"wal-s3-payload".to_vec();
 
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
-        match put_object_bytes(&mut s, "wal-bucket", "obj1", body.clone()) {
+        let mut s = s3_session(&lab);
+        match put_object_with_meta_async(
+            &mut s,
+            "wal-bucket",
+            "obj1",
+            body.clone(),
+            ObjectMeta::default(),
+        )
+            .await
+        {
             S3Reply::OkHeaders(_) => {}
             other => panic!("pre-kill PutObject: {other:?}"),
         }
@@ -28,7 +38,7 @@ async fn wal_kill_reboot_reread_s3_content() {
 
     let lab = reboot_with_storage(lab).await;
     {
-        let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+        let mut s = s3_session(&lab);
         let (_meta, got) = read_stored_object(&mut s, "wal-bucket", "obj1")
             .expect("S3 object must survive kill→reboot");
         assert_eq!(got, body);

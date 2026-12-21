@@ -12,9 +12,11 @@
 
 // --- object write/read/staging primitives -----------------------------------
 pub use crate::dispatch::{
-    abort_staged_chunks, apply_query_headers, commit_staged_object, copy_object, list_keys,
-    put_object_bytes, put_object_with_meta, read_staged_chunk, read_stored_object,
-    stage_object_chunk, stored_object_stat,
+    abort_staged_chunks, abort_staged_chunks_async, apply_query_headers, commit_staged_object,
+    commit_staged_object_async, copy_object, copy_object_async, list_keys, list_keys_async,
+    put_object_bytes, put_object_with_meta, put_object_with_meta_async, read_staged_chunk,
+    read_stored_object, read_stored_object_async, stage_object_chunk, stage_object_chunk_async,
+    stored_object_stat, stored_object_stat_async,
 };
 // --- GET/HEAD modifier + wire checksum validation (022 T052) -----------------
 // WebDAV reuses the S3 `Range`/conditional modifier path and `Content-MD5`
@@ -43,6 +45,18 @@ use crate::dispatch::S3Reply as Reply;
 
 /// Convenience wrapper over [`SessionState::object_key_exists`] for dialect code
 /// that only holds a `&SessionState` (022 R2).
-pub fn object_key_exists(session: &SessionState, bucket: &str, key: &str) -> Result<bool, Reply> {
+pub fn object_key_exists(session: &mut SessionState, bucket: &str, key: &str) -> Result<bool, Reply> {
     session.object_key_exists(bucket, key)
+}
+
+pub async fn object_key_exists_async(
+    session: &mut SessionState,
+    bucket: &str,
+    key: &str,
+) -> Result<bool, Reply> {
+    session.object_key_exists_async(bucket, key).await
+}
+
+pub fn local_object_key_present(session: &SessionState, bucket: &str, key: &str) -> bool {
+    session.local_object_key_present(bucket, key)
 }

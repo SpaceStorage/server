@@ -13,13 +13,14 @@ publish = false
 # internode dial code. `NodeCommit` converts replication types into these neutral
 # ones at the boundary.
 [dependencies]
-serde = { workspace = true }
-async-trait = { workspace = true }
-uuid = { workspace = true }
 spacestorage-types = { path = "../types" }
 spacestorage-clocks = { path = "../clocks" }
 spacestorage-placement = { path = "../placement" }
+serde = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

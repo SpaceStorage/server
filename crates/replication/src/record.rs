@@ -162,6 +162,12 @@ impl ReplicationRecord {
         matches!(self, Self::Delete { .. })
     }
 
+    pub fn idempotency(&self) -> Option<IdempotencyToken> {
+        match self {
+            Self::Put { idempotency, .. } | Self::Delete { idempotency, .. } => *idempotency,
+        }
+    }
+
     pub fn value(&self) -> &[u8] {
         match self {
             Self::Put { value, .. } => value,

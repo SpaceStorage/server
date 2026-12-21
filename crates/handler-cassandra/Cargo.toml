@@ -8,6 +8,7 @@ description = "Cassandra CQL handler (002 HandlersComplete / slice 6)"
 publish = false
 
 [dependencies]
+spacestorage-commit = { path = "../commit" }
 spacestorage-types = { path = "../types" }
 spacestorage-compat = { path = "../compat" }
 spacestorage-protocol-core = { path = "../protocol-core" }

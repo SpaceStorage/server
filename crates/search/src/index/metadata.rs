@@ -37,12 +37,16 @@ pub(crate) fn save_row(
             detail: error.to_string(),
         }
     })?;
-    engine
-        .catalog
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .put(container, META_ROW_KEY, bytes)
-        .map_err(super::map_type_error)?;
+    crate::catalog_projection::put_row(
+        &mut engine
+            .catalog
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        container,
+        META_ROW_KEY,
+        bytes,
+    )
+    .map_err(super::map_type_error)?;
     let dir = engine.index_dir(container, metadata.uuid);
     blocking::create_dir_all("index_meta_dir", &dir).map_err(super::io_error)?;
     blocking::write_atomic(
@@ -59,28 +63,40 @@ pub(crate) fn load_row(
     engine: &IndexEngine,
     container: Uuid,
 ) -> Result<IndexMetadata, SearchError> {
-    let guard = engine
-        .catalog
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let bytes = guard
-        .get(container, META_ROW_KEY)
-        .map_err(super::map_type_error)?
-        .ok_or_else(|| SearchError::CorruptSegment {
-            section: "metadata".into(),
-            detail: format!(
-                "container [{container}] has no [{META_ROW_KEY}] row; the index was deleted \
-                 without its metadata"
-            ),
-        })?;
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+    let bytes = {
+        let guard = engine
+            .catalog
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match guard
+            .get(container, META_ROW_KEY)
+            .map_err(super::map_type_error)?
+        {
+            Some(bytes) => bytes.to_vec(),
+            None => {
+                // `meta.json` is a recovery aid when the catalog row has not been
+                // replayed yet (for example an unclean exit right after create).
+                let mirror = engine.index_dir(container, container).join(META_FILE);
+                if !blocking::exists("index_meta_stat", &mirror) {
+                    return Err(SearchError::CorruptSegment {
+                        section: "metadata".into(),
+                        detail: format!(
+                            "container [{container}] has no [{META_ROW_KEY}] row; the index was deleted \
+                             without its metadata"
+                        ),
+                    });
+                }
+                blocking::read_file("index_meta_read", &mirror).map_err(super::io_error)?
+            }
+        }
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
         SearchError::CorruptSegment {
             section: "metadata".into(),
             detail: error.to_string(),
         }
     })?;
     let mut metadata = IndexMetadata::from_row_json(&value)?;
-    drop(guard);
     let mirror = engine
         .index_dir(container, metadata.uuid)
         .join(META_FILE);

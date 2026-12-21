@@ -37,10 +37,28 @@ pub fn tcp_dial_addr(addr: &str) -> Option<String> {
 }
 
 /// Dial `addr`, authenticate with `secret`, send one Raft RPC, return response JSON bytes.
+/// Forward one cluster-metadata [`RaftAppRequest`] to the leader internode (`MSG_RAFT_FORWARD`).
+pub async fn raft_forward_rpc(
+    addr: &str,
+    secret: &[u8],
+    body: &[u8],
+) -> Result<Vec<u8>, RaftWireError> {
+    raft_rpc_with_msg_type(addr, secret, registry::MSG_RAFT_FORWARD, body).await
+}
+
 pub async fn raft_rpc(
     addr: &str,
     secret: &[u8],
     kind: RaftRpcKind,
+    body: &[u8],
+) -> Result<Vec<u8>, RaftWireError> {
+    raft_rpc_with_msg_type(addr, secret, kind.msg_type(), body).await
+}
+
+async fn raft_rpc_with_msg_type(
+    addr: &str,
+    secret: &[u8],
+    msg_type: u16,
     body: &[u8],
 ) -> Result<Vec<u8>, RaftWireError> {
     let dial = tcp_dial_addr(addr).ok_or_else(|| {
@@ -57,7 +75,7 @@ pub async fn raft_rpc(
         return Err(RaftWireError::UnexpectedMsg(auth_ack.msg_type));
     }
 
-    write_frame(&mut stream, kind.msg_type(), body).await?;
+    write_frame(&mut stream, msg_type, body).await?;
     let resp = read_frame(&mut stream).await?;
     if resp.msg_type != registry::MSG_ACK {
         return Err(RaftWireError::UnexpectedMsg(resp.msg_type));

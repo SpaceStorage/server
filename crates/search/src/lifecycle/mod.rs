@@ -494,11 +494,16 @@ impl IndexEngine {
             section: "lifecycle".into(),
             detail: error.to_string(),
         })?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .put(container, key, bytes)
-            .map_err(crate::index::map_type_error)
+        crate::catalog_projection::put_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            key,
+            bytes,
+        )
+        .map_err(crate::index::map_type_error)
     }
 
     fn lifecycle_rows(&self, prefix: &str) -> Result<Vec<(String, Value)>, SearchError> {
@@ -548,11 +553,15 @@ impl IndexEngine {
 
     pub(crate) fn delete_lifecycle_row(&self, key: &str) -> Result<bool, SearchError> {
         let container = self.lifecycle_container_id()?;
-        self.catalog
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .delete_row(container, key)
-            .map_err(crate::index::map_type_error)
+        crate::catalog_projection::delete_row(
+            &mut self
+                .catalog
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            container,
+            key,
+        )
+        .map_err(crate::index::map_type_error)
     }
 
     /// One lifecycle row by exact key, decoded.

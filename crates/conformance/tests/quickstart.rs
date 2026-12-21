@@ -4,14 +4,17 @@
 //! against in-process nodes so the operator path stays CI-runnable without a
 //! loopback binary install.
 
+mod support;
+
 use spacestorage_compat::DialectProfile;
 use spacestorage_conformance::{
     boot_one_node, boot_three_node, quorum_two_write, scrape_metrics, tcp_bound, validate_fixture,
 };
-use spacestorage_handler_redis::{RedisReply, SessionState, dispatch};
+use spacestorage_handler_redis::{RedisReply, dispatch_async};
 use spacestorage_node::handler::Handler;
-use spacestorage_types::{L3Model, StorageModeChoice};
-use std::sync::Arc;
+use spacestorage_types::L3Model;
+use support::lab_session::redis_session;
+use support::wal_reboot::commit_container;
 use tempfile::tempdir;
 
 #[test]
@@ -90,53 +93,58 @@ async fn quickstart_steps_3_to_7_in_process() {
             .unwrap_or_else(|err| panic!("COPY → {err:?}"));
     }
 
-    // §5 Redis MUST + HGET/JSON.GET error (SC-006)
-    let mut s = SessionState::demo(Arc::clone(&lab.node.catalog));
+    // §5 Redis MUST + HGET/JSON.GET error (SC-006) on a committed persistent K/V.
+    commit_container(&lab, "demo", "redis", "kv_store").await;
+    let mut s = redis_session(&lab, "redis");
     assert!(matches!(
-        dispatch(&mut s, "AUTH", &["demo", "demo"]),
+        dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
         RedisReply::Ok
     ));
     assert!(matches!(
-        dispatch(&mut s, "SET", &["k", "v"]),
+        dispatch_async(&mut s, "SET", &["k", "v"]).await,
         RedisReply::Ok
     ));
     assert!(matches!(
-        dispatch(&mut s, "GET", &["k"]),
+        dispatch_async(&mut s, "GET", &["k"]).await,
         RedisReply::Bulk(Some(_))
     ));
     assert!(matches!(
-        dispatch(&mut s, "HGET", &["k", "f"]),
+        dispatch_async(&mut s, "HGET", &["k", "f"]).await,
         RedisReply::Error(_)
     ));
     assert!(matches!(
-        dispatch(&mut s, "JSON.GET", &["k"]),
+        dispatch_async(&mut s, "JSON.GET", &["k"]).await,
         RedisReply::Error(_)
     ));
 
-    // §5b Document Store admin-create + canonical blob
-    {
-        let mut c = lab.node.catalog.write().expect("catalog");
-        c.create(
-            "demo",
-            "docs",
-            L3Model::DocumentStore,
-            false,
-            None,
-            StorageModeChoice::Persistent,
-        )
-        .expect("admin-create Document Store");
-    }
-    s.container = "docs".into();
+    // §5b Document Store committed definition + canonical blob
+    commit_container(&lab, "demo", "docs", "document_store").await;
+    let mut docs = redis_session(&lab, "docs");
     assert!(matches!(
-        dispatch(&mut s, "SET", &["d", r#"{"x":1}"#]),
+        dispatch_async(&mut docs, "AUTH", &["demo", "demo"]).await,
+        RedisReply::Ok
+    ));
+    assert_eq!(docs.container, "docs");
+    assert_eq!(
+        lab.node
+            .catalog
+            .read()
+            .unwrap()
+            .describe("demo", "docs")
+            .unwrap()
+            .model,
+        L3Model::DocumentStore
+    );
+    assert!(matches!(
+        dispatch_async(&mut docs, "SET", &["d", r#"{"x":1}"#]).await,
         RedisReply::Ok
     ));
     assert!(matches!(
-        dispatch(&mut s, "GET", &["d"]),
+        dispatch_async(&mut docs, "GET", &["d"]).await,
         RedisReply::Bulk(Some(_))
     ));
     assert!(matches!(
-        dispatch(&mut s, "JSON.GET", &["d"]),
+        dispatch_async(&mut docs, "JSON.GET", &["d"]).await,
         RedisReply::Error(_)
     ));
 
@@ -183,6 +191,7 @@ async fn quickstart_full_v1_three_node_raft_and_l0() {
     use spacestorage_internode::{RaftPeerHandler, RaftRpcKind};
     use spacestorage_types::StorageModeChoice;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use uuid::Uuid;
@@ -192,13 +201,14 @@ async fn quickstart_full_v1_three_node_raft_and_l0() {
     assert_eq!(a.write_quorum(), "TWO");
 
     // One HC-capable protocol path (Redis is always on; Cassandra available under complete-product).
-    let mut s = SessionState::demo(Arc::clone(&a.node.catalog));
+    commit_container(&a, "demo", "redis", "kv_store").await;
+    let mut s = redis_session(&a, "redis");
     assert!(matches!(
-        dispatch(&mut s, "AUTH", &["demo", "demo"]),
+        dispatch_async(&mut s, "AUTH", &["demo", "demo"]).await,
         RedisReply::Ok
     ));
     assert!(matches!(
-        dispatch(&mut s, "SET", &["full-v1", "ok"]),
+        dispatch_async(&mut s, "SET", &["full-v1", "ok"]).await,
         RedisReply::Ok
     ));
 

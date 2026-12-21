@@ -426,6 +426,68 @@ impl RaftPeerHandler for RegistryRaftHandler {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn handle_app_forward(&self, payload: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        let req: RaftAppRequest =
+            decode_raft_body(payload).map_err(|e| e.to_string())?;
+        let raft = self
+            .registry
+            .get(self.local_id)
+            .ok_or_else(|| "no local raft".to_string())?;
+        let resp = raft
+            .client_write(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        #[derive(serde::Serialize)]
+        struct ForwardOk {
+            index: u64,
+        }
+        serde_json::to_vec(&ForwardOk {
+            index: resp.log_id.index(),
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Decode a forwarded `client_write` reply (`{"index":…}`).
+pub fn decode_forward_write_index(payload: &[u8]) -> Result<u64> {
+    #[derive(serde::Deserialize)]
+    struct ForwardOk {
+        index: u64,
+    }
+    let parsed: ForwardOk =
+        decode_raft_body(payload).map_err(|e| ControlPlaneError::Msg(e.to_string()))?;
+    Ok(parsed.index)
+}
+
+/// `client_write` a cluster app request on a specific registered Raft (in-proc harness).
+pub async fn client_write_registered(
+    registry: &PeerRaftRegistry,
+    leader_id: Uuid,
+    req: RaftAppRequest,
+) -> Result<u64> {
+    let raft = registry
+        .get(leader_id)
+        .ok_or_else(|| ControlPlaneError::Msg(format!("no raft for {leader_id}")))?;
+    let resp = raft
+        .client_write(req)
+        .await
+        .map_err(|e| ControlPlaneError::Msg(format!("client_write: {e}")))?;
+    Ok(resp.log_id.index())
+}
+
+/// Dial the leader internode and forward one cluster-metadata write (`030` Principle VI).
+pub async fn forward_cluster_client_write(
+    leader_addr: &str,
+    join_secret: &[u8],
+    req: &RaftAppRequest,
+) -> Result<u64> {
+    let body =
+        serde_json::to_vec(req).map_err(|e| ControlPlaneError::Msg(e.to_string()))?;
+    let resp = spacestorage_internode::raft_forward_rpc(leader_addr, join_secret, &body)
+        .await
+        .map_err(|e| ControlPlaneError::Msg(e.to_string()))?;
+    decode_forward_write_index(&resp)
 }
 
 fn rpc_unreachable(target: Uuid, detail: impl fmt::Display) -> RPCError<TypeConfig> {

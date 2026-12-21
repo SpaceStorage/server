@@ -362,11 +362,25 @@ impl WebDavHandler {
                     session.s3.query_options = session_options.base_query_options();
                     let quorum = header_of(&head, "x-spacestorage-quorum").map(str::to_string);
                     let timeout = header_of(&head, "x-spacestorage-timeout").map(normalize_timeout);
-                    object_layer::apply_query_headers(
+                    let idempotency =
+                        header_of(&head, "x-spacestorage-idempotency-key").map(str::to_string);
+                    if let Err(message) = object_layer::apply_query_headers(
                         &mut session.s3,
                         quorum.as_deref(),
                         timeout.as_deref(),
-                    );
+                        idempotency.as_deref(),
+                    ) {
+                        let _ = write_plain(
+                            &mut writer,
+                            400,
+                            "Bad Request",
+                            message,
+                            None,
+                            head.method.eq_ignore_ascii_case("HEAD"),
+                        )
+                        .await;
+                        continue;
+                    }
 
                     if expects_continue(&head) {
                         if writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() {
@@ -651,7 +665,10 @@ async fn handle_request<R: AsyncRead + Unpin>(
                 }
                 let mut ps = PutStream::new();
                 stream_body_into(conn, head, session, &container, &mut ps).await?;
-                let staged = ps.finish(&mut session.s3, &container).map_err(s3_to_io)?;
+                let staged = ps
+                    .finish_async(&mut session.s3, &container)
+                    .await
+                    .map_err(s3_to_io)?;
                 let reply = match staged {
                     StagedPut::Buffered(buf) => {
                         let req = WebDavRequest {
@@ -740,7 +757,8 @@ async fn stream_body_into<R: AsyncRead + Unpin>(
                         "short chunked body",
                     ));
                 }
-                ps.write(&mut session.s3, container, &chunk)
+                ps.write_async(&mut session.s3, container, &chunk)
+                    .await
                     .map_err(s3_to_io)?;
                 remaining -= chunk.len();
             }
@@ -764,7 +782,8 @@ async fn stream_body_into<R: AsyncRead + Unpin>(
                     "short request body",
                 ));
             }
-            ps.write(&mut session.s3, container, &chunk)
+            ps.write_async(&mut session.s3, container, &chunk)
+                .await
                 .map_err(s3_to_io)?;
             read += chunk.len() as u64;
         }
@@ -888,33 +907,47 @@ fn format_duration(d: Duration) -> String {
 
 /// Echo the applied quorum/timeout and their source on every response (FR-009;
 /// T047): `X-SpaceStorage-Applied-Quorum`/`-Timeout`/`-Options-Source`.
-fn applied_option_headers(session: &SessionState, method: &str) -> Vec<(String, String)> {
+fn applied_option_headers(
+    session: &SessionState,
+    method: &str,
+    success: bool,
+) -> Vec<(String, String)> {
     let opts = &session.s3.query_options;
-    let (quorum, quorum_source) = if is_write_method(method) {
-        (
-            opts.quorum_write.value().clone(),
-            source_word(&opts.quorum_write),
-        )
+    let quorum_source = if is_write_method(method) {
+        source_word(&opts.quorum_write)
     } else {
-        (
-            opts.quorum_read.value().clone(),
-            source_word(&opts.quorum_read),
-        )
+        source_word(&opts.quorum_read)
     };
-    vec![
-        ("X-SpaceStorage-Applied-Quorum".into(), quorum),
-        (
-            "X-SpaceStorage-Applied-Timeout".into(),
-            format_duration(*opts.timeout.value()),
+    // Commits and quorum-coordinated reads populate `QuorumAck`. Failed
+    // responses stay headerless so a requested level is never mistaken for
+    // counted acks. Without a commit service, successful writes/reads echo the
+    // configured option (FR-009); with commit, only `QuorumAck` is authoritative.
+    let mut headers = session.s3.applied_quorum_headers();
+    if headers.is_empty() && success {
+        if is_write_method(method) && session.s3.commit.is_none() {
+            headers.push((
+                "X-SpaceStorage-Applied-Quorum".into(),
+                opts.quorum_write.value().clone(),
+            ));
+        } else if !is_write_method(method) {
+            headers.push((
+                "X-SpaceStorage-Applied-Quorum".into(),
+                opts.quorum_read.value().clone(),
+            ));
+        }
+    }
+    headers.push((
+        "X-SpaceStorage-Applied-Timeout".into(),
+        format_duration(*opts.timeout.value()),
+    ));
+    headers.push((
+        "X-SpaceStorage-Options-Source".into(),
+        format!(
+            "quorum={quorum_source};timeout={}",
+            source_word(&opts.timeout)
         ),
-        (
-            "X-SpaceStorage-Options-Source".into(),
-            format!(
-                "quorum={quorum_source};timeout={}",
-                source_word(&opts.timeout)
-            ),
-        ),
-    ]
+    ));
+    headers
 }
 
 async fn write_reply<W: AsyncWrite + Unpin>(
@@ -935,7 +968,8 @@ async fn write_reply<W: AsyncWrite + Unpin>(
     for (name, value) in &reply.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    for (name, value) in applied_option_headers(session, method) {
+    let success = reply.status < 400;
+    for (name, value) in applied_option_headers(session, method, success) {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     if !has_length && !bodyless {

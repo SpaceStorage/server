@@ -699,6 +699,25 @@ pub const TIMESERIES_FAMILIES: &[FamilyMeta] = &[
     ),
 ];
 
+/// Unified commit path (`030`). Phase 1 records the first; phase 10 the other two.
+pub const COMMIT_FAMILIES: &[FamilyMeta] = &[
+    fam!(
+        "spacestorage_catalog_put_uncommitted_total",
+        Counter,
+        "Catalog puts refused with commit_requires_async in a production process."
+    ),
+    fam!(
+        "spacestorage_quorum_failures_total",
+        Counter,
+        "Commit and read attempts that failed to reach the requested quorum, by op and level."
+    ),
+    fam!(
+        "spacestorage_commit_duration_seconds",
+        Histogram,
+        "Commit duration from request to the counted acknowledgement, by level and result."
+    ),
+];
+
 /// Billing / quota (`007`, FR-015) — always carry namespace+datatype when known.
 pub const BILLING_FAMILIES: &[FamilyMeta] = &[
     fam!(
@@ -738,6 +757,7 @@ pub fn all_families() -> Vec<&'static FamilyMeta> {
         .chain(DATATYPE_FAMILIES.iter())
         .chain(DURABILITY_FAMILIES.iter())
         .chain(TIMESERIES_FAMILIES.iter())
+        .chain(COMMIT_FAMILIES.iter())
         .chain(BILLING_FAMILIES.iter())
         .collect()
 }
@@ -903,6 +923,55 @@ mod tests {
             .map(|family| family.name)
             .collect();
         for family in TIMESERIES_FAMILIES {
+            assert!(
+                !frozen.contains(&family.name),
+                "{} is not additive: it already belongs to a frozen family",
+                family.name
+            );
+        }
+        let mut all: Vec<&str> = all_families().iter().map(|family| family.name).collect();
+        let total = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), total, "a catalog family name is declared twice");
+    }
+
+    /// `030` T107: the commit path declares exactly three additive families.
+    #[test]
+    fn the_commit_family_is_the_declared_three() {
+        let commit: Vec<(&str, SampleKind)> = COMMIT_FAMILIES
+            .iter()
+            .map(|family| (family.name, family.kind))
+            .collect();
+        assert_eq!(
+            commit,
+            vec![
+                ("spacestorage_catalog_put_uncommitted_total", SampleKind::Counter),
+                ("spacestorage_quorum_failures_total", SampleKind::Counter),
+                ("spacestorage_commit_duration_seconds", SampleKind::Histogram),
+            ]
+        );
+    }
+
+    /// `030` T107: commit families do not collide with frozen names.
+    #[test]
+    fn the_commit_families_are_additive_and_unique() {
+        let frozen: Vec<&str> = SYSTEM_FAMILIES
+            .iter()
+            .chain(QUERY_FAMILIES)
+            .chain(COMM_FAMILIES)
+            .chain(REPLICATION_FAMILIES)
+            .chain(COMPAT_FAMILIES)
+            .chain(MONGODB_FAMILIES)
+            .chain(API_FAMILIES)
+            .chain(JOB_FAMILIES)
+            .chain(DATATYPE_FAMILIES)
+            .chain(DURABILITY_FAMILIES)
+            .chain(TIMESERIES_FAMILIES)
+            .chain(BILLING_FAMILIES)
+            .map(|family| family.name)
+            .collect();
+        for family in COMMIT_FAMILIES {
             assert!(
                 !frozen.contains(&family.name),
                 "{} is not additive: it already belongs to a frozen family",

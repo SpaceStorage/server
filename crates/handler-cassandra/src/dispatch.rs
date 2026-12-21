@@ -6,8 +6,10 @@ use spacestorage_compat::{
     ClassifyOutcome, CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId,
     classify_outcome, record_must_not,
 };
+use spacestorage_commit::CommitService;
 use spacestorage_query::{
-    CancelToken, LogicalRequest, PlannerEngine, QueryOptions, QueryResult, SharedTimeseriesOps,
+    CancelToken, LogicalRequest, PlannerEngine, QueryEngine, QueryOptions, QueryResult,
+    SharedTimeseriesOps,
 };
 use spacestorage_tenancy::NamespaceControl;
 use spacestorage_types::ContainerCatalog;
@@ -50,6 +52,8 @@ pub struct SessionState {
     pub admin_granted: bool,
     /// The level declared by the last `CONSISTENCY` statement.
     pub consistency: Option<crate::timeseries::ConsistencyDeclaration>,
+    /// Neutral commit service for durable row writes (`030`).
+    pub commit: Option<Arc<dyn CommitService>>,
 }
 
 impl SessionState {
@@ -70,7 +74,13 @@ impl SessionState {
             timeseries: None,
             admin_granted: false,
             consistency: None,
+            commit: None,
         }
+    }
+
+    pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 
     /// Attach the node's single time-series engine handle (`021` T180).
@@ -114,6 +124,9 @@ impl SessionState {
         if let Some(t) = &self.tenancy {
             engine = engine.with_tenancy(Arc::clone(t));
         }
+        if let Some(commit) = &self.commit {
+            engine = engine.with_commit(Arc::clone(commit));
+        }
         engine
     }
 
@@ -125,7 +138,7 @@ impl SessionState {
         options
     }
 
-    fn exec(&self, req: LogicalRequest) -> Result<QueryResult, CassandraReply> {
+    fn exec_blocking(&self, req: LogicalRequest) -> Result<QueryResult, CassandraReply> {
         self.engine()
             .execute_blocking(
                 &self.namespace,
@@ -135,18 +148,41 @@ impl SessionState {
                 self.exec_opts(),
                 CancelToken::new(),
             )
-            .map_err(|e| CassandraReply::Error {
-                code: "server_error".into(),
-                message: e.to_string(),
-            })
+            .map_err(exec_error_reply)
     }
 
-    fn ensure_table(&self, table: &str) -> Result<(), CassandraReply> {
+    async fn exec(&self, req: LogicalRequest) -> Result<QueryResult, CassandraReply> {
+        if self.commit.is_some() {
+            self.engine()
+                .execute(
+                    &self.namespace,
+                    "cql",
+                    "cassandra",
+                    req,
+                    self.exec_opts(),
+                    CancelToken::new(),
+                )
+                .await
+                .map_err(exec_error_reply)
+        } else {
+            self.exec_blocking(req)
+        }
+    }
+
+    async fn ensure_table(&self, table: &str) -> Result<(), CassandraReply> {
         self.exec(LogicalRequest::TypeOp {
             container: table.into(),
             op: "ensure_table".into(),
-        })?;
+        })
+        .await?;
         Ok(())
+    }
+}
+
+fn exec_error_reply(e: spacestorage_query::ExecError) -> CassandraReply {
+    CassandraReply::Error {
+        code: "server_error".into(),
+        message: e.to_string(),
     }
 }
 
@@ -240,7 +276,22 @@ pub async fn dispatch_async(
     {
         return create_keyspace_via_control(session, args).await;
     }
-    dispatch(session, verb, args)
+    dispatch_inner(session, verb, args).await
+}
+
+/// Synchronous facade: completes immediately when no commit await is pending.
+pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> CassandraReply {
+    use std::future::Future;
+    let mut future = Box::pin(dispatch_inner(session, verb, args));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(&waker);
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(reply) => reply,
+        std::task::Poll::Pending => CassandraReply::Error {
+            code: "server_error".into(),
+            message: "commit_requires_async".into(),
+        },
+    }
 }
 
 /// Execute one CQL string end to end (`021` T175).
@@ -386,7 +437,7 @@ fn cassandra_data_verb_requires_registry(upper: &str) -> bool {
     )
 }
 
-pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> CassandraReply {
+async fn dispatch_inner(session: &mut SessionState, verb: &str, args: &[&str]) -> CassandraReply {
     let upper = verb.to_ascii_uppercase().replace('-', "_");
     match classify_outcome(session.profile, ProtocolId::Cassandra, &upper) {
         ClassifyOutcome::Must => {}
@@ -443,7 +494,7 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
             } else {
                 args.first().copied().unwrap_or("t")
             };
-            match session.ensure_table(table.trim_matches('"')) {
+            match session.ensure_table(table.trim_matches('"')).await {
                 Ok(()) => CassandraReply::Ok,
                 Err(e) => e,
             }
@@ -454,10 +505,13 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
                 .find(|a| a.to_ascii_uppercase() != "TABLE")
                 .copied()
                 .unwrap_or("t");
-            match session.exec(LogicalRequest::TypeOp {
-                container: table.trim_matches('"').into(),
-                op: "drop".into(),
-            }) {
+            match session
+                .exec(LogicalRequest::TypeOp {
+                    container: table.trim_matches('"').into(),
+                    op: "drop".into(),
+                })
+                .await
+            {
                 Ok(_) => CassandraReply::Ok,
                 Err(e) => e,
             }
@@ -499,6 +553,8 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
             // Re-dispatch prepared CQL through classify_cql path args.
             if let Some((verb, pargs)) = crate::cql::classify_cql(&cql) {
                 let refs: Vec<&str> = pargs.iter().map(String::as_str).collect();
+                // Prepared re-dispatch: stay on the sync poll facade so this
+                // async fn stays non-recursive (Rust `async fn` sizing).
                 return dispatch(session, &verb, &refs);
             }
             CassandraReply::Error {
@@ -509,13 +565,16 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
         "QUERY" => {
             let table = args.first().copied().unwrap_or("t");
             let key = args.get(1).copied().unwrap_or("k");
-            if let Err(e) = session.ensure_table(table) {
+            if let Err(e) = session.ensure_table(table).await {
                 return e;
             }
-            match session.exec(LogicalRequest::Point {
-                container: table.into(),
-                key: key.into(),
-            }) {
+            match session
+                .exec(LogicalRequest::Point {
+                    container: table.into(),
+                    key: key.into(),
+                })
+                .await
+            {
                 Ok(r) => rows_from(r),
                 Err(e) => e,
             }
@@ -537,14 +596,17 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
                     message: e.to_string(),
                 };
             }
-            if let Err(e) = session.ensure_table(table) {
+            if let Err(e) = session.ensure_table(table).await {
                 return e;
             }
-            match session.exec(LogicalRequest::Object {
-                container: table.into(),
-                key: key.into(),
-                bytes: val.as_bytes().to_vec(),
-            }) {
+            match session
+                .exec(LogicalRequest::Object {
+                    container: table.into(),
+                    key: key.into(),
+                    bytes: val.as_bytes().to_vec(),
+                })
+                .await
+            {
                 Ok(_) => CassandraReply::Ok,
                 Err(e) => e,
             }
@@ -552,7 +614,7 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
         "SELECT" => {
             let table = args.first().copied().unwrap_or("t");
             let key = args.get(1).copied();
-            if let Err(e) = session.ensure_table(table) {
+            if let Err(e) = session.ensure_table(table).await {
                 return e;
             }
             let req = if let Some(k) = key {
@@ -566,7 +628,7 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
                     filter: None,
                 }
             };
-            match session.exec(req) {
+            match session.exec(req).await {
                 Ok(r) => rows_from(r),
                 Err(e) => e,
             }
@@ -575,14 +637,17 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
             let table = args.first().copied().unwrap_or("t");
             let key = args.get(1).copied().unwrap_or("k");
             let val = args.get(2).copied().unwrap_or("");
-            if let Err(e) = session.ensure_table(table) {
+            if let Err(e) = session.ensure_table(table).await {
                 return e;
             }
-            match session.exec(LogicalRequest::Object {
-                container: table.into(),
-                key: key.into(),
-                bytes: val.as_bytes().to_vec(),
-            }) {
+            match session
+                .exec(LogicalRequest::Object {
+                    container: table.into(),
+                    key: key.into(),
+                    bytes: val.as_bytes().to_vec(),
+                })
+                .await
+            {
                 Ok(_) => CassandraReply::Ok,
                 Err(e) => e,
             }
@@ -590,14 +655,17 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> Cassan
         "DELETE" => {
             let table = args.first().copied().unwrap_or("t");
             let key = args.get(1).copied().unwrap_or("k");
-            if let Err(e) = session.ensure_table(table) {
+            if let Err(e) = session.ensure_table(table).await {
                 return e;
             }
-            match session.exec(LogicalRequest::Mutate {
-                container: table.into(),
-                op: "delete".into(),
-                sql: key.into(),
-            }) {
+            match session
+                .exec(LogicalRequest::Mutate {
+                    container: table.into(),
+                    op: "delete".into(),
+                    sql: key.into(),
+                })
+                .await
+            {
                 Ok(_) => CassandraReply::Ok,
                 Err(e) => e,
             }
@@ -752,6 +820,7 @@ mod tests {
             timeseries: None,
             admin_granted: false,
             consistency: None,
+            commit: None,
         };
         match dispatch(&mut s, "USE", &["other"]) {
             CassandraReply::Error { message, .. } => {
@@ -816,6 +885,7 @@ mod tests {
             timeseries: None,
             admin_granted: false,
             consistency: None,
+            commit: None,
         };
         match dispatch(&mut s, "SELECT", &["t"]) {
             CassandraReply::Error { message, .. } => {
@@ -856,6 +926,7 @@ mod tests {
             timeseries: None,
             admin_granted: false,
             consistency: None,
+            commit: None,
         };
         s.try_registry_accept_presented_keyspace("missing");
         assert!(!s.registry_accepted);
@@ -894,6 +965,7 @@ mod tests {
             timeseries: None,
             admin_granted: false,
             consistency: None,
+            commit: None,
         };
         assert!(matches!(
             dispatch(&mut s, "USE", &["demo"]),

@@ -52,6 +52,8 @@ pub struct ReplicaAck {
     pub placement_generation: Option<u64>,
     pub container_id: Option<Uuid>,
     pub key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency: Option<spacestorage_types::IdempotencyToken>,
 }
 
 impl ReplicaAck {
@@ -72,11 +74,15 @@ impl ReplicaAck {
             placement_generation: None,
             container_id: None,
             key: None,
+            idempotency: None,
         }
     }
 
     pub fn is_conflict(&self) -> bool {
-        self.outcome == "conflict" || self.error.as_deref() == Some("op_id_conflict")
+        self.outcome == "conflict"
+            || self.error.as_deref() == Some("op_id_conflict")
+            || self.error.as_deref() == Some("expected_version_mismatch")
+            || (!self.ok && matches!(self.outcome.as_str(), "conflict" | "rejected"))
     }
 }
 
@@ -121,6 +127,7 @@ pub struct ReadReport {
     /// Winner record resent to stale replicas. `None` when every reply missed.
     pub winner_op_id: Option<Uuid>,
     pub winner_hlc: Option<HlcStamp>,
+    pub winner_token: Option<spacestorage_types::IdempotencyToken>,
     /// Put/Delete frame for the quorum winner (same payload used for repair dials).
     pub winner_frame: Option<ReplicationFrame>,
 }
@@ -280,9 +287,15 @@ where
 {
     let eligible = owned_eligible(replicas, source_domain);
     let live = eligible.len() as u32;
-    let required = level.required_acks(live);
     let durable_live = eligible.iter().filter(|r| r.durable_eligible).count() as u32;
     let memory = is_memory_frame(frame);
+    let conditional = frame_has_expected_compare(frame);
+    // A compare must be unanimous on every durable pin (`030` FR-009).
+    let required = if conditional && !memory {
+        durable_live
+    } else {
+        level.required_acks(live)
+    };
     if required == 0 || live < required || (!memory && durable_live < required) {
         return Err(QuorumError::Unsatisfiable {
             required,
@@ -371,6 +384,15 @@ fn is_memory_frame(frame: &ReplicationFrame) -> bool {
     )
 }
 
+/// Conditional writes compare on every replica; stop early only after the full pin.
+fn frame_has_expected_compare(frame: &ReplicationFrame) -> bool {
+    matches!(
+        frame,
+        ReplicationFrame::Put { expected: Some(_), .. }
+            | ReplicationFrame::Delete { expected: Some(_), .. }
+    )
+}
+
 async fn attempt_write<L, LF, D, DF>(
     timeout: Duration,
     frame: &ReplicationFrame,
@@ -387,24 +409,39 @@ where
     DF: Future<Output = Result<ReplicaAck, String>>,
 {
     let mut ordered = eligible.to_vec();
-    ordered.sort_by(|a, b| b.local.cmp(&a.local).then(a.node_id.cmp(&b.node_id)));
+    let conditional = frame_has_expected_compare(frame);
+    // Compare-and-swap dials every remote pin before the coordinator's local
+    // replica so two coordinators cannot each win only at home (`030` T104).
+    if conditional {
+        ordered.sort_by(|a, b| a.local.cmp(&b.local).then(a.node_id.cmp(&b.node_id)));
+    } else {
+        ordered.sort_by(|a, b| b.local.cmp(&a.local).then(a.node_id.cmp(&b.node_id)));
+    }
     let mut durable = 0u32;
     let mut non_durable = 0u32;
     let mut misses: Vec<String> = Vec::new();
     let mut applied: Option<VersionedValue> = None;
     for target in ordered {
-        // Quorum is already met; do not keep dialing. The level is unchanged.
+        // Quorum is already met; do not keep dialing unless a compare must reach
+        // every pin (`030` FR-009 two-coordinator LWT race).
         let met = if memory {
             durable.saturating_add(non_durable) >= required
         } else {
             durable >= required
         };
-        if met && !target.local {
+        if met && !target.local && !conditional {
             break;
         }
         let ack = contact(timeout, frame, &target, local_apply, dial).await?;
         if ack.is_conflict() {
             return Ok(Attempt::Conflict);
+        }
+        if conditional && ack.ok {
+            let want = frame.record().map(|record| record.op_id());
+            let applied_this_op = ack.outcome == "applied" && ack.op_id == want;
+            if !applied_this_op {
+                return Ok(Attempt::Conflict);
+            }
         }
         if memory {
             // Memory acknowledgements never satisfy a durable count; every ok
@@ -453,6 +490,7 @@ fn ack_version(ack: &ReplicaAck) -> Option<VersionedValue> {
         storage_mode: ack.storage_mode?,
         domain: ack.domain.clone()?,
         placement_generation: ack.placement_generation?,
+        idempotency: ack.idempotency,
     })
 }
 
@@ -496,6 +534,7 @@ where
             placement_generation: None,
             container_id: None,
             key: None,
+            idempotency: None,
         }),
         Err(_) => Ok(ReplicaAck {
             ok: false,
@@ -513,6 +552,7 @@ where
             placement_generation: None,
             container_id: None,
             key: None,
+            idempotency: None,
         }),
     }
 }
@@ -679,6 +719,7 @@ where
             repairs: 0,
             winner_op_id: None,
             winner_hlc: None,
+            winner_token: None,
             winner_frame: None,
         });
     };
@@ -692,6 +733,7 @@ where
             repairs: 0,
             winner_op_id: None,
             winner_hlc: None,
+            winner_token: None,
             winner_frame: None,
         });
     }
@@ -733,6 +775,7 @@ where
         repairs,
         winner_op_id: win.op_id,
         winner_hlc: win.hlc.clone(),
+        winner_token: win.idempotency,
         winner_frame: repair_frame,
     })
 }
@@ -754,7 +797,7 @@ fn winner_frame(ack: &ReplicaAck) -> Option<ReplicationFrame> {
             storage_mode,
             domain,
             placement_generation,
-            idempotency: None,
+            idempotency: ack.idempotency,
             expected: None,
         })
     } else {
@@ -767,7 +810,7 @@ fn winner_frame(ack: &ReplicaAck) -> Option<ReplicationFrame> {
             storage_mode,
             domain,
             placement_generation,
-            idempotency: None,
+            idempotency: ack.idempotency,
             expected: None,
         })
     }
@@ -943,6 +986,7 @@ mod tests {
                 ack_from(v, "stale", durable)
             }
             ApplyOutcome::RejectedConflict => ReplicaAck::conflict(node),
+            ApplyOutcome::IdempotencyConflict => ReplicaAck::conflict("idempotency_conflict"),
         }
     }
 
@@ -963,6 +1007,7 @@ mod tests {
             placement_generation: Some(v.placement_generation),
             container_id: Some(v.container_id),
             key: Some(v.key.clone()),
+            idempotency: v.idempotency,
         }
     }
 
@@ -995,6 +1040,7 @@ mod tests {
                 placement_generation: Some(*placement_generation),
                 container_id: Some(*container_id),
                 key: Some(key.clone()),
+                idempotency: None,
             },
             Some(v) => {
                 let mut ack = ack_from(v, "read", true);
@@ -1064,6 +1110,7 @@ mod tests {
                     placement_generation: Some(3),
                     container_id: Some(Uuid::from_u128(9)),
                     key: Some(b"k".to_vec()),
+                    idempotency: None,
                 })
             },
             move |_target, frame| {
@@ -1342,6 +1389,7 @@ mod tests {
                     placement_generation: Some(3),
                     container_id: Some(Uuid::from_u128(9)),
                     key: Some(b"k".to_vec()),
+                    idempotency: None,
                 })
             },
             move |_t, _f| {

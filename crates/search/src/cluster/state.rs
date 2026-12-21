@@ -375,7 +375,8 @@ impl IndexEngine {
             for (key, value) in &persistent {
                 let row = format!("{PERSISTENT_PREFIX}{key}");
                 if value.is_null() {
-                    catalog.delete_row(container, &row).map_err(map_type_error)?;
+                    crate::catalog_projection::delete_row(&mut catalog, container, &row)
+                        .map_err(map_type_error)?;
                 } else {
                     let bytes = serde_json::to_vec(value).map_err(|error| {
                         SearchError::CorruptSegment {
@@ -383,8 +384,7 @@ impl IndexEngine {
                             detail: error.to_string(),
                         }
                     })?;
-                    catalog
-                        .put(container, &row, bytes)
+                    crate::catalog_projection::put_row(&mut catalog, container, &row, bytes)
                         .map_err(map_type_error)?;
                 }
             }

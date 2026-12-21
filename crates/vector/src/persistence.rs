@@ -273,9 +273,19 @@ impl VectorWal {
     pub fn sync(&self) -> Result<u64, VectorError> {
         let bytes = std::mem::take(&mut *self.pending.lock());
         if !bytes.is_empty() {
-            let mut file = self.file.lock();
-            file.write_all(&bytes).map_err(io_err)?;
-            file.sync_data().map_err(io_err)?;
+            let written = (|| {
+                let mut file = self.file.lock();
+                file.write_all(&bytes).map_err(io_err)?;
+                file.sync_data().map_err(io_err)?;
+                Ok::<(), VectorError>(())
+            })();
+            if let Err(error) = written {
+                let mut pending = self.pending.lock();
+                let mut restored = bytes;
+                restored.append(&mut pending);
+                *pending = restored;
+                return Err(error);
+            }
         }
         let durable = self.next_lsn.load(Ordering::SeqCst).saturating_sub(1);
         self.durable_lsn.store(durable, Ordering::SeqCst);

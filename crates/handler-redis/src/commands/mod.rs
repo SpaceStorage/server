@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use spacestorage_commit::{CommitRequest, CommitService, ExpectedVersion, Mutation};
+use spacestorage_commit::{
+    CommitError, CommitRequest, CommitService, ExpectedVersion, KeyLeaseTerm, Mutation,
+};
 use spacestorage_compat::{
     ClassifyOutcome, DialectProfile, LimitServices, PrincipalHold, ProtocolId, classify_outcome,
 };
@@ -170,6 +172,12 @@ pub struct SessionState {
     /// Per-command expected-version compare set by the dispatcher for `SET NX`/
     /// `XX` and consumed by `store_entry`'s commit request.
     pub expected_version: Mutex<Option<ExpectedVersion>>,
+    /// Session-local idempotency token from the `IDEMPOTENCY` command (`030` T103).
+    pub idempotency_token: Mutex<Option<spacestorage_types::IdempotencyToken>>,
+    /// Applied only after a successful commit on this connection (`030` T106).
+    pub last_commit_report: Mutex<Option<String>>,
+    /// Cluster membership id for key-lease presentation on mutable writes.
+    pub key_lease_holder: Arc<std::sync::RwLock<Option<ContainerId>>>,
 }
 
 impl SessionState {
@@ -203,6 +211,26 @@ impl SessionState {
             vector: None,
             commit: None,
             expected_version: Mutex::new(None),
+            idempotency_token: Mutex::new(None),
+            last_commit_report: Mutex::new(None),
+            key_lease_holder: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    fn leadership_for_entry(&self, blob: &[u8]) -> Option<KeyLeaseTerm> {
+        let needs = blob
+            .first()
+            .is_some_and(|kind| (3..=7).contains(kind));
+        if !needs {
+            return None;
+        }
+        let holder = self.key_lease_holder.read().ok()?.as_ref().copied()?;
+        Some(KeyLeaseTerm { holder, term: 1 })
+    }
+
+    fn record_commit_report(&self, committed: &spacestorage_commit::Committed) {
+        if let Ok(mut slot) = self.last_commit_report.lock() {
+            *slot = Some(spacestorage_commit::format_surface_report(committed));
         }
     }
 
@@ -258,6 +286,9 @@ impl SessionState {
                 }
                 Ok(id)
             }
+            Err(TypeError::NotFound) if self.commit.is_some() => Err(RedisReply::Error(
+                "ERR container_not_committed".into(),
+            )),
             Err(TypeError::NotFound) if auto_create_kv => {
                 // Auto-create through the shared engine (`002` FR-035): the
                 // `ensure_kv` TypeOp maps to the L3 `KvStore` model.
@@ -374,8 +405,21 @@ impl SessionState {
     ) -> Result<(), RedisReply> {
         let key = String::from_utf8_lossy(&entry.key).into_owned();
         let mut stored = entry.clone();
+        let idempotency = self
+            .idempotency_token
+            .lock()
+            .expect("idempotency token")
+            .clone();
         if let Some(prev) = self.load_entry(id, &key).await? {
-            stored.version = prev.version.wrapping_add(1);
+            let same_idempotent_body = idempotency.is_some()
+                && prev.key == stored.key
+                && prev.payload == stored.payload
+                && prev.expire_at == stored.expire_at;
+            stored.version = if same_idempotent_body {
+                prev.version
+            } else {
+                prev.version.wrapping_add(1)
+            };
         }
         let blob = lower::encode_entry(&stored);
         if let Some(commit) = &self.commit {
@@ -384,20 +428,30 @@ impl SessionState {
                 .lock()
                 .expect("expected version")
                 .clone();
+            let conditional = expected.is_some();
             let request = CommitRequest {
                 namespace: self.namespace.clone(),
                 container: self.container.clone(),
                 key: stored.key.to_vec(),
                 mutation: Mutation::Put(blob.clone()),
                 level: None,
-                idempotency: None,
+                idempotency,
                 expected,
-                leadership: None,
+                leadership: self.leadership_for_entry(&blob),
             };
-            commit
+            let committed = commit
                 .commit(request)
                 .await
-                .map_err(|e| RedisReply::Error(format!("ERR {e}")))?;
+                .map_err(|e| match e {
+                    CommitError::ExpectedVersionMismatch { .. } if conditional => {
+                        RedisReply::Bulk(None)
+                    }
+                    other => RedisReply::Error(format!("ERR {other}")),
+                })?;
+            self.record_commit_report(&committed);
+            spacestorage_commit::failpoint::block_at_site(
+                spacestorage_commit::failpoint::site::AFTER_DURABLE_COMMIT_BEFORE_CLIENT_REPLY,
+            );
             {
                 let mut cat = self
                     .catalog
@@ -424,20 +478,26 @@ impl SessionState {
         key: &str,
     ) -> Result<bool, RedisReply> {
         if let Some(commit) = &self.commit {
+            let idempotency = self
+                .idempotency_token
+                .lock()
+                .expect("idempotency token")
+                .clone();
             let request = CommitRequest {
                 namespace: self.namespace.clone(),
                 container: self.container.clone(),
                 key: key.as_bytes().to_vec(),
                 mutation: Mutation::Delete,
                 level: None,
-                idempotency: None,
+                idempotency,
                 expected: None,
                 leadership: None,
             };
-            commit
+            let committed = commit
                 .commit(request)
                 .await
                 .map_err(|e| RedisReply::Error(format!("ERR {e}")))?;
+            self.record_commit_report(&committed);
             {
                 let mut cat = self
                     .catalog
@@ -517,6 +577,36 @@ pub async fn dispatch_async(
 
 async fn dispatch_inner(session: &mut SessionState, cmd: &str, args: &[&str]) -> RedisReply {
     let upper = cmd.to_ascii_uppercase();
+
+    if upper == "IDEMPOTENCY" {
+        if args.len() != 1 {
+            return RedisReply::Error(
+                "ERR wrong number of arguments for 'idempotency' command".into(),
+            );
+        }
+        match spacestorage_types::IdempotencyToken::parse_hex(args[0]) {
+            Ok(token) => {
+                *session
+                    .idempotency_token
+                    .lock()
+                    .expect("idempotency token") = Some(token);
+                return RedisReply::Ok;
+            }
+            Err(_) => return RedisReply::Error("ERR idempotency_token".into()),
+        }
+    }
+
+    if upper == "COMMITACK" {
+        let report = session
+            .last_commit_report
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        return match report {
+            Some(text) => RedisReply::Bulk(Some(text.into_bytes())),
+            None => RedisReply::Bulk(None),
+        };
+    }
 
     // `017` US3: queue-time interception runs before classification so that a
     // queuing-time error (unknown command, arity, blocking/subscribe verb) is

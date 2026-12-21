@@ -132,13 +132,13 @@ async fn topology_and_txn() {
     assert_eq!(catalog_snapshot(&lab), before);
 }
 
-/// MDB-NO-002 / FR-MDB-006/093: a bare `lsid` and driver metadata are ignored;
-/// the transaction fields still refuse by name.
+/// MDB-NO-002 / FR-MDB-006/093: driver metadata is ignored; `lsid` and
+/// transaction fields refuse by name (`030` protocol-mapping).
 #[tokio::test]
 async fn request_fields() {
     let (lab, mut conn) = authenticated_lab().await;
+    let before = catalog_snapshot(&lab);
 
-    // A bare `lsid` is a no-op: the insert runs.
     let with_lsid = conn
         .command_with_sequences(
             "demo",
@@ -146,9 +146,9 @@ async fn request_fields() {
             vec![("documents".to_string(), vec![doc! { "_id": 1i32 }])],
         )
         .await;
-    ok(&with_lsid);
-    let found = conn.find_all("demo", "fields").await;
-    assert_eq!(first_batch(&found).len(), 1);
+    assert_eq!(with_lsid.get_f64("ok").unwrap_or(0.0), 0.0, "{with_lsid:?}");
+    assert_eq!(errmsg(&with_lsid), "not_supported:lsid");
+    assert_eq!(catalog_snapshot(&lab), before);
 
     // Ignored driver metadata does not suppress the command.
     for metadata in [
@@ -213,7 +213,7 @@ async fn request_fields() {
             vec![("documents".to_string(), vec![doc! { "_id": 4i32 }])],
         )
         .await;
-    refused(&mixed, "txnNumber");
+    refused(&mixed, "lsid");
 
     let after = conn
         .command(

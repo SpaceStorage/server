@@ -271,7 +271,60 @@ pub fn active_locks(session: &mut SessionState) -> Vec<LockRecord> {
     out
 }
 
+async fn active_locks_async(session: &mut SessionState) -> Vec<LockRecord> {
+    let container = session.protocol.locks_container.clone();
+    let keys = match object_layer::list_keys_async(&session.s3, &container, "").await {
+        Ok(k) => k,
+        Err(_) => return Vec::new(),
+    };
+    let now = now_unix();
+    let mut out = Vec::new();
+    for token in keys {
+        let Some((_, body)) =
+            object_layer::read_stored_object_async(&mut session.s3, &container, &token).await
+        else {
+            continue;
+        };
+        match LockRecord::decode(&body) {
+            Some(rec) if rec.is_expired(now) => {
+                let _ = object_layer::s3_dispatch_async(
+                    &mut session.s3,
+                    "DELETEOBJECT",
+                    &[container.as_str(), token.as_str()],
+                )
+                .await;
+            }
+            Some(rec) => out.push(rec),
+            None => {}
+        }
+    }
+    out
+}
+
+async fn store_lock_async(session: &mut SessionState, rec: &LockRecord) -> Result<(), WebDavReply> {
+    let container = session.protocol.locks_container.clone();
+    let reply = object_layer::put_object_with_meta_async(
+        &mut session.s3,
+        &container,
+        &rec.token,
+        rec.encode().into_bytes(),
+        ObjectMeta::default(),
+    )
+    .await;
+    match reply {
+        S3Reply::Ok | S3Reply::OkHeaders(_) | S3Reply::NoContent => Ok(()),
+        other => Err(store_failed(other)),
+    }
+}
+
 fn store_lock(session: &mut SessionState, rec: &LockRecord) -> Result<(), WebDavReply> {
+    if session.s3.commit.is_some() {
+        return Err(WebDavReply::text(
+            500,
+            "internal_error",
+            "LOCK requires async dispatch when commit path is wired",
+        ));
+    }
     let container = session.protocol.locks_container.clone();
     let reply = object_layer::put_object_with_meta(
         &mut session.s3,
@@ -293,6 +346,16 @@ fn remove_lock(session: &mut SessionState, token: &str) {
         "DELETEOBJECT",
         &[container.as_str(), token],
     );
+}
+
+async fn remove_lock_async(session: &mut SessionState, token: &str) {
+    let container = session.protocol.locks_container.clone();
+    let _ = object_layer::s3_dispatch_async(
+        &mut session.s3,
+        "DELETEOBJECT",
+        &[container.as_str(), token],
+    )
+    .await;
 }
 
 // --- href / discovery -------------------------------------------------------
@@ -335,7 +398,40 @@ fn lock_discovery_body(inner: &str) -> String {
 }
 
 /// `LOCK`: create or refresh an exclusive/shared write lock (FR-040).
+pub async fn lock_async(
+    session: &mut SessionState,
+    req: &WebDavRequest<'_>,
+    route: &Route,
+) -> WebDavReply {
+    lock_inner(session, req, route, true).await
+}
+
 pub fn lock(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> WebDavReply {
+    if session.s3.commit.is_some() {
+        return WebDavReply::text(
+            500,
+            "internal_error",
+            "LOCK requires async dispatch when commit path is wired",
+        );
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return tokio::task::block_in_place(|| {
+            handle.block_on(lock_inner(session, req, route, false))
+        });
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("webdav lock runtime");
+    rt.block_on(lock_inner(session, req, route, false))
+}
+
+async fn lock_inner(
+    session: &mut SessionState,
+    req: &WebDavRequest<'_>,
+    route: &Route,
+    async_writes: bool,
+) -> WebDavReply {
     if route.is_root() {
         return WebDavReply::text(405, "method_not_allowed", "LOCK / is not supported");
     }
@@ -350,7 +446,11 @@ pub fn lock(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> W
     let principal = session.principal.clone().unwrap_or_default();
     let now = now_unix();
 
-    let locks = active_locks(session);
+    let locks = if async_writes {
+        active_locks_async(session).await
+    } else {
+        active_locks(session)
+    };
 
     // Refresh: no body, `If:` carries an existing token.
     if body.is_empty() {
@@ -372,7 +472,11 @@ pub fn lock(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> W
         let mut refreshed = existing.clone();
         refreshed.expires_at = now + timeout;
         refreshed.timeout_seconds = timeout;
-        if let Err(e) = store_lock(session, &refreshed) {
+        if async_writes {
+            if let Err(e) = store_lock_async(session, &refreshed).await {
+                return e;
+            }
+        } else if let Err(e) = store_lock(session, &refreshed) {
             return e;
         }
         let inner = xml::active_lock_xml(
@@ -410,16 +514,32 @@ pub fn lock(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> W
     // while a LOCK to an already-mapped resource is `200 OK` (T082).
     let mut created_empty = false;
     if let Some(key) = route.key.clone() {
-        let exists =
-            object_layer::object_key_exists(&session.s3, &container, &key).unwrap_or(false);
+        let exists = if async_writes {
+            object_layer::object_key_exists_async(&mut session.s3, &container, &key)
+                .await
+                .unwrap_or(false)
+        } else {
+            object_layer::object_key_exists(&mut session.s3, &container, &key).unwrap_or(false)
+        };
         if !exists {
-            let reply = object_layer::put_object_with_meta(
-                &mut session.s3,
-                &container,
-                &key,
-                Vec::new(),
-                ObjectMeta::default(),
-            );
+            let reply = if async_writes {
+                object_layer::put_object_with_meta_async(
+                    &mut session.s3,
+                    &container,
+                    &key,
+                    Vec::new(),
+                    ObjectMeta::default(),
+                )
+                .await
+            } else {
+                object_layer::put_object_with_meta(
+                    &mut session.s3,
+                    &container,
+                    &key,
+                    Vec::new(),
+                    ObjectMeta::default(),
+                )
+            };
             created_empty = matches!(
                 reply,
                 S3Reply::Ok | S3Reply::OkHeaders(_) | S3Reply::NoContent
@@ -446,7 +566,11 @@ pub fn lock(session: &mut SessionState, req: &WebDavRequest, route: &Route) -> W
         expires_at: now + timeout,
         principal,
     };
-    if let Err(e) = store_lock(session, &rec) {
+    if async_writes {
+        if let Err(e) = store_lock_async(session, &rec).await {
+            return e;
+        }
+    } else if let Err(e) = store_lock(session, &rec) {
         return e;
     }
     let inner = xml::active_lock_xml(
@@ -487,6 +611,32 @@ pub fn unlock(session: &mut SessionState, req: &WebDavRequest, route: &Route) ->
     WebDavReply::empty(204)
 }
 
+pub async fn unlock_async(
+    session: &mut SessionState,
+    req: &WebDavRequest<'_>,
+    route: &Route,
+) -> WebDavReply {
+    if route.is_root() {
+        return WebDavReply::text(405, "method_not_allowed", "UNLOCK / is not supported");
+    }
+    let Some(href) = route_href(route) else {
+        return WebDavReply::text(400, "invalid_path", "bad unlock target");
+    };
+    let Some(raw) = req.header("lock-token") else {
+        return WebDavReply::text(400, "invalid_request", "missing Lock-Token header");
+    };
+    let token = parse_lock_token_header(raw);
+    let locks = active_locks_async(session).await;
+    let found = locks
+        .iter()
+        .any(|l| l.token == token && (l.applies_to(&href) || l.resource_href == href));
+    if !found {
+        return WebDavReply::text(409, "conflict", "no matching lock");
+    }
+    remove_lock_async(session, &token).await;
+    WebDavReply::empty(204)
+}
+
 /// Guard a write (`PUT`/`DELETE`/`PROPPATCH`/`COPY`/`MOVE`): a locked target
 /// written without the matching `If:` token → `423` + `<D:lock-token-submitted/>`
 /// and the resource unchanged (FR-041).
@@ -510,6 +660,36 @@ pub fn guard_write_href(
     let if_header = req.header("if");
     let now = now_unix();
     let locks = active_locks(session);
+    let blocking = locks
+        .iter()
+        .filter(|l| !l.is_expired(now) && l.applies_to(href))
+        .find(|l| !if_submits_token(if_header, &l.token));
+    blocking.map(|_| {
+        WebDavReply::bytes(
+            423,
+            "application/xml; charset=utf-8",
+            xml::lock_token_submitted_error().into_bytes(),
+        )
+    })
+}
+
+pub async fn guard_write_async(
+    session: &mut SessionState,
+    req: &WebDavRequest<'_>,
+    route: &Route,
+) -> Option<WebDavReply> {
+    let href = route_href(route)?;
+    guard_write_href_async(session, req, &href).await
+}
+
+pub async fn guard_write_href_async(
+    session: &mut SessionState,
+    req: &WebDavRequest<'_>,
+    href: &str,
+) -> Option<WebDavReply> {
+    let if_header = req.header("if");
+    let now = now_unix();
+    let locks = active_locks_async(session).await;
     let blocking = locks
         .iter()
         .filter(|l| !l.is_expired(now) && l.applies_to(href))

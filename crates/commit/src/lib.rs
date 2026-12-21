@@ -12,6 +12,7 @@
 //! [`PinnedReplica`] at the boundary, which is why a handler links this crate
 //! and not the internode transport.
 
+pub mod failpoint;
 pub mod view;
 
 pub use view::{LevelOutcome, PinnedReplica, ReplicaView};
@@ -201,6 +202,36 @@ pub fn level_label(level: QuorumLevel) -> String {
     }
 }
 
+/// Wire label for [`Interim`] on reporting surfaces (`030` T106).
+pub fn interim_label(interim: Interim) -> &'static str {
+    match interim {
+        Interim::None => "none",
+        Interim::LwwInterim => "lww_interim",
+    }
+}
+
+/// Renders counted acks plus durability markers for protocol surfaces (`030` FR-015).
+pub fn format_surface_report(committed: &Committed) -> String {
+    let level = level_label(committed.applied_level);
+    let interim = interim_label(committed.interim);
+    let crash = if committed.crash_durable {
+        "true"
+    } else {
+        "false"
+    };
+    if committed.non_durable_acks == 0 {
+        format!(
+            "{level};durable_acks={};required={};crash_durable={crash};interim={interim}",
+            committed.durable_acks, committed.required
+        )
+    } else {
+        format!(
+            "{level};durable_acks={};non_durable_acks={};required={};crash_durable={crash};interim={interim}",
+            committed.durable_acks, committed.non_durable_acks, committed.required
+        )
+    }
+}
+
 impl std::fmt::Display for CommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -277,6 +308,16 @@ pub trait CommitService: Send + Sync {
 
     /// Commit a container drop.
     async fn drop_container(&self, namespace: &str, container: &str) -> Result<(), CommitError>;
+
+    /// Every non-tombstone row visible at quorum for rename/repair inventory (`030` T137).
+    async fn inventory_rows(
+        &self,
+        namespace: &str,
+        container: &str,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommitError> {
+        let _ = (namespace, container);
+        Err(CommitError::ContainerNotCommitted)
+    }
 }
 
 #[cfg(test)]

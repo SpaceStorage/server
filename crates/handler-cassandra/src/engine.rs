@@ -14,21 +14,27 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use spacestorage_commit::{CommitService, QuorumLevel, ReadRequest};
 use spacestorage_storage::{DriveWal, SyncMode, WalMetrics};
-use spacestorage_types::{CqlType, CqlValue};
+use spacestorage_types::{
+    container_id_for, CqlType, CqlValue, ContainerCatalog, ContainerDefinitionRecord,
+    ExpectedVersion,
+};
 use uuid::Uuid;
 
 use crate::ast::{Expr, SelectItem, Statement, TableRef};
+use crate::committed_schema::reconcile_committed_containers;
 use crate::cluster::HintStore;
 use crate::error::{CassandraError, Result};
 use crate::exec::{
-    self, ColumnSpec, ExecResult, Executor, Params, RowSet, SchemaChange, SelectOptions, TableAccess,
-    WriteOutcome,
+    self, ColumnSpec, ExecResult, Executor, LwtCompare, Params, RowSet, SchemaChange, SelectOptions,
+    TableAccess, WriteOutcome,
 };
 use crate::keys::{RingNode, TokenRing};
 use crate::schema::{ColumnKind, Schema, Table};
 use crate::store::{
-    now_ms, open_commit_log, replay_commit_log, CellKey, Mutation, Partition, StoreConfig, TableStore,
+    map_commit_error, now_ms, open_commit_log, replay_commit_log, CellKey, Mutation, Partition,
+    RowDurability, StoreConfig, TableStore,
 };
 
 /// Static node identity. This is what `system.local` reports.
@@ -123,6 +129,8 @@ pub struct EngineSession {
     pub keyspace: String,
     pub user: Option<String>,
     pub consistency: Consistency,
+    /// Per-statement idempotency token from the native `custom_payload` (`030` T102).
+    pub write_idempotency: Option<spacestorage_types::IdempotencyToken>,
 }
 
 impl EngineSession {
@@ -131,6 +139,7 @@ impl EngineSession {
             keyspace: keyspace.into(),
             user: None,
             consistency: Consistency::One,
+            write_idempotency: None,
         }
     }
 }
@@ -153,6 +162,18 @@ pub enum Consistency {
 }
 
 impl Consistency {
+    pub fn to_quorum_level(self) -> QuorumLevel {
+        match self {
+            Self::Any | Self::One => QuorumLevel::One,
+            Self::Two => QuorumLevel::Two,
+            Self::Three => QuorumLevel::Acks(3),
+            Self::Quorum | Self::LocalQuorum | Self::EachQuorum | Self::Serial
+            | Self::LocalSerial => QuorumLevel::Quorum,
+            Self::All => QuorumLevel::All,
+            Self::LocalOne => QuorumLevel::LocalOne,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim().to_ascii_uppercase().replace('_', "").as_str() {
             "ANY" => Self::Any,
@@ -226,8 +247,8 @@ pub struct CassandraEngine {
     prepared: RwLock<HashMap<Vec<u8>, Arc<Prepared>>>,
     peers: RwLock<Vec<Weak<CassandraEngine>>>,
     last_timestamp: AtomicI64,
-    /// Serialises LWT (read-modify-write) and schema changes.
-    write_gate: tokio::sync::Mutex<()>,
+    /// Serialises auth and DDL only; LWT compares ride `ExpectedVersion` on commit.
+    schema_change_gate: tokio::sync::Mutex<()>,
     /// Writes owed to replicas that were down when the coordinator ran.
     pub(crate) hints: HintStore,
     /// Weak self-handle, so the synchronous read path can schedule read repair.
@@ -239,6 +260,10 @@ pub struct CassandraEngine {
     pub traces: crate::trace::TraceStore,
     /// Broadcast bus for `EVENT` notifications.
     events: tokio::sync::broadcast::Sender<crate::events::ServerEvent>,
+    /// Product namespace for neutral commits (`demo` in harnesses).
+    product_namespace: String,
+    /// Neutral commit service; user rows acknowledge through this when present.
+    commit: RwLock<Option<Arc<dyn CommitService>>>,
 }
 
 impl std::fmt::Debug for CassandraEngine {
@@ -279,7 +304,7 @@ impl CassandraEngine {
             prepared: RwLock::new(HashMap::new()),
             peers: RwLock::new(Vec::new()),
             last_timestamp: AtomicI64::new(0),
-            write_gate: tokio::sync::Mutex::new(()),
+            schema_change_gate: tokio::sync::Mutex::new(()),
             hints: HintStore::open(&root)?,
             self_ref: OnceLock::new(),
             read_repairs: AtomicU64::new(0),
@@ -288,6 +313,8 @@ impl CassandraEngine {
             traces: crate::trace::TraceStore::default(),
             events: tokio::sync::broadcast::channel(128).0,
             config,
+            product_namespace: "demo".into(),
+            commit: RwLock::new(None),
         });
         let _ = engine.self_ref.set(Arc::downgrade(&engine));
         engine.open_stores().await?;
@@ -297,6 +324,154 @@ impl CassandraEngine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    pub fn with_commit(self: Arc<Self>, commit: Arc<dyn CommitService>) -> Arc<Self> {
+        *self.commit.write().expect("commit") = Some(commit);
+        self
+    }
+
+    pub fn commit_enabled(&self) -> bool {
+        self.commit.read().expect("commit").is_some()
+    }
+
+    fn container_for(&self, keyspace: &str, table: &str) -> String {
+        if keyspace.eq_ignore_ascii_case(&self.product_namespace) {
+            table.to_string()
+        } else {
+            format!("{keyspace}.{table}")
+        }
+    }
+
+    fn is_system_keyspace(keyspace: &str) -> bool {
+        matches!(
+            keyspace.to_ascii_lowercase().as_str(),
+            "system"
+                | "system_schema"
+                | "system_auth"
+                | "system_distributed"
+                | "system_traces"
+                | "system_views"
+        )
+    }
+
+    fn row_durability(
+        &self,
+        keyspace: &str,
+        table: &str,
+        level: Option<QuorumLevel>,
+        expected: Option<spacestorage_types::ExpectedVersion>,
+        idempotency: Option<spacestorage_types::IdempotencyToken>,
+    ) -> RowDurability {
+        if let Some(commit) = self.commit.read().expect("commit").clone() {
+            if Self::is_system_keyspace(keyspace) {
+                RowDurability::PrivateWal
+            } else {
+                RowDurability::Commit {
+                    namespace: keyspace.to_string(),
+                    container: self.container_for(keyspace, table),
+                    level,
+                    expected: expected.clone(),
+                    idempotency,
+                    leadership: expected.map(|_| spacestorage_commit::KeyLeaseTerm {
+                        holder: self.config.node.host_id,
+                        term: 1,
+                    }),
+                    commit,
+                }
+            }
+        } else {
+            RowDurability::PrivateWal
+        }
+    }
+
+    /// Project committed catalog rows into memtables (no private WAL replay).
+    pub fn recover_from_catalog(&self, catalog: &ContainerCatalog) {
+        if !self.commit_enabled() {
+            return;
+        }
+        for store in self.stores.read().expect("stores").values() {
+            let container = self.container_for(&store.keyspace, &store.table);
+            let container_id = container_id_for(&store.keyspace, &container);
+            let Ok(keys) = catalog.keys(container_id) else {
+                continue;
+            };
+            let mut rows = Vec::new();
+            for key in keys {
+                if let Ok(Some(bytes)) = catalog.get(container_id, &key) {
+                    rows.push((key.into_bytes(), bytes.to_vec()));
+                }
+            }
+            store.replay_committed_rows(&rows);
+        }
+    }
+
+    /// Install keyspace and table metadata from committed cluster records (`030` T071).
+    pub async fn merge_committed_schema(
+        self: &Arc<Self>,
+        records: &[ContainerDefinitionRecord],
+    ) -> Result<()> {
+        let (added, dropped) = {
+            let mut schema = self.schema.write().expect("schema");
+            reconcile_committed_containers(&mut schema, &self.product_namespace, records)?
+        };
+        for (keyspace, table) in &dropped {
+            let removed = self
+                .stores
+                .write()
+                .expect("stores")
+                .remove(&Self::store_key(keyspace, table));
+            if let Some(store) = removed {
+                let dir = store.data_dir().to_path_buf();
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        if !added.is_empty() || !dropped.is_empty() {
+            self.persist_schema()?;
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        let store_config = StoreConfig {
+            memtable_flush_bytes: self.config.memtable_flush_bytes,
+            bloom_fp_chance: 0.01,
+            sync: self.config.sync,
+            max_sstables_before_compaction: 4,
+        };
+        for (keyspace, table, id) in added {
+            self.open_store(&keyspace, &table, id, &store_config)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn lwt_expected(
+        &self,
+        keyspace: &str,
+        table: &str,
+        partition: &[u8],
+        compare: LwtCompare,
+    ) -> Result<Option<ExpectedVersion>> {
+        if !self.commit_enabled() {
+            return Ok(None);
+        }
+        let Some(commit) = self.commit.read().expect("commit").clone() else {
+            return Ok(None);
+        };
+        let container = self.container_for(keyspace, table);
+        let request = ReadRequest {
+            namespace: keyspace.to_string(),
+            container,
+            key: partition.to_vec(),
+            level: Some(QuorumLevel::One),
+        };
+        let result = commit.read_point(request).await.map_err(map_commit_error)?;
+        Ok(match compare {
+            LwtCompare::AnyPresent => Some(ExpectedVersion::AnyPresent),
+            LwtCompare::ExactFromRead => result
+                .version
+                .map(|version| ExpectedVersion::exact(version.op_id, version.hlc)),
+        })
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -449,6 +624,9 @@ impl CassandraEngine {
     }
 
     async fn recover(&self) -> Result<()> {
+        if self.commit_enabled() {
+            return Ok(());
+        }
         let mutations = replay_commit_log(&self.wal).await?;
         if mutations.is_empty() {
             return Ok(());
@@ -498,10 +676,14 @@ impl CassandraEngine {
             }
             Statement::Select(select) => {
                 let resolved = self.resolve_select(session, select)?;
-                let schema = self.schema.read().expect("schema");
-                if let Some(rows) = crate::system::query(self, &schema, session, &resolved)? {
-                    return Ok(ExecResult::Rows(rows));
+                {
+                    let schema = self.schema.read().expect("schema");
+                    if let Some(rows) = crate::system::query(self, &schema, session, &resolved)? {
+                        return Ok(ExecResult::Rows(rows));
+                    }
                 }
+                self.commit_warm_partition_read(session, &resolved).await?;
+                let schema = self.schema.read().expect("schema");
                 let executor = Executor::new(
                     &schema,
                     self,
@@ -518,17 +700,14 @@ impl CassandraEngine {
             | Statement::DropRole { .. }
             | Statement::ListRoles(_)
             | Statement::ListPermissions(_) => {
-                let _gate = self.write_gate.lock().await;
+                let _gate = self.schema_change_gate.lock().await;
                 self.auth.execute(&self.data_dir, statement, session)
             }
             other if other.is_schema_change() => {
-                let _gate = self.write_gate.lock().await;
+                let _gate = self.schema_change_gate.lock().await;
                 self.run_ddl(&session.keyspace, other).await
             }
-            other if other.is_mutation() => {
-                let _gate = self.write_gate.lock().await;
-                self.run_write(session, other, params).await
-            }
+            other if other.is_mutation() => self.run_write(session, other, params).await,
             other => Err(CassandraError::Unsupported(format!(
                 "statement is not executable: {other:?}"
             ))),
@@ -583,11 +762,109 @@ impl CassandraEngine {
         Ok(select.clone())
     }
 
-    async fn run_ddl(&self, default_keyspace: &str, statement: &Statement) -> Result<ExecResult> {
-        let outcome = {
-            let mut schema = self.schema.write().expect("schema");
-            exec::apply_ddl(&mut schema, statement, default_keyspace)?
+    async fn commit_warm_partition_read(
+        &self,
+        session: &EngineSession,
+        select: &crate::ast::SelectStatement,
+    ) -> Result<()> {
+        if !self.commit_enabled() {
+            return Ok(());
+        }
+        if matches!(session.consistency, Consistency::One | Consistency::LocalOne) {
+            return Ok(());
+        }
+        let warm = {
+            let schema = self.schema.read().expect("schema");
+            let keyspace = select
+                .table
+                .keyspace
+                .as_deref()
+                .unwrap_or(&session.keyspace);
+            let table = schema.table(keyspace, &select.table.name).ok_or_else(|| {
+                CassandraError::Schema(crate::schema::SchemaError::TableNotFound(
+                    keyspace.to_string(),
+                    select.table.name.clone(),
+                ))
+            })?;
+            let executor =
+                Executor::new(&schema, self, session.keyspace.clone(), Params::default());
+            let keys = executor.key_restrictions(table, &select.where_clause)?;
+            if table.partition_key.iter().any(|name| !keys.eq.contains_key(name)) {
+                return Ok(());
+            }
+            let pk_values: std::collections::BTreeMap<String, CqlValue> = table
+                .partition_key
+                .iter()
+                .filter_map(|name| keys.eq.get(name).map(|value| (name.clone(), value.clone())))
+                .collect();
+            (
+                table.keyspace.clone(),
+                table.name.clone(),
+                crate::keys::encode_partition_key(table, &pk_values),
+            )
         };
+        let Some(commit) = self.commit.read().expect("commit").clone() else {
+            return Ok(());
+        };
+        let container = self.container_for(&warm.0, &warm.1);
+        let request = ReadRequest {
+            namespace: warm.0.clone(),
+            container,
+            key: warm.2,
+            level: Some(session.consistency.to_quorum_level()),
+        };
+        let result = commit.read_point(request).await.map_err(map_commit_error)?;
+        if let Some(bytes) = result.value {
+            if let Ok(mutation) = Mutation::decode(&bytes) {
+                let store = self.store(&warm.0, &warm.1)?;
+                store.apply_local(&mutation);
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_ddl(&self, default_keyspace: &str, statement: &Statement) -> Result<ExecResult> {
+        let mut draft = self.schema.read().expect("schema").clone();
+        let outcome = exec::apply_ddl(&mut draft, statement, default_keyspace)?;
+        if self.commit_enabled() {
+            let commit = self.commit.read().expect("commit").clone();
+            if let Some(commit) = commit {
+                for (keyspace, table_name) in &outcome.dropped_tables {
+                    if Self::is_system_keyspace(keyspace) {
+                        continue;
+                    }
+                    let committed_name = self.container_for(keyspace, table_name);
+                    commit
+                        .drop_container(keyspace, &committed_name)
+                        .await
+                        .map_err(|error| CassandraError::Storage(error.to_string()))?;
+                }
+                for (keyspace, table_name) in &outcome.created_tables {
+                    if Self::is_system_keyspace(keyspace) {
+                        continue;
+                    }
+                    let table = draft
+                        .table(keyspace, table_name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            CassandraError::Storage(format!(
+                                "ddl_created_missing_table:{keyspace}.{table_name}"
+                            ))
+                        })?;
+                    let record = crate::committed_schema::container_record_for_table(
+                        &self.product_namespace,
+                        keyspace,
+                        table_name,
+                        &table,
+                    );
+                    commit
+                        .create_container(record)
+                        .await
+                        .map_err(|error| CassandraError::Storage(error.to_string()))?;
+                }
+            }
+        }
+        *self.schema.write().expect("schema") = draft;
         if outcome.schema_changed {
             self.persist_schema()?;
         }
@@ -639,21 +916,32 @@ impl CassandraEngine {
         statement: &Statement,
         params: &[Option<Vec<u8>>],
     ) -> Result<ExecResult> {
+        crate::idempotency::refuse_token_on_lwt(statement, session.write_idempotency)
+            .map_err(CassandraError::Invalid)?;
         let outcome = {
             let schema = self.schema.read().expect("schema");
-            let executor =
-                Executor::new(&schema, self, session.keyspace.clone(), Params::new(params));
+            let executor = Executor::new(&schema, self, session.keyspace.clone(), Params::new(params))
+                .with_consistency(session.consistency);
             executor.prepare_write(statement)?
         };
-        self.apply_write(session, &outcome).await?;
-        Ok(outcome.result)
+        match self.apply_write(session, &outcome).await {
+            Ok(None) => Ok(outcome.result),
+            Ok(Some(result)) => Ok(result),
+            Err(error) => Err(error),
+        }
     }
 
-    /// Durably apply a prepared write, fanning out to replicas.
-    async fn apply_write(&self, session: &EngineSession, outcome: &WriteOutcome) -> Result<()> {
+    /// Durably apply a prepared write. User rows use the neutral commit path
+    /// when wired; in-process fan-out is not a correctness mechanism (030).
+    async fn apply_write(
+        &self,
+        session: &EngineSession,
+        outcome: &WriteOutcome,
+    ) -> Result<Option<ExecResult>> {
         if outcome.mutations.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
+        let level = Some(session.consistency.to_quorum_level());
         let mut groups: BTreeMap<String, Vec<Mutation>> = BTreeMap::new();
         for mutation in &outcome.mutations {
             groups
@@ -671,39 +959,116 @@ impl CassandraEngine {
                 .ok_or_else(|| {
                     CassandraError::Storage(format!("no table store for {key}"))
                 })?;
-            store.write_all(&mutations).await?;
-            store.maybe_flush()?;
-            // Replicate to in-process peers that own the partition.
-            for mutation in &mutations {
-                let token = self.mutation_token(mutation);
-                let replicas = match token {
-                    Some(token) => self.replicas(&mutation.keyspace, token),
-                    None => Vec::new(),
-                };
-                for replica in replicas {
-                    if replica.host_id == self.config.node.host_id.to_string() {
-                        continue;
-                    }
-                    match self.peer_by_host(&replica.host_id) {
-                        Some(peer) => {
-                            if let Some(peer_store) =
-                                peer.store(&mutation.keyspace, &mutation.table).ok()
-                            {
-                                peer_store.write_all(std::slice::from_ref(mutation)).await?;
-                                peer_store.maybe_flush()?;
-                            }
-                        }
-                        None => {
-                            // Replica is unreachable: keep the write on disk and
-                            // replay it when the node returns.
-                            self.hints.record(&replica.host_id, mutation.clone())?;
-                        }
+            let mut expected = outcome.expected.clone();
+            if expected.is_none() {
+                if let Some(compare) = outcome.lwt_compare {
+                    expected = self
+                        .lwt_expected(
+                            &mutations[0].keyspace,
+                            &mutations[0].table,
+                            &mutations[0].partition,
+                            compare,
+                        )
+                        .await?;
+                    if matches!(compare, LwtCompare::ExactFromRead) && expected.is_none() {
+                        let schema = self.schema.read().expect("schema");
+                        let table = schema
+                            .table(&mutations[0].keyspace, &mutations[0].table)
+                            .ok_or_else(|| {
+                                CassandraError::Schema(crate::schema::SchemaError::TableNotFound(
+                                    mutations[0].keyspace.clone(),
+                                    mutations[0].table.clone(),
+                                ))
+                            })?;
+                        return Ok(Some(crate::exec::write::lwt_applied_result(
+                            table, false, None,
+                        )));
                     }
                 }
             }
-            self.check_consistency(session, &key, &mutations).await?;
+            let durable = self.row_durability(
+                &mutations[0].keyspace,
+                &mutations[0].table,
+                level,
+                expected,
+                session.write_idempotency,
+            );
+            let committed_path = matches!(&durable, RowDurability::Commit { .. });
+            let committed = match store.write_all(&mutations, durable).await {
+                Ok(ack) => ack,
+                Err(CassandraError::ConditionalFailed(_)) => {
+                    let schema = self.schema.read().expect("schema");
+                    let table = schema
+                        .table(&mutations[0].keyspace, &mutations[0].table)
+                        .ok_or_else(|| {
+                            CassandraError::Schema(crate::schema::SchemaError::TableNotFound(
+                                mutations[0].keyspace.clone(),
+                                mutations[0].table.clone(),
+                            ))
+                        })?;
+                    if outcome.expected.is_some() || outcome.lwt_compare.is_some() {
+                        return Ok(Some(crate::exec::write::lwt_applied_result(
+                            table, false, None,
+                        )));
+                    }
+                    return Err(CassandraError::ConditionalFailed(
+                        "expected_version_mismatch".into(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            store.maybe_flush()?;
+            if !self.commit_enabled() {
+                for mutation in &mutations {
+                    let token = self.mutation_token(mutation);
+                    let replicas = match token {
+                        Some(token) => self.replicas(&mutation.keyspace, token),
+                        None => Vec::new(),
+                    };
+                    for replica in replicas {
+                        if replica.host_id == self.config.node.host_id.to_string() {
+                            continue;
+                        }
+                        if let Some(peer) = self.peer_by_host(&replica.host_id) {
+                            if let Some(peer_store) =
+                                peer.store(&mutation.keyspace, &mutation.table).ok()
+                            {
+                                let _ = peer_store
+                                    .write_all(
+                                        std::slice::from_ref(mutation),
+                                        RowDurability::PrivateWal,
+                                    )
+                                    .await;
+                                let _ = peer_store.maybe_flush();
+                            }
+                        } else {
+                            let _ = self.hints.record(&replica.host_id, mutation.clone());
+                        }
+                    }
+                }
+                self.check_consistency(session, &key, &mutations).await?;
+            }
+            if committed_path
+                && self.commit_enabled()
+                && (outcome.expected.is_some() || outcome.lwt_compare.is_some())
+            {
+                let schema = self.schema.read().expect("schema");
+                let table = schema
+                    .table(&mutations[0].keyspace, &mutations[0].table)
+                    .ok_or_else(|| {
+                        CassandraError::Schema(crate::schema::SchemaError::TableNotFound(
+                            mutations[0].keyspace.clone(),
+                            mutations[0].table.clone(),
+                        ))
+                    })?;
+                return Ok(Some(crate::exec::write::lwt_applied_result(
+                    table,
+                    true,
+                    committed.as_ref(),
+                )));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn check_consistency(
@@ -899,7 +1264,12 @@ impl CassandraEngine {
             local,
             self.timestamp(),
         );
-        peer_store.write_all(std::slice::from_ref(&mutation)).await?;
+        peer_store
+            .write_all(
+                std::slice::from_ref(&mutation),
+                RowDurability::PrivateWal,
+            )
+            .await?;
         peer_store.maybe_flush()?;
         self.read_repairs.fetch_add(1, Ordering::Relaxed);
         Ok(true)
@@ -907,6 +1277,10 @@ impl CassandraEngine {
 }
 
 impl TableAccess for CassandraEngine {
+    fn commit_lwt_enabled(&self) -> bool {
+        self.commit_enabled()
+    }
+
     fn on_partition_read(
         &self,
         keyspace: &str,
@@ -915,6 +1289,10 @@ impl TableAccess for CassandraEngine {
         partition: &Partition,
         consistency: Consistency,
     ) -> Result<()> {
+        if self.commit_enabled() {
+            // Strong reads are satisfied through `read_point` before select.
+            return Ok(());
+        }
         let token = {
             let schema = self.schema.read().expect("schema");
             let Some(table) = schema.table(keyspace, table_name) else {

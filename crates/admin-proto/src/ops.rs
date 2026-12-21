@@ -66,6 +66,9 @@ pub enum AdminOp {
         replication_address: String,
         #[serde(default)]
         quorum_domain: String,
+        /// Optional member labels (for example `storage_mode` on a memory replica).
+        #[serde(default)]
+        labels: std::collections::BTreeMap<String, String>,
     },
     /// 011: one-time join token bound to `node_name` (unattended admit).
     JoinTokenMint {
