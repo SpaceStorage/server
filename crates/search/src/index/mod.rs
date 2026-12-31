@@ -580,6 +580,10 @@ pub struct IndexEngine {
     pub(crate) registry: AnalyzerRegistry,
     pub(crate) breakers: crate::breaker::BreakerSet,
     pub(crate) indices: RwLock<BTreeMap<String, Arc<IndexHandle>>>,
+    /// Serialises index creation/rollover checks so two concurrent creates of
+    /// the same backing index cannot both pass the name check and overwrite
+    /// each other's metadata.
+    pub(crate) create_lock: tokio::sync::Mutex<()>,
     /// Registered snapshot repositories (registry rows in `.os-repositories`).
     pub(crate) repositories: RwLock<BTreeMap<String, crate::store::Repository>>,
     /// Data streams, policies and managed-index rows (`.os-lifecycle`).
@@ -654,6 +658,7 @@ impl IndexEngine {
             registry: AnalyzerRegistry::with_builtins(),
             breakers,
             indices: RwLock::new(BTreeMap::new()),
+            create_lock: tokio::sync::Mutex::new(()),
             repositories: RwLock::new(BTreeMap::new()),
             lifecycle: RwLock::new(crate::lifecycle::LifecycleState::default()),
             pipelines: RwLock::new(BTreeMap::new()),

@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use md5::{Digest, Md5};
-use spacestorage_authz::{BasicVerifier, DigestHa1ByRealm, Verb};
+use spacestorage_authz::{BasicVerifier, DigestHa1ByRealm, PrincipalStore, Verb};
+use uuid::Uuid;
 
 /// Demo credential login/password (Suite A fixtures; not a realm literal).
 pub const DEMO_USER: &str = "demo";
@@ -99,6 +100,38 @@ impl WebDavCredentialStore {
     }
 
     /// The built-in `demo`/`demo` credential bound to the `demo` namespace.
+    /// Rebuild WebDAV credentials from the shared `014` tenant projection.
+    pub fn sync_tenant_principals(
+        &self,
+        principals: &PrincipalStore,
+        namespace_name: impl Fn(Uuid) -> Option<String>,
+    ) {
+        let mut next = HashMap::new();
+        for record in principals.list() {
+            if !record.enabled || record.cluster_admin {
+                continue;
+            }
+            let Some(ns_id) = record.namespace_binding else {
+                continue;
+            };
+            let Some(namespace) = namespace_name(ns_id) else {
+                continue;
+            };
+            let Some(basic) = record.basic.clone() else {
+                continue;
+            };
+            let cred = WebDavCredential {
+                login: record.login.as_str().to_string(),
+                namespace: Some(namespace),
+                grants: Verb::IMPLICIT_TENANT.bits(),
+                basic,
+                digest_ha1: record.digest_ha1.clone(),
+            };
+            next.insert(record.login.as_str().to_string(), cred);
+        }
+        *self.by_login.write().unwrap() = next;
+    }
+
     pub fn with_demo_default() -> Arc<Self> {
         let store = Self::new();
         store.insert(WebDavCredential::new(
@@ -161,26 +194,34 @@ fn auth_outcome(login: String, cred: &WebDavCredential, force_unbound: bool) -> 
 /// Authenticate a WebDAV request against `store`. `x-spacestorage-demo-auth`
 /// resolves the login key (Suite A only); `x-spacestorage-unbound-test: 1`
 /// forces a namespace-less principal (US5 sc.1).
+fn demo_auth_enabled(allow_runtime: bool) -> bool {
+    #[cfg(test)]
+    {
+        let _ = allow_runtime;
+        true
+    }
+    #[cfg(not(test))]
+    {
+        allow_runtime && cfg!(feature = "suite-a-demo-auth")
+    }
+}
+
 pub fn authenticate(
     method: &str,
     headers: &[(String, String)],
     store: &WebDavCredentialStore,
     realm: &str,
     digest_nonce: &str,
+    allow_demo_auth: bool,
 ) -> Result<AuthOutcome, AuthError> {
     let force_unbound = header(headers, "x-spacestorage-unbound-test") == Some("1");
 
     if let Some(login) = header(headers, "x-spacestorage-demo-auth") {
-        #[cfg(not(any(test, feature = "suite-a-demo-auth")))]
-        {
-            let _ = login;
+        if !demo_auth_enabled(allow_demo_auth) {
             return Err(AuthError::Unauthorized);
         }
-        #[cfg(any(test, feature = "suite-a-demo-auth"))]
-        {
-            let cred = store.lookup(login).ok_or(AuthError::Unauthorized)?;
-            return Ok(auth_outcome(login.to_string(), &cred, force_unbound));
-        }
+        let cred = store.lookup(login).ok_or(AuthError::Unauthorized)?;
+        return Ok(auth_outcome(login.to_string(), &cred, force_unbound));
     }
 
     let authorization = header(headers, "authorization")
@@ -443,13 +484,13 @@ mod tests {
     fn basic_demo_credentials() {
         let s = store();
         let h = vec![("authorization".to_string(), format!("Basic {}", basic_header(DEMO_USER, DEMO_PASS)))];
-        let ok = authenticate("GET", &h, &s, "SpaceStorage", "n").unwrap();
+        let ok = authenticate("GET", &h, &s, "SpaceStorage", "n", false).unwrap();
         assert_eq!(ok.login, DEMO_USER);
         assert_eq!(ok.namespace.as_deref(), Some("demo"));
         assert!(ok.namespace_bound);
 
         let bad = vec![("authorization".to_string(), format!("Basic {}", basic_header(DEMO_USER, "wrong")))];
-        assert!(authenticate("GET", &bad, &s, "SpaceStorage", "n").is_err());
+        assert!(authenticate("GET", &bad, &s, "SpaceStorage", "n", false).is_err());
     }
 
     #[test]
@@ -461,10 +502,10 @@ mod tests {
             "authorization".to_string(),
             format!(r#"Digest username="{DEMO_USER}", realm="SpaceStorage", nonce="{nonce}", uri="/x", response="{response}", qop=auth, nc=00000001, cnonce="c1""#),
         )];
-        let out = authenticate("GET", &h, &s, "SpaceStorage", nonce).unwrap();
+        let out = authenticate("GET", &h, &s, "SpaceStorage", nonce, false).unwrap();
         assert_eq!(out.digest_nc, Some(1), "nc is carried in hex for replay guard");
         // A realm the principal was not provisioned for fails.
-        assert!(authenticate("GET", &h, &s, "OtherRealm", nonce).is_err());
+        assert!(authenticate("GET", &h, &s, "OtherRealm", nonce, false).is_err());
     }
 
     #[test]
@@ -474,7 +515,7 @@ mod tests {
             ("x-spacestorage-demo-auth".to_string(), DEMO_USER.to_string()),
             ("x-spacestorage-unbound-test".to_string(), "1".to_string()),
         ];
-        let out = authenticate("GET", &h, &s, "SpaceStorage", "n").unwrap();
+        let out = authenticate("GET", &h, &s, "SpaceStorage", "n", false).unwrap();
         assert!(!out.namespace_bound);
         assert!(out.namespace.is_none());
     }
@@ -482,7 +523,7 @@ mod tests {
     #[test]
     fn missing_credentials_are_refused() {
         let s = store();
-        assert!(authenticate("GET", &[], &s, "SpaceStorage", "n").is_err());
+        assert!(authenticate("GET", &[], &s, "SpaceStorage", "n", false).is_err());
     }
 
     #[test]

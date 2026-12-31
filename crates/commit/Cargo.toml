@@ -19,6 +19,9 @@ spacestorage-placement = { path = "../placement" }
 serde = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
+# Debug failpoints block on a FIFO. The wait must not pin a Tokio worker, or a
+# two-thread daemon stops accepting admin and protocol connections.
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

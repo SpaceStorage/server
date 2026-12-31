@@ -241,18 +241,78 @@ fn store_failed(reply: S3Reply) -> WebDavReply {
     WebDavReply::text(500, "internal_error", format!("lock store: {reply:?}"))
 }
 
-/// Load every non-expired lock, purging expired records lazily (FR-042).
-pub fn active_locks(session: &mut SessionState) -> Vec<LockRecord> {
+const LOCK_KEY_PAGE: usize = 256;
+
+/// Visit each non-expired lock, paging the hidden store. Returning `false` stops
+/// the walk early (`FR-027` pagination honesty).
+fn visit_active_locks(
+    session: &mut SessionState,
+    mut visit: impl FnMut(LockRecord) -> bool,
+) {
     let container = session.protocol.locks_container.clone();
-    let keys = match object_layer::list_keys(&session.s3, &container, "") {
-        Ok(k) => k,
-        Err(_) => return Vec::new(),
-    };
     let now = now_unix();
-    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let (page, next) = match object_layer::list_keys_page(
+            &session.s3,
+            &container,
+            "",
+            cursor.as_deref(),
+            LOCK_KEY_PAGE,
+        ) {
+            Ok(page) => page,
+            Err(_) => return,
+        };
+        if !visit_lock_page(session, &container, &page, now, &mut visit) {
+            return;
+        }
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+}
+
+async fn visit_active_locks_async(
+    session: &mut SessionState,
+    mut visit: impl FnMut(LockRecord) -> bool,
+) {
+    let container = session.protocol.locks_container.clone();
+    let now = now_unix();
+    let mut cursor: Option<String> = None;
+    loop {
+        let (page, next) = match object_layer::list_keys_page_async(
+            &session.s3,
+            &container,
+            "",
+            cursor.as_deref(),
+            LOCK_KEY_PAGE,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(_) => return,
+        };
+        if !visit_lock_page_async(session, &container, &page, now, &mut visit).await {
+            return;
+        }
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+}
+
+fn visit_lock_page(
+    session: &mut SessionState,
+    container: &str,
+    keys: &[String],
+    now: u64,
+    visit: &mut impl FnMut(LockRecord) -> bool,
+) -> bool {
     for token in keys {
         let Some((_, body)) =
-            object_layer::read_stored_object(&mut session.s3, &container, &token)
+            object_layer::read_stored_object(&mut session.s3, container, token)
         else {
             continue;
         };
@@ -261,27 +321,30 @@ pub fn active_locks(session: &mut SessionState) -> Vec<LockRecord> {
                 let _ = object_layer::s3_dispatch(
                     &mut session.s3,
                     "DELETEOBJECT",
-                    &[container.as_str(), token.as_str()],
+                    &[container, token.as_str()],
                 );
             }
-            Some(rec) => out.push(rec),
+            Some(rec) => {
+                if !visit(rec) {
+                    return false;
+                }
+            }
             None => {}
         }
     }
-    out
+    true
 }
 
-async fn active_locks_async(session: &mut SessionState) -> Vec<LockRecord> {
-    let container = session.protocol.locks_container.clone();
-    let keys = match object_layer::list_keys_async(&session.s3, &container, "").await {
-        Ok(k) => k,
-        Err(_) => return Vec::new(),
-    };
-    let now = now_unix();
-    let mut out = Vec::new();
+async fn visit_lock_page_async(
+    session: &mut SessionState,
+    container: &str,
+    keys: &[String],
+    now: u64,
+    visit: &mut impl FnMut(LockRecord) -> bool,
+) -> bool {
     for token in keys {
         let Some((_, body)) =
-            object_layer::read_stored_object_async(&mut session.s3, &container, &token).await
+            object_layer::read_stored_object_async(&mut session.s3, container, token).await
         else {
             continue;
         };
@@ -290,15 +353,19 @@ async fn active_locks_async(session: &mut SessionState) -> Vec<LockRecord> {
                 let _ = object_layer::s3_dispatch_async(
                     &mut session.s3,
                     "DELETEOBJECT",
-                    &[container.as_str(), token.as_str()],
+                    &[container, token.as_str()],
                 )
                 .await;
             }
-            Some(rec) => out.push(rec),
+            Some(rec) => {
+                if !visit(rec) {
+                    return false;
+                }
+            }
             None => {}
         }
     }
-    out
+    true
 }
 
 async fn store_lock_async(session: &mut SessionState, rec: &LockRecord) -> Result<(), WebDavReply> {
@@ -372,21 +439,21 @@ pub fn route_href(route: &Route) -> Option<String> {
 /// `lockdiscovery` inner XML for `href`: every active lock that covers it.
 pub fn lockdiscovery_xml(session: &mut SessionState, href: &str) -> String {
     let now = now_unix();
-    active_locks(session)
-        .into_iter()
-        .filter(|l| l.applies_to(href))
-        .map(|l| {
-            xml::active_lock_xml(
+    let mut parts = Vec::new();
+    visit_active_locks(session, |l| {
+        if l.applies_to(href) {
+            parts.push(xml::active_lock_xml(
                 &l.token,
                 &l.resource_href,
                 &l.scope,
                 &l.depth,
                 &l.owner_xml,
                 l.remaining(now),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("")
+            ));
+        }
+        true
+    });
+    parts.join("")
 }
 
 // --- request handlers -------------------------------------------------------
@@ -446,21 +513,26 @@ async fn lock_inner(
     let principal = session.principal.clone().unwrap_or_default();
     let now = now_unix();
 
-    let locks = if async_writes {
-        active_locks_async(session).await
-    } else {
-        active_locks(session)
-    };
-
     // Refresh: no body, `If:` carries an existing token.
     if body.is_empty() {
         let Some(if_header) = req.header("if") else {
             return WebDavReply::text(400, "invalid_request", "LOCK refresh requires If:");
         };
         let tokens = parse_if_tokens(if_header);
-        let existing = locks.iter().find(|l| {
-            l.applies_to(&href) && tokens.iter().any(|(t, neg)| !neg && t == &l.token)
-        });
+        let mut existing: Option<LockRecord> = None;
+        let mut find_existing = |l: LockRecord| {
+            if l.applies_to(&href) && tokens.iter().any(|(t, neg)| !neg && t == &l.token) {
+                existing = Some(l);
+                false
+            } else {
+                true
+            }
+        };
+        if async_writes {
+            visit_active_locks_async(session, |l| find_existing(l)).await;
+        } else {
+            visit_active_locks(session, |l| find_existing(l));
+        }
         let Some(existing) = existing else {
             return WebDavReply::text(412, "precondition_failed", "no matching lock to refresh");
         };
@@ -498,9 +570,24 @@ async fn lock_inner(
 
     // Conflict matrix (RFC 4918 §6): an exclusive lock blocks everything but its
     // own token; a shared lock blocks a new exclusive lock.
-    let applicable: Vec<&LockRecord> = locks.iter().filter(|l| l.applies_to(&href)).collect();
-    let conflicting = applicable.iter().any(|l| l.is_exclusive())
-        || (request.scope != "shared" && !applicable.is_empty());
+    let mut applicable_exclusive = false;
+    let mut applicable_any = false;
+    let mut scan_conflicts = |l: LockRecord| {
+        if l.applies_to(&href) {
+            applicable_any = true;
+            if l.is_exclusive() {
+                applicable_exclusive = true;
+            }
+        }
+        true
+    };
+    if async_writes {
+        visit_active_locks_async(session, |l| scan_conflicts(l)).await;
+    } else {
+        visit_active_locks(session, |l| scan_conflicts(l));
+    }
+    let conflicting =
+        applicable_exclusive || (request.scope != "shared" && applicable_any);
     if conflicting {
         return WebDavReply::text(423, "locked", "resource is locked");
     }
@@ -600,10 +687,15 @@ pub fn unlock(session: &mut SessionState, req: &WebDavRequest, route: &Route) ->
         return WebDavReply::text(400, "invalid_request", "missing Lock-Token header");
     };
     let token = parse_lock_token_header(raw);
-    let locks = active_locks(session);
-    let found = locks
-        .iter()
-        .any(|l| l.token == token && (l.applies_to(&href) || l.resource_href == href));
+    let mut found = false;
+    visit_active_locks(session, |l| {
+        if l.token == token && (l.applies_to(&href) || l.resource_href == href) {
+            found = true;
+            false
+        } else {
+            true
+        }
+    });
     if !found {
         return WebDavReply::text(409, "conflict", "no matching lock");
     }
@@ -626,10 +718,16 @@ pub async fn unlock_async(
         return WebDavReply::text(400, "invalid_request", "missing Lock-Token header");
     };
     let token = parse_lock_token_header(raw);
-    let locks = active_locks_async(session).await;
-    let found = locks
-        .iter()
-        .any(|l| l.token == token && (l.applies_to(&href) || l.resource_href == href));
+    let mut found = false;
+    visit_active_locks_async(session, |l| {
+        if l.token == token && (l.applies_to(&href) || l.resource_href == href) {
+            found = true;
+            false
+        } else {
+            true
+        }
+    })
+    .await;
     if !found {
         return WebDavReply::text(409, "conflict", "no matching lock");
     }
@@ -659,12 +757,16 @@ pub fn guard_write_href(
 ) -> Option<WebDavReply> {
     let if_header = req.header("if");
     let now = now_unix();
-    let locks = active_locks(session);
-    let blocking = locks
-        .iter()
-        .filter(|l| !l.is_expired(now) && l.applies_to(href))
-        .find(|l| !if_submits_token(if_header, &l.token));
-    blocking.map(|_| {
+    let mut blocking = false;
+    visit_active_locks(session, |l| {
+        if !l.is_expired(now) && l.applies_to(href) && !if_submits_token(if_header, &l.token) {
+            blocking = true;
+            false
+        } else {
+            true
+        }
+    });
+    blocking.then(|| {
         WebDavReply::bytes(
             423,
             "application/xml; charset=utf-8",
@@ -689,12 +791,17 @@ pub async fn guard_write_href_async(
 ) -> Option<WebDavReply> {
     let if_header = req.header("if");
     let now = now_unix();
-    let locks = active_locks_async(session).await;
-    let blocking = locks
-        .iter()
-        .filter(|l| !l.is_expired(now) && l.applies_to(href))
-        .find(|l| !if_submits_token(if_header, &l.token));
-    blocking.map(|_| {
+    let mut blocking = false;
+    visit_active_locks_async(session, |l| {
+        if !l.is_expired(now) && l.applies_to(href) && !if_submits_token(if_header, &l.token) {
+            blocking = true;
+            false
+        } else {
+            true
+        }
+    })
+    .await;
+    blocking.then(|| {
         WebDavReply::bytes(
             423,
             "application/xml; charset=utf-8",

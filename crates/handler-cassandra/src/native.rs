@@ -623,7 +623,7 @@ pub fn encode_rows(
             }
         }
     }
-    encode_frame(response_version(version), stream, OP_RESULT, 0, &body)
+    crate::frame::encode_frame_owned(response_version(version), stream, OP_RESULT, 0, body)
 }
 
 fn metadata_block(

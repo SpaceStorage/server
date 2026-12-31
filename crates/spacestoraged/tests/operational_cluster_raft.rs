@@ -32,6 +32,9 @@ fn three_process_namespace_survives_leader_sigkill() {
         bootstrap: true,
         seed: None,
         join_token: None,
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+    limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
     };
     let a = cluster.spawn(&bootstrap);
     cluster.wait_ready(a);
@@ -44,6 +47,9 @@ fn three_process_namespace_survives_leader_sigkill() {
             bootstrap: false,
             seed: Some("db-a".into()),
             join_token: Some(admin_a.mint_join_token("db-b")),
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
         NodePlan {
             name: "db-c".into(),
@@ -51,6 +57,9 @@ fn three_process_namespace_survives_leader_sigkill() {
             bootstrap: false,
             seed: Some("db-a".into()),
             join_token: Some(admin_a.mint_join_token("db-c")),
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
     ];
     let started = cluster.spawn_all(&joiners);

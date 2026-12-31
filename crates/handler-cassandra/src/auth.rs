@@ -6,10 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use spacestorage_authz::{PrincipalRecord, PrincipalStore};
+use spacestorage_tenancy::Tenancy;
 
 use crate::ast::{Grant, Resource, Statement};
 use crate::error::{CassandraError, Result};
@@ -40,14 +42,97 @@ pub struct AuthState {
     pub permissions: BTreeSet<PermissionEntry>,
 }
 
+/// `031` T099: production credentials come from the projected cluster
+/// `PrincipalStore` and their namespace binding from the `Tenancy` registry.
+/// No lab role is seeded and `demo`/`demo` has no fallback path.
+pub struct ProductionAuth {
+    principals: Arc<PrincipalStore>,
+    tenancy: Arc<Tenancy>,
+}
+
+impl std::fmt::Debug for ProductionAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProductionAuth").finish()
+    }
+}
+
+impl ProductionAuth {
+    pub fn new(principals: Arc<PrincipalStore>, tenancy: Arc<Tenancy>) -> Self {
+        Self { principals, tenancy }
+    }
+
+    pub fn authenticate(&self, user: &str, password: &str) -> Option<PrincipalRecord> {
+        self.principals.authenticate(user, password)
+    }
+
+    pub fn principal(&self, login: &str) -> Option<PrincipalRecord> {
+        self.principals
+            .get(login)
+            .filter(|record| record.enabled)
+    }
+
+    pub fn principals(&self) -> &PrincipalStore {
+        &self.principals
+    }
+
+    pub fn namespace_of(&self, login: &str) -> Option<String> {
+        let record = self.principal(login)?;
+        let id = record.namespace_binding?;
+        self.tenancy
+            .registry
+            .lock()
+            .get_by_id(id)
+            .map(|ns| ns.name.clone())
+    }
+
+    pub fn is_cluster_admin(&self, login: &str) -> bool {
+        self.principal(login)
+            .map(|record| record.cluster_admin)
+            .unwrap_or(false)
+    }
+
+    /// Resolve the one namespace a principal may open. Fail closed when a
+    /// non-admin principal has no binding or the bound namespace is absent
+    /// from the cluster registry.
+    pub fn bind_namespace(&self, login: &str, requested: Option<&str>) -> std::result::Result<String, String> {
+        let record = self
+            .principal(login)
+            .ok_or_else(|| "principal is not provisioned".to_string())?;
+        let registered = self.tenancy.registry.lock();
+        let bound = match record.namespace_binding {
+            Some(id) => registered
+                .get_by_id(id)
+                .map(|ns| ns.name.clone())
+                .ok_or_else(|| "unprovisioned namespace".to_string())?,
+            None if record.cluster_admin => requested
+                .map(str::to_string)
+                .ok_or_else(|| "unprovisioned namespace".to_string())?,
+            None => return Err("principal has no namespace binding".to_string()),
+        };
+        if let Some(requested) = requested {
+            if !record.cluster_admin && requested != bound {
+                return Err(format!(
+                    "AccessDenied{{verb=bind, datatype=keyspace, namespace={requested}}}"
+                ));
+            }
+            if registered.get_by_name(requested).is_none() {
+                return Err(format!("NamespaceNotFound{{name={requested}}}"));
+            }
+        }
+        Ok(bound)
+    }
+}
+
 pub struct AuthStore {
     state: RwLock<AuthState>,
+    production: Option<Arc<ProductionAuth>>,
 }
 
 impl std::fmt::Debug for AuthStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthStore")
             .field("roles", &self.state.read().map(|s| s.roles.len()).unwrap_or(0))
+            .field("production", &self.production.is_some())
             .finish()
     }
 }
@@ -56,6 +141,10 @@ const AUTH_FILE: &str = "auth.json";
 
 impl AuthStore {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with(root, None)
+    }
+
+    pub fn load_with(root: &Path, production: Option<Arc<ProductionAuth>>) -> Result<Self> {
         let path = root.join(AUTH_FILE);
         let state = if path.exists() {
             let bytes = std::fs::read(&path)
@@ -64,14 +153,21 @@ impl AuthStore {
         } else {
             AuthState::default()
         };
+        let production_enabled = production.is_some();
         let store = Self {
             state: RwLock::new(state),
+            production,
         };
-        if store.roles().is_empty() {
+        // Production never seeds a lab `cassandra`/`cassandra` role.
+        if !production_enabled && store.roles().is_empty() {
             store.create_role("cassandra", true, true, Some("cassandra"))?;
             store.persist(root)?;
         }
         Ok(store)
+    }
+
+    pub fn production(&self) -> Option<&Arc<ProductionAuth>> {
+        self.production.as_ref()
     }
 
     fn persist(&self, root: &Path) -> Result<()> {
@@ -167,6 +263,18 @@ impl AuthStore {
 
     /// Check credentials. Returns the role on success.
     pub fn authenticate(&self, user: &str, password: &str) -> Option<Role> {
+        if let Some(production) = &self.production {
+            let record = production.authenticate(user, password)?;
+            let superuser = record.cluster_admin;
+            return Some(Role {
+                name: record.login.as_str().to_ascii_lowercase(),
+                superuser,
+                login: true,
+                salted_hash: None,
+                member_of: BTreeSet::new(),
+                created_at_ms: 0,
+            });
+        }
         let state = self.state.read().expect("auth");
         let role = state.roles.get(&user.to_ascii_lowercase())?;
         if !role.login {
@@ -184,6 +292,15 @@ impl AuthStore {
 
     /// Whether a role may perform `permission` on `resource`.
     pub fn authorize(&self, user: Option<&str>, permission: &str, resource: &str) -> bool {
+        if let Some(production) = &self.production {
+            let Some(login) = user else {
+                return false;
+            };
+            return production
+                .principal(login)
+                .map(|record| record.cluster_admin)
+                .unwrap_or(false);
+        }
         let Some(user) = user else {
             // No authenticated principal (AllowAllAuthenticator mode).
             return true;
@@ -569,5 +686,108 @@ mod tests {
         assert!(resource_matches("KEYSPACE a", "TABLE a.b"));
         assert!(!resource_matches("KEYSPACE a", "TABLE b.b"));
         assert!(resource_matches("TABLE a.b", "TABLE a.b"));
+    }
+
+    fn production_record(
+        login: &str,
+        password: &str,
+        cluster_admin: bool,
+        namespace_binding: Option<uuid::Uuid>,
+    ) -> PrincipalRecord {
+        let mut record = PrincipalRecord {
+            id: uuid::Uuid::new_v4(),
+            login: spacestorage_authz::LoginName::parse(login).unwrap(),
+            scram: spacestorage_authz::principal::ScramVerifier {
+                salt: vec![1, 2, 3],
+                iterations: spacestorage_authz::SCRAM_ITERATIONS_DEFAULT,
+                stored_key: vec![4],
+                server_key: vec![5],
+            },
+            basic: None,
+            digest_ha1: Default::default(),
+            credential_generation: 1,
+            enabled: true,
+            bootstrap: false,
+            namespace_binding,
+            cluster_admin,
+        };
+        record.set_password(password, &[], vec![7; 16], 2048);
+        record
+    }
+
+    fn production_with(
+        records: Vec<PrincipalRecord>,
+    ) -> (Arc<ProductionAuth>, Arc<Tenancy>, uuid::Uuid) {
+        use spacestorage_authz::Verb;
+        let principals = Arc::new(PrincipalStore::new());
+        for record in records {
+            principals.insert(record);
+        }
+        let tenancy = Arc::new(Tenancy::new());
+        let demo = tenancy
+            .registry
+            .lock()
+            .create(Verb::CLUSTER_ADMIN.bits(), "demo")
+            .unwrap()
+            .id;
+        tenancy
+            .registry
+            .lock()
+            .create(Verb::CLUSTER_ADMIN.bits(), "other")
+            .unwrap();
+        (
+            Arc::new(ProductionAuth::new(principals, Arc::clone(&tenancy))),
+            tenancy,
+            demo,
+        )
+    }
+
+    #[test]
+    fn production_bind_namespace_never_falls_back_to_demo() {
+        let (auth, _tenancy, _demo) = production_with(vec![production_record(
+            "clusteradmin",
+            "s3cret",
+            true,
+            None,
+        )]);
+        let err = auth
+            .bind_namespace("clusteradmin", None)
+            .expect_err("admin without a binding or requested keyspace must fail closed");
+        assert!(err.contains("unprovisioned"), "{err}");
+        assert_eq!(
+            auth.bind_namespace("clusteradmin", Some("demo")).unwrap(),
+            "demo"
+        );
+        assert!(auth
+            .bind_namespace("clusteradmin", Some("ghost"))
+            .is_err());
+    }
+
+    #[test]
+    fn tenant_named_admin_is_not_cluster_admin_in_production() {
+        let (_auth, tenancy, demo) = production_with(Vec::new());
+        let principals = Arc::new(PrincipalStore::new());
+        principals.insert(production_record("admin", "tenant-secret", false, Some(demo)));
+        let auth = ProductionAuth::new(principals, Arc::clone(&tenancy));
+        assert!(!auth.is_cluster_admin("admin"));
+        assert_eq!(auth.bind_namespace("admin", None).unwrap(), "demo");
+        let err = auth
+            .bind_namespace("admin", Some("other"))
+            .expect_err("tenant login `admin` stays in its bound namespace");
+        assert!(err.contains("AccessDenied"), "{err}");
+        let root = tempfile::tempdir().unwrap();
+        let store = AuthStore::load_with(root.path(), Some(Arc::new(auth))).unwrap();
+        assert!(store.roles().iter().all(|role| role.name != "cassandra"));
+        assert!(!store.authorize(Some("admin"), "CREATE", "roles"));
+    }
+
+    #[test]
+    fn production_disabled_principal_fails_closed() {
+        let mut record = production_record("tenant", "secret", false, None);
+        record.enabled = false;
+        let (auth, _tenancy, _demo) = production_with(vec![record]);
+        assert!(auth.principal("tenant").is_none());
+        assert!(auth.authenticate("tenant", "secret").is_none());
+        assert!(auth.bind_namespace("tenant", None).is_err());
     }
 }

@@ -13,6 +13,10 @@ use uuid::Uuid;
 pub struct ApplyEngine {
     pub cluster: ClusterState,
     pub namespaces: BTreeMap<Uuid, NamespaceState>,
+    /// Monotonic count of applied cluster-log mutations. Identity projection
+    /// refuses a snapshot older than the generation already installed, so a
+    /// delayed `replace_all` cannot re-enable a disabled principal (`031` FR-009).
+    pub cluster_generation: u64,
 }
 
 impl ApplyEngine {
@@ -20,7 +24,14 @@ impl ApplyEngine {
         Self {
             cluster,
             namespaces: BTreeMap::new(),
+            cluster_generation: 0,
         }
+    }
+
+    /// Record one applied cluster mutation and stamp the live state.
+    pub fn note_cluster_mutation(&mut self) {
+        self.cluster_generation = self.cluster_generation.saturating_add(1);
+        self.cluster.projection_generation = self.cluster_generation;
     }
 
     pub fn apply_record(&mut self, rec: &RaftLogRecord) -> Result<()> {
@@ -57,6 +68,7 @@ impl ApplyEngine {
                     self.namespaces.remove(id);
                 }
                 self.cluster.apply(op, rec.hlc.clone());
+                self.note_cluster_mutation();
                 Ok(())
             }
             RaftBody::Namespace(v) => {

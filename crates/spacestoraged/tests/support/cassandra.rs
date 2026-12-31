@@ -1,5 +1,6 @@
 //! Minimal CQL native v4 client for multi-process commit tests (`demo`/`demo`).
 
+use super::tls::{self, ClientIo};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
@@ -13,16 +14,52 @@ use spacestorage_handler_cassandra::frame::{
 };
 
 pub struct CqlClient {
-    stream: TcpStream,
+    stream: ClientIo,
     buf: BytesMut,
     stream_id: i16,
+    user: String,
+    password: String,
+    keyspace: Option<String>,
 }
 
 impl CqlClient {
     pub fn connect(addr: SocketAddr) -> Result<Self, String> {
+        Self::connect_as(addr, "demo", "demo", None)
+    }
+
+    pub fn connect_as(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        keyspace: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::connect_io(addr, user, password, keyspace, None)
+    }
+
+    pub fn connect_tls_as(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        keyspace: Option<&str>,
+        ca_pem: &str,
+    ) -> Result<Self, String> {
+        Self::connect_io(addr, user, password, keyspace, Some(ca_pem))
+    }
+
+    fn connect_io(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        keyspace: Option<&str>,
+        ca_pem: Option<&str>,
+    ) -> Result<Self, String> {
         let mut last = String::new();
         for _ in 0..30 {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            let opened = match ca_pem {
+                Some(ca) => tls::connect_tls(addr, ca),
+                None => tls::connect_plain(addr),
+            };
+            match opened {
                 Ok(stream) => {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -34,11 +71,14 @@ impl CqlClient {
                         stream,
                         buf: BytesMut::new(),
                         stream_id: 0,
+                        user: user.to_string(),
+                        password: password.to_string(),
+                        keyspace: keyspace.map(str::to_string),
                     };
                     client.handshake()?;
                     return Ok(client);
                 }
-                Err(error) => last = error.to_string(),
+                Err(error) => last = error,
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -52,7 +92,11 @@ impl CqlClient {
             return Err(format!("expected SUPPORTED, got opcode {}", frame.opcode));
         }
         let mut body = Vec::new();
-        write_string_map(&mut body, &[("CQL_VERSION", "3.4.6")]);
+        let mut options = vec![("CQL_VERSION", "3.4.6")];
+        if let Some(keyspace) = self.keyspace.as_deref() {
+            options.push(("KEYSPACE", keyspace));
+        }
+        write_string_map(&mut body, &options);
         self.send_frame(OP_STARTUP, &body)?;
         loop {
             let frame = self.recv_frame()?;
@@ -60,9 +104,9 @@ impl CqlClient {
                 OP_READY => return Ok(()),
                 OP_AUTHENTICATE => {
                     let mut token = vec![0u8];
-                    token.extend_from_slice(b"demo");
+                    token.extend_from_slice(self.user.as_bytes());
                     token.push(0);
-                    token.extend_from_slice(b"demo");
+                    token.extend_from_slice(self.password.as_bytes());
                     let mut auth = Vec::new();
                     write_bytes(&mut auth, &token);
                     self.send_frame(OP_AUTH_RESPONSE, &auth)?;
@@ -83,11 +127,38 @@ impl CqlClient {
         }
     }
 
+    pub fn into_stream(self) -> TcpStream {
+        self.stream.into_plain()
+    }
+
     pub fn query(&mut self, cql: &str, consistency: u16) -> Result<CqlResult, String> {
+        self.query_paged(cql, consistency, None, None)
+    }
+
+    pub fn query_paged(
+        &mut self,
+        cql: &str,
+        consistency: u16,
+        page_size: Option<i32>,
+        paging_state: Option<&[u8]>,
+    ) -> Result<CqlResult, String> {
         let mut body = Vec::new();
         write_long_string(&mut body, cql);
         body.extend_from_slice(&consistency.to_be_bytes());
-        body.push(0); // no query flags
+        let mut flags = 0u8;
+        if page_size.is_some() {
+            flags |= 0x04;
+        }
+        if paging_state.is_some() {
+            flags |= 0x08;
+        }
+        body.push(flags);
+        if let Some(size) = page_size {
+            body.extend_from_slice(&size.to_be_bytes());
+        }
+        if let Some(state) = paging_state {
+            write_bytes(&mut body, state);
+        }
         self.send_frame(OP_QUERY, &body)?;
         let frame = self.recv_frame()?;
         match frame.opcode {
@@ -98,9 +169,11 @@ impl CqlClient {
     }
 }
 
+#[derive(Debug)]
 pub struct CqlResult {
     pub kind: &'static str,
     pub rows: Vec<Vec<Option<String>>>,
+    pub paging_state: Option<Vec<u8>>,
 }
 
 fn decode_result(body: &[u8]) -> Result<CqlResult, String> {
@@ -112,6 +185,7 @@ fn decode_result(body: &[u8]) -> Result<CqlResult, String> {
         RESULT_VOID | 5 => Ok(CqlResult {
             kind: "void",
             rows: Vec::new(),
+            paging_state: None,
         }),
         RESULT_ROWS => {
             let rows = decode_rows_body(body)?;
@@ -129,6 +203,7 @@ fn decode_result(body: &[u8]) -> Result<CqlResult, String> {
             Ok(CqlResult {
                 kind: "rows",
                 rows: string_rows,
+                paging_state: rows.paging_state,
             })
         }
         other => Err(format!("unexpected RESULT kind {other}")),

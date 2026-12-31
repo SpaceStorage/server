@@ -645,6 +645,117 @@ pub fn validate(
         ));
     }
 
+    // `031` FR-021/FR-022/FR-023: frame/body/request caps, idle timeouts and
+    // Pub/Sub queue depth are bounded so an operator cannot configure a value
+    // that disables the limit or makes it meaningless.
+    const MIN_FRAME_BYTES: u64 = 1024;
+    const MAX_FRAME_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    const MIN_IDLE: Duration = Duration::from_secs(1);
+    const MAX_IDLE: Duration = Duration::from_secs(24 * 3600);
+    const MAX_PUBSUB_QUEUE_DEPTH: u32 = 1_000_000;
+    let frame_limits = [
+        ("protocols.redis.max_frame_bytes", cfg.protocols.redis.max_frame_bytes),
+        (
+            "protocols.postgresql.max_message_bytes",
+            cfg.protocols.postgresql.max_message_bytes,
+        ),
+        (
+            "protocols.clickhouse.max_body_bytes",
+            cfg.protocols.clickhouse.max_body_bytes,
+        ),
+        (
+            "protocols.s3.max_request_bytes",
+            cfg.protocols.s3.max_request_bytes,
+        ),
+        (
+            "protocols.webdav.max_request_bytes",
+            cfg.protocols.webdav.max_request_bytes,
+        ),
+        (
+            "protocols.cassandra.max_frame_bytes",
+            cfg.protocols.cassandra.max_frame_bytes,
+        ),
+        (
+            "protocols.opensearch.max_body_bytes",
+            cfg.protocols.opensearch.max_body_bytes,
+        ),
+        (
+            "protocols.prometheus.max_request_bytes",
+            cfg.protocols.prometheus.max_request_bytes,
+        ),
+    ];
+    for (setting, value) in frame_limits {
+        if value < MIN_FRAME_BYTES || value > MAX_FRAME_BYTES {
+            errors.push(ConfigError::new(
+                file,
+                0,
+                0,
+                setting,
+                ErrorCode::BadLiteral,
+                format!(
+                    "{setting} = {value} outside accepted range {MIN_FRAME_BYTES}..={MAX_FRAME_BYTES} bytes"
+                ),
+            ));
+        }
+    }
+    let idle_limits = [
+        ("protocols.redis.idle_timeout", cfg.protocols.redis.idle_timeout),
+        (
+            "protocols.postgresql.idle_timeout",
+            cfg.protocols.postgresql.idle_timeout,
+        ),
+        (
+            "protocols.clickhouse.idle_timeout",
+            cfg.protocols.clickhouse.idle_timeout,
+        ),
+        ("protocols.s3.idle_timeout", cfg.protocols.s3.idle_timeout),
+        (
+            "protocols.webdav.idle_timeout",
+            cfg.protocols.webdav.idle_timeout,
+        ),
+        (
+            "protocols.cassandra.idle_timeout",
+            cfg.protocols.cassandra.idle_timeout,
+        ),
+        (
+            "protocols.mongodb.idle_timeout",
+            cfg.protocols.mongodb.idle_timeout,
+        ),
+        (
+            "protocols.opensearch.idle_timeout",
+            cfg.protocols.opensearch.idle_timeout,
+        ),
+        (
+            "protocols.prometheus.idle_timeout",
+            cfg.protocols.prometheus.idle_timeout,
+        ),
+    ];
+    for (setting, value) in idle_limits {
+        if value < MIN_IDLE || value > MAX_IDLE {
+            errors.push(ConfigError::new(
+                file,
+                0,
+                0,
+                setting,
+                ErrorCode::BadLiteral,
+                format!("{setting} = {value:?} outside accepted range 1s..=24h"),
+            ));
+        }
+    }
+    let depth = cfg.protocols.redis.pubsub_queue_depth;
+    if depth == 0 || depth > MAX_PUBSUB_QUEUE_DEPTH {
+        errors.push(ConfigError::new(
+            file,
+            0,
+            0,
+            "protocols.redis.pubsub_queue_depth",
+            ErrorCode::BadLiteral,
+            format!(
+                "protocols.redis.pubsub_queue_depth = {depth} outside accepted range 1..={MAX_PUBSUB_QUEUE_DEPTH}"
+            ),
+        ));
+    }
+
     // 022: protocols.webdav invariants (contracts/config-directives.md).
     {
         let wd = &cfg.protocols.webdav;
@@ -914,6 +1025,22 @@ pub fn validate(
         }
     }
 
+    if cfg.cluster.production_profile
+        && matches!(
+            cfg.mongodb.rename_inventory,
+            crate::model::RenameInventoryMode::LocalCatalog
+        )
+    {
+        errors.push(ConfigError::new(
+            file,
+            0,
+            0,
+            "mongodb.rename_inventory",
+            ErrorCode::BadLiteral,
+            "local_catalog is not allowed when cluster.production_profile is on",
+        ));
+    }
+
     errors
 }
 
@@ -1125,6 +1252,7 @@ mod tests {
             namespaces: Vec::new(),
             protocols: crate::model::ProtocolsDecl::default(),
             clickhouse: crate::model::ClickhouseDecl::default(),
+            mongodb: crate::model::MongoDecl::default(),
         }
     }
 

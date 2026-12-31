@@ -24,6 +24,7 @@ fn lab_config(admin_port: u16, http_port: u16, token_path: &str) -> NodeConfig {
         disable_admin_http: false,
         // `025` added the `clickhouse { }` block with defaults.
         clickhouse: Default::default(),
+        mongodb: Default::default(),
         entrypoints: vec![
             EntrypointDecl {
                 name: "admin".into(),

@@ -436,6 +436,7 @@ fn node_config(dir: &std::path::Path) -> spacestorage_config::model::NodeConfig 
         disable_admin: true,
         disable_admin_http: true,
         clickhouse: Default::default(),
+        mongodb: Default::default(),
         entrypoints: Vec::new(),
         buffers: BTreeMap::new(),
         cluster: Default::default(),

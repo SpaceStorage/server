@@ -85,11 +85,20 @@ pub fn role_put(verb_bits: u16, role: Role) -> Result<Role> {
 /// Tenant protocols (PostgreSQL, Redis, and the other client dialects).
 /// `replication` is internodes-only. A non-admin principal needs exactly one namespace binding.
 /// An empty verb set may authenticate when bound and authorizes no later verb.
-pub fn authorize_tenant_protocol(role_name: &str, binding: Option<&RoleBinding>) -> Result<()> {
+///
+/// `admin_granted` is the caller's explicit authenticated cluster-admin grant;
+/// the login string itself never grants privilege. [`authorize_tenant_protocol`]
+/// is the compatibility wrapper that derives the grant from `role_name == "admin"`
+/// for lab/bootstrap callers.
+pub fn authorize_tenant_protocol_with_admin(
+    admin_granted: bool,
+    role_name: &str,
+    binding: Option<&RoleBinding>,
+) -> Result<()> {
     if role_name == "replication" {
         return Err(TenancyError::ReplicationNotTenant);
     }
-    if role_name == "admin" {
+    if admin_granted {
         return Ok(());
     }
     match binding {
@@ -102,17 +111,46 @@ pub fn authorize_tenant_protocol(role_name: &str, binding: Option<&RoleBinding>)
     }
 }
 
+pub fn authorize_tenant_protocol(role_name: &str, binding: Option<&RoleBinding>) -> Result<()> {
+    authorize_tenant_protocol_with_admin(role_name == "admin", role_name, binding)
+}
+
 /// Login admission for a tenant protocol (PostgreSQL, Redis).
-/// `admin` may omit a namespace. `replication` is refused. Any other login needs a non-empty bound namespace.
-/// Enforce role verbs and optional per-type access policies on a consuming request.
-pub fn authorize_consuming(
+/// `replication` is refused. An explicit cluster-admin grant may omit a
+/// namespace; any other login needs a non-empty bound namespace, even when its
+/// login happens to be called `admin`.
+pub fn admit_tenant_login_with_admin(
+    admin_granted: bool,
     login: &str,
+    bound_namespace: Option<&str>,
+) -> Result<()> {
+    if login == "replication" {
+        return Err(TenancyError::ReplicationNotTenant);
+    }
+    if admin_granted {
+        return authorize_tenant_protocol_with_admin(true, login, None);
+    }
+    let binding = bound_namespace
+        .filter(|ns| !ns.is_empty())
+        .map(|ns| RoleBinding {
+            principal_id: Uuid::from_u128(stable_id(login)),
+            role_name: login.to_string(),
+            namespace_id: Some(Uuid::from_u128(stable_id(ns))),
+        });
+    authorize_tenant_protocol_with_admin(false, login, binding.as_ref())
+}
+
+/// Enforce role verbs and optional per-type access policies on a consuming request.
+/// `admin_granted` is the explicit authenticated cluster-admin grant.
+pub fn authorize_consuming_with_admin(
+    admin_granted: bool,
+    _login: &str,
     role: &Role,
     record: &crate::registry::NamespaceRecord,
     datatype: &str,
     requested: u16,
 ) -> Result<()> {
-    if login == "admin" {
+    if admin_granted {
         return Ok(());
     }
     use crate::policy::{AccessPolicy, evaluate};
@@ -135,21 +173,18 @@ pub fn authorize_consuming(
     }
 }
 
+pub fn authorize_consuming(
+    login: &str,
+    role: &Role,
+    record: &crate::registry::NamespaceRecord,
+    datatype: &str,
+    requested: u16,
+) -> Result<()> {
+    authorize_consuming_with_admin(login == "admin", login, role, record, datatype, requested)
+}
+
 pub fn admit_tenant_login(login: &str, bound_namespace: Option<&str>) -> Result<()> {
-    if login == "replication" {
-        return authorize_tenant_protocol("replication", None);
-    }
-    if login == "admin" {
-        return authorize_tenant_protocol("admin", None);
-    }
-    let binding = bound_namespace
-        .filter(|ns| !ns.is_empty())
-        .map(|ns| RoleBinding {
-            principal_id: Uuid::from_u128(stable_id(login)),
-            role_name: login.to_string(),
-            namespace_id: Some(Uuid::from_u128(stable_id(ns))),
-        });
-    authorize_tenant_protocol(login, binding.as_ref())
+    admit_tenant_login_with_admin(login == "admin", login, bound_namespace)
 }
 
 fn stable_id(s: &str) -> u128 {
@@ -247,6 +282,42 @@ mod tests {
             admit_tenant_login("reader", Some("")),
             Err(TenancyError::AccessDenied { .. })
         ));
+    }
+
+    #[test]
+    fn tenant_named_admin_is_not_cluster_admin_with_explicit_grant() {
+        assert!(matches!(
+            admit_tenant_login_with_admin(false, "admin", None),
+            Err(TenancyError::AccessDenied { .. })
+        ));
+        assert!(admit_tenant_login_with_admin(false, "admin", Some("demo")).is_ok());
+        assert!(admit_tenant_login_with_admin(true, "admin", None).is_ok());
+        assert!(matches!(
+            authorize_tenant_protocol_with_admin(false, "admin", None),
+            Err(TenancyError::AccessDenied { .. })
+        ));
+        let role = builtin_admin();
+        let record = crate::registry::NamespaceRecord::new("demo").unwrap();
+        assert!(matches!(
+            authorize_consuming_with_admin(
+                false,
+                "admin",
+                &role,
+                &record,
+                "kv_store",
+                Verb::READ.bits()
+            ),
+            Err(TenancyError::AccessDenied { .. })
+        ));
+        assert!(authorize_consuming_with_admin(
+            true,
+            "admin",
+            &role,
+            &record,
+            "kv_store",
+            Verb::READ.bits()
+        )
+        .is_ok());
     }
 
     #[test]

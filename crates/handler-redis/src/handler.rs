@@ -5,17 +5,19 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use spacestorage_authz::PrincipalStore;
 use spacestorage_commit::{CommitService, ExpectedVersion};
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_types::ContainerCatalog;
+use uuid::Uuid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::block::{BlockKind, BlockRegistry, BlockRequest, effective_timeout, parse_block};
 use crate::commands::{RedisReply, SessionState, dispatch_async, list, stream, zset};
-use crate::pubsub::{PubSubBus, PushFrame};
-use crate::resp::{RespError, RespValue, encode, try_decode};
+use crate::pubsub::{record_slow_disconnect, PubSubBus, PushFrame};
+use crate::resp::{RespError, RespValue, PROTOCOL_LIMIT_MSG, encode, try_decode_limited};
 use crate::session::ConnectionId;
 use crate::stats::RedisStats;
 
@@ -23,6 +25,10 @@ use crate::stats::RedisStats;
 /// this bound. Blocking waits live on the async task, never a worker-thread
 /// sleep (constitution II).
 const BLOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Shipped default when the node does not override (`031` / `contracts/resource-limits.md`).
+const DEFAULT_MAX_FRAME_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Process-unique connection ids for the pub/sub bus (`017` US3).
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -76,7 +82,24 @@ pub struct RedisHandler {
     pub commit: Option<Arc<dyn CommitService>>,
     /// This node's membership id for mutable-key lease presentation (`030` T099).
     pub key_lease_holder: Arc<std::sync::RwLock<Option<spacestorage_types::ContainerId>>>,
+    pub production_profile: bool,
+    pub principals: Option<Arc<PrincipalStore>>,
+    pub namespace_id: Option<Uuid>,
+    /// `031` FR-021: cumulative RESP frame cap for this listener.
+    pub max_frame_bytes: u64,
+    /// `031` FR-022: idle close after protocol peek when no full frame arrives.
+    pub idle_timeout: Duration,
+    /// Awaited before each command so a disabled principal is refused on the
+    /// next request (`031` FR-009).
+    pub identity_refresh: Option<IdentityRefresh>,
 }
+
+/// Awaited cluster-identity refresh installed by the node adapter.
+pub type IdentityRefresh = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl RedisHandler {
     pub fn with_demo(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
@@ -108,7 +131,54 @@ impl RedisHandler {
             vector: None,
             commit: None,
             key_lease_holder: Arc::new(std::sync::RwLock::new(None)),
+            production_profile: false,
+            principals: None,
+            namespace_id: None,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            identity_refresh: None,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: u64) -> Self {
+        self.max_frame_bytes = max_frame_bytes;
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// `031` FR-023: per-subscriber push queue cap (default **1024**).
+    pub fn with_pubsub_queue_depth(mut self, queue_depth: u32) -> Self {
+        self.pubsub = Arc::new(PubSubBus::with_queue_depth(queue_depth));
+        self
+    }
+
+    pub fn with_production_auth(mut self, principals: Arc<PrincipalStore>) -> Self {
+        self.production_profile = true;
+        self.principals = Some(principals);
+        self
+    }
+
+    /// Set the Redis listener's bound namespace name (`031` FR-009/FR-010).
+    /// The node wires the configured starter/declared namespace, never a
+    /// hard-coded `demo`.
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into();
+        self
+    }
+
+    /// Pin the Redis listener namespace id when known at wire time (optional).
+    pub fn with_production_namespace_id(mut self, namespace_id: Uuid) -> Self {
+        self.namespace_id = Some(namespace_id);
+        self
     }
 
     /// Wire the node's one commit service into every connection of this handler.
@@ -200,7 +270,8 @@ impl RedisHandler {
         let _conn = ConnGuard {
             stats: Arc::clone(&self.stats),
         };
-        let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<PushFrame>();
+        let (push_tx, mut push_rx) =
+            tokio::sync::mpsc::channel::<PushFrame>(self.pubsub.queue_depth());
         self.pubsub
             .attach(&self.namespace, connection_id, push_tx);
         // Detach on every exit path (disconnect, cancel, protocol error).
@@ -224,6 +295,8 @@ impl RedisHandler {
             tenancy: self.tenancy.clone(),
             connection_quota: None,
             principal: None,
+            principal_id: None,
+            credential_generation: None,
             profile: self.profile,
             block_registry: Arc::clone(&self.blocking),
             stream_leases: Arc::clone(&self.stream_leases),
@@ -235,6 +308,7 @@ impl RedisHandler {
             node_info: Arc::clone(&self.node_info),
             max_block: self.max_block,
             read_quorum: "one".into(),
+            write_quorum: "two".into(),
             client_name: None,
             vector: self.vector.clone(),
             commit: self.commit.clone(),
@@ -242,17 +316,29 @@ impl RedisHandler {
             expected_version: Mutex::new(None),
             idempotency_token: Mutex::new(None),
             last_commit_report: Mutex::new(None),
+            production_profile: self.production_profile,
+            principals: self.principals.clone(),
+            namespace_id: self.namespace_id,
         };
 
         let mut buf = BytesMut::from(peeked.as_slice());
         let mut read_buf = vec![0u8; 4096];
+        let max_frame = self.max_frame_bytes;
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let mut idle_sleep = Box::pin(tokio::time::sleep_until(idle_deadline));
 
         loop {
             // Drain peeked / buffered frames before blocking on read.
             loop {
-                match try_decode(&mut buf) {
+                match try_decode_limited(&mut buf, max_frame) {
                     Ok(None) => break,
                     Ok(Some(frame)) => {
+                        idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                        idle_sleep.as_mut().reset(idle_deadline);
+                        if let Some(refresh) = self.identity_refresh.as_ref() {
+                            refresh().await;
+                        }
                         let (reply, close) = match handle_frame(&mut session, frame).await {
                             FrameOutcome::Reply(r) => (r, false),
                             FrameOutcome::Block(req) => {
@@ -270,6 +356,15 @@ impl RedisHandler {
                         }
                     }
                     Err(RespError::Incomplete) => break,
+                    Err(RespError::Protocol(msg)) if msg == PROTOCOL_LIMIT_MSG => {
+                        let _ = write_reply(
+                            &mut stream,
+                            &RedisReply::Error(PROTOCOL_LIMIT_MSG.into()),
+                        )
+                        .await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
                     Err(e) => {
                         debug!(error = %e, "resp decode error");
                         let _ = write_reply(
@@ -284,17 +379,86 @@ impl RedisHandler {
 
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = &mut idle_sleep => {
+                    let _ = stream.shutdown().await;
+                    break;
+                }
                 push = push_rx.recv() => {
-                    if let Some(frame) = push {
-                        if write_push(&mut stream, &frame).await.is_err() {
-                            return;
+                    match push {
+                        Some(frame) => {
+                            if let Some(refresh) = self.identity_refresh.as_ref() {
+                                refresh().await;
+                            }
+                            // A disabled or rotated principal must not keep
+                            // receiving Pub/Sub pushes on an open session.
+                            if session.production_profile
+                                && session.authenticated
+                                && !crate::commands::production_session_still_valid(&session)
+                            {
+                                if session.subscribe_mode()
+                                    && session.pubsub.count(
+                                        &session.namespace,
+                                        session.connection_id,
+                                    ) > 0
+                                {
+                                    session.pubsub.detach(
+                                        &session.namespace,
+                                        session.connection_id,
+                                    );
+                                }
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                            if write_push(&mut stream, &frame).await.is_err() {
+                                if session.subscribe_mode()
+                                    && session.pubsub.count(
+                                        &session.namespace,
+                                        session.connection_id,
+                                    ) > 0
+                                {
+                                    record_slow_disconnect();
+                                    session.pubsub.detach(
+                                        &session.namespace,
+                                        session.connection_id,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                        None => {
+                            // Queue closed after saturation disconnect; counter may
+                            // already have been recorded on publish, this is idempotent.
+                            if session.subscribe_mode()
+                                && session.pubsub.count(
+                                    &session.namespace,
+                                    session.connection_id,
+                                ) > 0
+                            {
+                                record_slow_disconnect();
+                                session.pubsub.detach(
+                                    &session.namespace,
+                                    session.connection_id,
+                                );
+                            }
+                            break;
                         }
                     }
                 }
                 n = stream.read(&mut read_buf) => {
                     match n {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => buf.extend_from_slice(&read_buf[..n]),
+                        Ok(n) => {
+                            if buf.len().saturating_add(n) as u64 > max_frame {
+                                let _ = write_reply(
+                                    &mut stream,
+                                    &RedisReply::Error(PROTOCOL_LIMIT_MSG.into()),
+                                )
+                                .await;
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                            buf.extend_from_slice(&read_buf[..n]);
+                        }
                     }
                 }
             }
@@ -365,6 +529,20 @@ async fn handle_frame(session: &mut SessionState, frame: RespValue) -> FrameOutc
     }
     let cmd = args[0].clone();
     let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
+    // A disabled or rotated session must refuse the next command, including
+    // PING/QUIT/RESET (`031` edge, `014` FR-016). AUTH is the re-login path.
+    if session.production_profile
+        && session.authenticated
+        && !cmd.eq_ignore_ascii_case("AUTH")
+        && !crate::commands::production_session_still_valid(session)
+    {
+        session.authenticated = false;
+        let denied = RedisReply::Error("NOAUTH Authentication required.".into());
+        if cmd.eq_ignore_ascii_case("QUIT") {
+            return FrameOutcome::ReplyThenClose(denied);
+        }
+        return FrameOutcome::Reply(denied);
+    }
     // `017` US4 T054: `QUIT` replies `+OK` (from `server::dispatch`) and then
     // closes the connection; the serve loop owns the close.
     if cmd.eq_ignore_ascii_case("QUIT") {
@@ -374,6 +552,16 @@ async fn handle_frame(session: &mut SessionState, frame: RespValue) -> FrameOutc
     // authentication and only on the complete-product profile.
     if session.profile == DialectProfile::CompleteProduct && session.authenticated {
         if let Some(req) = parse_block(&cmd.to_ascii_uppercase(), &rest) {
+            // Blocking verbs skip `dispatch`, which is where the per-command
+            // enablement recheck lives. A disabled or rotated session must not
+            // park or pop (`031` FR-009, `014` FR-016).
+            if session.production_profile && !crate::commands::production_session_still_valid(session)
+            {
+                session.authenticated = false;
+                return FrameOutcome::Reply(RedisReply::Error(
+                    "NOAUTH Authentication required.".into(),
+                ));
+            }
             return FrameOutcome::Block(req);
         }
     }
@@ -415,6 +603,10 @@ async fn run_block(session: &mut SessionState, mut req: BlockRequest) -> RedisRe
     let timeout = effective_timeout(req.timeout, session.max_block);
     let deadline = timeout.map(|t| Instant::now() + t);
     loop {
+        if session.production_profile && !crate::commands::production_session_still_valid(session) {
+            session.authenticated = false;
+            return RedisReply::Error("NOAUTH Authentication required.".into());
+        }
         if let Some(reply) = try_block(session, &req).await {
             return reply;
         }

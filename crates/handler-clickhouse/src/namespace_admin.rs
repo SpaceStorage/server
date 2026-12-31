@@ -4,8 +4,13 @@ use spacestorage_tenancy::TenancyError;
 
 use crate::dispatch::{ClickHouseReply, SessionState};
 
-fn admin_only(login: &str) -> Result<(), ClickHouseReply> {
-    if login == "admin" {
+fn admin_only(session: &SessionState) -> Result<(), ClickHouseReply> {
+    let login = session.principal.as_deref().unwrap_or("");
+    let is_admin = match session.auth.as_ref() {
+        Some(auth) => auth.is_cluster_admin(login),
+        None => session.admin_granted,
+    };
+    if is_admin {
         Ok(())
     } else {
         Err(ClickHouseReply::Error {
@@ -65,9 +70,8 @@ pub async fn try_namespace_admin_sql(
     session: &mut SessionState,
     sql: &str,
 ) -> Option<ClickHouseReply> {
-    let login = session.principal.as_deref().unwrap_or("");
     if let Some(name) = parse_create_database(sql) {
-        if let Err(reply) = admin_only(login) {
+        if let Err(reply) = admin_only(session) {
             return Some(reply);
         }
         let Some(control) = session.namespace_control.as_ref() else {
@@ -92,7 +96,7 @@ pub async fn try_namespace_admin_sql(
         });
     }
     if let Some((old, new)) = parse_rename_database(sql) {
-        if let Err(reply) = admin_only(login) {
+        if let Err(reply) = admin_only(session) {
             return Some(reply);
         }
         let Some(control) = session.namespace_control.as_ref() else {

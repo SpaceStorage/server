@@ -7,7 +7,6 @@ use spacestorage_admin_proto::ErrorBody;
 use spacestorage_authz::{
     EffectiveGrant, SessionToken, SessionTokenStore, affordances_for_grant, csrf_tokens_equal,
 };
-use std::sync::{Arc, RwLock};
 
 pub const SESSION_COOKIE: &str = "ss_session";
 pub const CSRF_HEADER: &str = "x-spacestorage-csrf";
@@ -46,20 +45,44 @@ fn bearer_token(headers: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 
+/// Project cluster-committed session revocations into the local session store.
+///
+/// A follower's supervisor loop also projects these on its periodic tick, but
+/// authorization must not accept a session that is already revoked in the
+/// committed cluster snapshot while waiting for that tick.
+async fn refresh_session_revocations(node: &crate::Node) {
+    let cp = node.controlplane.read().await.clone();
+    let Some(cp) = cp else {
+        return;
+    };
+    let snapshot = cp.cluster_snapshot();
+    if snapshot.session_revocations.is_empty() {
+        return;
+    }
+    if let Ok(mut store) = node.sessions.write() {
+        for hash in snapshot.session_revocations.keys() {
+            store.revoke_hash(hash);
+        }
+    }
+}
+
 pub async fn auth_read(
     headers: &HeaderMap,
-    sessions: &Arc<RwLock<SessionTokenStore>>,
+    node: &crate::Node,
     admin_token: &str,
 ) -> Result<AuthCaller, ErrorBody> {
+    crate::lifecycle::refresh_projected_identity(node).await;
+    let sessions = &node.sessions;
     let token = bearer_token(headers);
     if !token.is_empty() {
         if crate::admin::auth::check_bearer(token, admin_token) {
             return Ok(AuthCaller::AdminToken);
         }
+        refresh_session_revocations(node).await;
         // HMAC `ss1.` bearers validate from the master key alone, so a survivor
         // accepts a session minted on a killed leader without a shared store.
         if let Some(rec) = sessions.read().ok().and_then(|s| s.resolve(token)) {
-            return Ok(AuthCaller::Session(rec));
+            return session_still_authorized(node, rec);
         }
         return Err(ErrorBody {
             code: "unauthorized".into(),
@@ -67,9 +90,10 @@ pub async fn auth_read(
             details: serde_json::json!({}),
         });
     }
+    refresh_session_revocations(node).await;
     if let Ok(store) = sessions.read() {
         if let Some(rec) = resolve_session(&store, headers) {
-            return Ok(AuthCaller::Session(rec));
+            return session_still_authorized(node, rec);
         }
     }
     Err(ErrorBody {
@@ -125,9 +149,11 @@ fn url_parse(s: &str) -> Result<(String, Option<String>, String), ()> {
 
 pub async fn auth_mutate(
     headers: &HeaderMap,
-    sessions: &Arc<RwLock<SessionTokenStore>>,
+    node: &crate::Node,
     admin_token: &str,
 ) -> Result<AuthCaller, ErrorBody> {
+    crate::lifecycle::refresh_projected_identity(node).await;
+    let sessions = &node.sessions;
     let token = bearer_token(headers);
     if !token.is_empty() {
         if crate::admin::auth::check_bearer(token, admin_token) {
@@ -141,6 +167,7 @@ pub async fn auth_mutate(
             details: serde_json::json!({}),
         });
     }
+    refresh_session_revocations(node).await;
     let Ok(store) = sessions.read() else {
         return csrf_err();
     };
@@ -160,6 +187,31 @@ pub async fn auth_mutate(
         .unwrap_or("");
     if !csrf_tokens_equal(&rec.csrf_token, presented) {
         return csrf_err();
+    }
+    session_still_authorized(node, rec)
+}
+
+/// `014` FR-016 / `031` edge: the next admin request re-checks enablement and
+/// credential generation. A session minted before disable must not keep working
+/// on routes that only call `auth()`.
+fn session_still_authorized(
+    node: &crate::Node,
+    rec: SessionToken,
+) -> Result<AuthCaller, ErrorBody> {
+    if crate::handler::effective_grant::is_static_admin_session(&rec) {
+        return Ok(AuthCaller::Session(rec));
+    }
+    let live = node.principals.get_by_id(rec.principal_id).is_some_and(|record| {
+        record.enabled
+            && record.login.as_str() == rec.login
+            && record.credential_generation == rec.generation
+    });
+    if !live {
+        return Err(ErrorBody {
+            code: "unauthorized".into(),
+            message: "principal disabled or credential changed".into(),
+            details: serde_json::json!({}),
+        });
     }
     Ok(AuthCaller::Session(rec))
 }

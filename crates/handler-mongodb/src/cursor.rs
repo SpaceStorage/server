@@ -7,16 +7,32 @@
 use std::collections::HashMap;
 
 use bson::Document;
+use spacestorage_query::document_scan::FindContinuation;
+use spacestorage_types::ContainerId;
 
 use crate::error::MongoError;
 
-/// A materialized cursor.
+/// Continuation state for `find` over a non-document container (`INV-006`).
+#[derive(Debug, Clone)]
+pub struct FallbackKvContinuation {
+    pub container: ContainerId,
+    pub descending: bool,
+    pub skip_remaining: usize,
+    pub limit_remaining: Option<usize>,
+    pub marker: Option<String>,
+    pub pending_keys: Vec<String>,
+    pub pending_pos: usize,
+}
+
+/// A materialized or lazy cursor.
 #[derive(Debug, Clone)]
 pub struct MongoCursor {
     pub namespace: String,
     pub collection: String,
     pub rows: Vec<Document>,
     pub pos: usize,
+    pub lazy: Option<FindContinuation>,
+    pub fallback_kv: Option<FallbackKvContinuation>,
 }
 
 /// Connection-local cursor map. Ids are nonzero `i64`; `0` in a reply means the
@@ -50,6 +66,53 @@ impl CursorMap {
                 collection: collection.into(),
                 rows,
                 pos: 0,
+                lazy: None,
+                fallback_kv: None,
+            },
+        );
+        id
+    }
+
+    /// Insert a lazy cursor whose remaining rows are produced on `getMore`.
+    pub fn insert_lazy(
+        &mut self,
+        namespace: impl Into<String>,
+        collection: impl Into<String>,
+        continuation: FindContinuation,
+    ) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.cursors.insert(
+            id,
+            MongoCursor {
+                namespace: namespace.into(),
+                collection: collection.into(),
+                rows: Vec::new(),
+                pos: 0,
+                lazy: Some(continuation),
+                fallback_kv: None,
+            },
+        );
+        id
+    }
+
+    pub fn insert_fallback_kv(
+        &mut self,
+        namespace: impl Into<String>,
+        collection: impl Into<String>,
+        state: FallbackKvContinuation,
+    ) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.cursors.insert(
+            id,
+            MongoCursor {
+                namespace: namespace.into(),
+                collection: collection.into(),
+                rows: Vec::new(),
+                pos: 0,
+                lazy: None,
+                fallback_kv: Some(state),
             },
         );
         id
@@ -57,6 +120,14 @@ impl CursorMap {
 
     pub fn get(&self, id: i64) -> Option<&MongoCursor> {
         self.cursors.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: i64) -> Option<&mut MongoCursor> {
+        self.cursors.get_mut(&id)
+    }
+
+    pub fn remove(&mut self, id: i64) -> Option<MongoCursor> {
+        self.cursors.remove(&id)
     }
 
     /// Take the next `batch` rows. The cursor is dropped when exhausted.

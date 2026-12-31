@@ -4,6 +4,8 @@ use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use spacestorage_authz::PrincipalStore;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,15 +13,40 @@ type HmacSha256 = Hmac<Sha256>;
 
 const ITERATIONS: u32 = 4096;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct UserStore {
-    /// login → (secret, namespace)
+    /// login → (secret, namespace) — lab/bootstrap mode only.
     users: HashMap<String, (String, String)>,
+    /// Production mode: projected cluster principals + tenancy bindings.
+    production: Option<(Arc<PrincipalStore>, Arc<spacestorage_tenancy::Tenancy>)>,
+}
+
+impl std::fmt::Debug for UserStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserStore")
+            .field("users", &self.users.len())
+            .field("production", &self.production.is_some())
+            .finish()
+    }
 }
 
 impl UserStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn production(
+        principals: Arc<PrincipalStore>,
+        tenancy: Arc<spacestorage_tenancy::Tenancy>,
+    ) -> Self {
+        Self {
+            users: HashMap::new(),
+            production: Some((principals, tenancy)),
+        }
+    }
+
+    pub fn is_production(&self) -> bool {
+        self.production.is_some()
     }
 
     pub fn with_user(
@@ -40,8 +67,59 @@ impl UserStore {
         self.users.get(login)
     }
 
-    pub fn namespace_of(&self, login: &str) -> Option<&str> {
-        self.users.get(login).map(|(_, ns)| ns.as_str())
+    pub fn namespace_of(&self, login: &str) -> Option<String> {
+        if let Some((principals, tenancy)) = &self.production {
+            let record = principals.get(login)?;
+            if !record.enabled {
+                return None;
+            }
+            let id = record.namespace_binding?;
+            return tenancy
+                .registry
+                .lock()
+                .get_by_id(id)
+                .map(|ns| ns.name.clone());
+        }
+        self.users.get(login).map(|(_, ns)| ns.clone())
+    }
+
+    /// Explicit cluster-admin grant. In production this requires an enabled
+    /// projected principal with `cluster_admin = true`; a tenant principal
+    /// whose login happens to be `admin` is not privileged. In the lab store
+    /// only the built-in `admin` login is treated as cluster admin.
+    /// Production sessions re-check this on every request so disable takes
+    /// effect without dropping the TCP connection (`031` FR-009).
+    pub fn principal_still_enabled(&self, login: &str) -> bool {
+        if let Some((principals, _)) = &self.production {
+            return principals.get(login).is_some_and(|record| record.enabled);
+        }
+        self.users.contains_key(login)
+    }
+
+    /// Id and credential generation captured when SCRAM succeeds.
+    pub fn principal_session(&self, login: &str) -> Option<(uuid::Uuid, u64)> {
+        let (principals, _) = self.production.as_ref()?;
+        let record = principals.get(login)?;
+        Some((record.id, record.credential_generation))
+    }
+
+    /// `014` FR-016: later messages require the same id, enablement, and generation.
+    pub fn principal_session_still_valid(&self, id: uuid::Uuid, generation: u64) -> bool {
+        let Some((principals, _)) = &self.production else {
+            return true;
+        };
+        spacestorage_authz::session_still_valid(principals, id, generation).is_some()
+    }
+
+    pub fn is_cluster_admin(&self, login: &str) -> bool {
+        if let Some((principals, _tenancy)) = &self.production {
+            return principals
+                .get(login)
+                .filter(|record| record.enabled)
+                .map(|record| record.cluster_admin)
+                .unwrap_or(false);
+        }
+        login == "admin"
     }
 }
 
@@ -50,7 +128,21 @@ pub fn refuse_tenant_login(
     login: &str,
     bound_namespace: Option<&str>,
 ) -> Result<(), (String, String)> {
-    match spacestorage_tenancy::admit_tenant_login(login, bound_namespace) {
+    refuse_tenant_login_with_admin(login == "admin", login, bound_namespace)
+}
+
+/// Same as [`refuse_tenant_login`] with an explicit authenticated
+/// cluster-admin grant instead of the login string.
+pub fn refuse_tenant_login_with_admin(
+    admin_granted: bool,
+    login: &str,
+    bound_namespace: Option<&str>,
+) -> Result<(), (String, String)> {
+    match spacestorage_tenancy::admit_tenant_login_with_admin(
+        admin_granted,
+        login,
+        bound_namespace,
+    ) {
         Ok(()) => Ok(()),
         Err(err) => {
             let code = if matches!(
@@ -67,14 +159,26 @@ pub fn refuse_tenant_login(
 }
 
 /// A namespace-bound principal may open only that PostgreSQL database.
-/// Cluster `admin` is the only first-binary cross-namespace exception.
+/// A cluster-admin grant is the only first-binary cross-namespace exception.
 pub fn refuse_database_open(
     login: &str,
     bound_namespace: Option<&str>,
     requested_database: &str,
 ) -> Result<(), (String, String)> {
-    refuse_tenant_login(login, bound_namespace)?;
-    if login == "admin" || bound_namespace == Some(requested_database) {
+    refuse_database_open_with_admin(login == "admin", login, bound_namespace, requested_database)
+}
+
+/// Same as [`refuse_database_open`] with an explicit authenticated
+/// cluster-admin grant. A tenant principal named `admin` is still bound to its
+/// own database in production.
+pub fn refuse_database_open_with_admin(
+    admin_granted: bool,
+    login: &str,
+    bound_namespace: Option<&str>,
+    requested_database: &str,
+) -> Result<(), (String, String)> {
+    refuse_tenant_login_with_admin(admin_granted, login, bound_namespace)?;
+    if admin_granted || bound_namespace == Some(requested_database) {
         Ok(())
     } else {
         Err((
@@ -90,7 +194,8 @@ pub struct ScramExchange {
     pub client_nonce: String,
     pub server_nonce: String,
     pub salt: Vec<u8>,
-    pub salted_password: Vec<u8>,
+    pub stored_key: Vec<u8>,
+    pub server_key: Vec<u8>,
     pub auth_message_prefix: String,
 }
 
@@ -115,25 +220,43 @@ pub fn begin_scram(
     if username.is_empty() || client_nonce.is_empty() {
         return Err("invalid client-first".into());
     }
-    let (secret, _ns) = store
-        .get(&username)
-        .cloned()
-        .ok_or_else(|| "unknown user".to_string())?;
-
-    let mut salt = vec![0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
     let mut server_suffix = [0u8; 18];
     rand::thread_rng().fill_bytes(&mut server_suffix);
     let server_nonce = format!("{}{}", client_nonce, base64_encode(&server_suffix));
 
-    let mut salted = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(secret.as_bytes(), &salt, ITERATIONS, &mut salted);
+    let (salt, iterations, stored_key, server_key) = if let Some((principals, _tenancy)) =
+        &store.production
+    {
+        let record = principals
+            .get(&username)
+            .filter(|record| record.enabled)
+            .ok_or_else(|| "unknown user".to_string())?;
+        (
+            record.scram.salt.clone(),
+            record.scram.iterations,
+            record.scram.stored_key.clone(),
+            record.scram.server_key.clone(),
+        )
+    } else {
+        let (secret, _ns) = store
+            .get(&username)
+            .cloned()
+            .ok_or_else(|| "unknown user".to_string())?;
+        let mut salt = vec![0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let mut salted = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(secret.as_bytes(), &salt, ITERATIONS, &mut salted);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored_key = Sha256::digest(&client_key).to_vec();
+        let server_key = hmac_sha256(&salted, b"Server Key");
+        (salt, ITERATIONS, stored_key, server_key)
+    };
 
     let server_first = format!(
         "r={},s={},i={}",
         server_nonce,
         base64_encode(&salt),
-        ITERATIONS
+        iterations
     );
     let exch = ScramExchange {
         auth_message_prefix: format!("{bare},{server_first}"),
@@ -141,7 +264,8 @@ pub fn begin_scram(
         client_nonce,
         server_nonce,
         salt,
-        salted_password: salted.to_vec(),
+        stored_key,
+        server_key,
     };
     Ok((exch, server_first))
 }
@@ -169,11 +293,9 @@ pub fn finish_scram(exch: &ScramExchange, client_final: &str) -> Result<String, 
         exch.auth_message_prefix, client_final_without_proof
     );
 
-    let client_key = hmac_sha256(&exch.salted_password, b"Client Key");
-    let stored_key = Sha256::digest(&client_key);
-    let client_signature = hmac_sha256(stored_key.as_slice(), auth_message.as_bytes());
+    let client_signature = hmac_sha256(&exch.stored_key, auth_message.as_bytes());
     let proof = base64_decode(&proof_b64).map_err(|_| "bad proof".to_string())?;
-    if proof.len() != client_key.len() {
+    if proof.len() != client_signature.len() {
         return Err("proof length".into());
     }
     let mut recovered = proof.clone();
@@ -181,12 +303,18 @@ pub fn finish_scram(exch: &ScramExchange, client_final: &str) -> Result<String, 
         *a ^= *b;
     }
     let recovered_stored = Sha256::digest(&recovered);
-    if recovered_stored.as_slice() != stored_key.as_slice() {
+    // Constant-time: a byte-wise `!=` would leak the stored key through timing.
+    if recovered_stored.len() != exch.stored_key.len()
+        || recovered_stored
+            .as_slice()
+            .ct_eq(exch.stored_key.as_slice())
+            .unwrap_u8()
+            != 1
+    {
         return Err("SCRAM proof invalid".into());
     }
 
-    let server_key = hmac_sha256(&exch.salted_password, b"Server Key");
-    let server_signature = hmac_sha256(&server_key, auth_message.as_bytes());
+    let server_signature = hmac_sha256(&exch.server_key, auth_message.as_bytes());
     Ok(format!("v={}", base64_encode(&server_signature)))
 }
 
@@ -277,6 +405,79 @@ mod tests {
         let (code, msg) = refuse_tenant_login("replication", Some("demo")).unwrap_err();
         assert_eq!(code, "28000");
         assert!(msg.contains("ReplicationNotTenant"), "{msg}");
+    }
+
+    fn production_principal(
+        login: &str,
+        namespace_binding: Option<uuid::Uuid>,
+        cluster_admin: bool,
+        enabled: bool,
+    ) -> spacestorage_authz::PrincipalRecord {
+        let id = uuid::Uuid::new_v4();
+        let mut record = spacestorage_authz::PrincipalRecord {
+            id,
+            login: spacestorage_authz::LoginName::parse(login).unwrap(),
+            scram: spacestorage_authz::principal::ScramVerifier {
+                salt: vec![1, 2, 3],
+                iterations: spacestorage_authz::SCRAM_ITERATIONS_DEFAULT,
+                stored_key: vec![4],
+                server_key: vec![5],
+            },
+            basic: None,
+            digest_ha1: Default::default(),
+            credential_generation: 1,
+            enabled,
+            bootstrap: false,
+            namespace_binding,
+            cluster_admin,
+        };
+        record.set_password("pw", &[], vec![7; 16], 2048);
+        record
+    }
+
+    #[test]
+    fn tenant_named_admin_is_not_cluster_admin_in_production() {
+        let principals = Arc::new(PrincipalStore::new());
+        let tenancy = Arc::new(spacestorage_tenancy::Tenancy::new());
+        let demo = tenancy
+            .registry
+            .lock()
+            .create(spacestorage_authz::Verb::CLUSTER_ADMIN.bits(), "demo")
+            .unwrap()
+            .id;
+        principals.insert(production_principal("admin", Some(demo), false, true));
+        principals.insert(production_principal(
+            "root",
+            None,
+            true,
+            true,
+        ));
+        principals.insert(production_principal(
+            "disabled_admin",
+            None,
+            true,
+            false,
+        ));
+        let users = UserStore::production(Arc::clone(&principals), Arc::clone(&tenancy));
+        assert!(!users.is_cluster_admin("admin"));
+        assert_eq!(users.namespace_of("admin").as_deref(), Some("demo"));
+        assert!(users.is_cluster_admin("root"));
+        assert!(!users.is_cluster_admin("disabled_admin"));
+        assert!(!users.is_cluster_admin("missing"));
+
+        assert!(refuse_database_open_with_admin(
+            false,
+            "admin",
+            Some("demo"),
+            "demo"
+        )
+        .is_ok());
+        let (code, message) =
+            refuse_database_open_with_admin(false, "admin", Some("demo"), "other").unwrap_err();
+        assert_eq!(code, "42501");
+        assert!(message.contains("AccessDenied"), "{message}");
+        assert!(refuse_database_open_with_admin(true, "root", None, "other").is_ok());
+        assert!(refuse_tenant_login_with_admin(false, "admin", None).is_err());
     }
 
     #[test]

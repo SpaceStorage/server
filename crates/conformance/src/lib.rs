@@ -138,7 +138,10 @@ impl LabNode {
     pub async fn shutdown(self) {
         self.node.cancel.cancel();
         self.node.force_cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.run).await;
+        match tokio::time::timeout(Duration::from_secs(60), self.run).await {
+            Ok(Ok(Ok(()))) | Ok(Ok(Err(_))) | Ok(Err(_)) => {}
+            Err(_) => panic!("lab node run task did not finish within shutdown timeout"),
+        }
     }
 
     pub fn write_quorum(&self) -> String {
@@ -504,6 +507,18 @@ pub async fn seed_namespace_binding(
     .expect("RoleBindingPut");
     let snapshot = cp.cluster_snapshot();
     *node.tenancy.roles.lock() = snapshot.tenancy_roles.clone();
+}
+
+/// Seed a cluster principal record matching a conformance-minted session so
+/// fail-closed session validation resolves a live, enabled principal.
+pub async fn seed_session_principal(
+    node: &Arc<Node>,
+    principal_id: Uuid,
+    login: &str,
+    generation: u64,
+) {
+    spacestorage_node::lifecycle::seed_session_principal(node, principal_id, login, generation)
+        .await;
 }
 
 /// Resolve a tenancy namespace id by current registry name.

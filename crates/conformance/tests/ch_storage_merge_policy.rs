@@ -50,6 +50,7 @@ fn node_config(dir: &std::path::Path) -> NodeConfig {
         disable_admin: true,
         disable_admin_http: true,
         clickhouse,
+        mongodb: Default::default(),
         entrypoints: Vec::new(),
         buffers: BTreeMap::new(),
         cluster: ClusterDecl::default(),

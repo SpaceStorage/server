@@ -26,10 +26,28 @@ pub struct Credentials {
 }
 
 /// The product credential store plus the tenant binding for each login.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ClickHouseAuth {
     principals: Arc<PrincipalStore>,
     bindings: HashMap<String, String>,
+    /// Production mode: namespace binding is resolved from the projected
+    /// cluster principal record (`namespace_binding` UUID) through the live
+    /// tenancy registry. No static demo binding exists.
+    tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
+    /// `031` FR-017: the explicit lab bootstrap login (`demo`/`demo` bound to
+    /// `demo`). It is a test/lab identity, never accepted by a production
+    /// `ClickHouseAuth` built with [`ClickHouseAuth::production`].
+    lab_bootstrap: bool,
+}
+
+impl std::fmt::Debug for ClickHouseAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClickHouseAuth")
+            .field("bindings", &self.bindings)
+            .field("production", &self.tenancy.is_some())
+            .field("lab_bootstrap", &self.lab_bootstrap)
+            .finish()
+    }
 }
 
 impl ClickHouseAuth {
@@ -37,7 +55,50 @@ impl ClickHouseAuth {
         Self {
             principals,
             bindings: HashMap::new(),
+            tenancy: None,
+            lab_bootstrap: false,
         }
+    }
+
+    /// `031` T101: production auth backed by the projected cluster
+    /// `PrincipalStore`; each principal's namespace is resolved dynamically
+    /// from its `namespace_binding` through the tenancy registry.
+    pub fn production(
+        principals: Arc<PrincipalStore>,
+        tenancy: Arc<spacestorage_tenancy::Tenancy>,
+    ) -> Self {
+        Self {
+            principals,
+            bindings: HashMap::new(),
+            tenancy: Some(tenancy),
+            lab_bootstrap: false,
+        }
+    }
+
+    pub fn is_production(&self) -> bool {
+        self.tenancy.is_some()
+    }
+
+    /// Whether this store is the explicit non-production lab bootstrap login.
+    pub fn is_lab_bootstrap(&self) -> bool {
+        self.lab_bootstrap
+    }
+
+    /// Whether `login` holds cluster-admin scope. In production this requires
+    /// an enabled projected principal with `cluster_admin = true`; in the
+    /// non-production lab only the explicit bootstrap `admin` login is granted
+    /// it. A tenant principal that happens to be named `admin` does not bypass
+    /// namespace binding or role checks in production.
+    pub fn is_cluster_admin(&self, login: &str) -> bool {
+        if self.tenancy.is_some() {
+            return self
+                .principals
+                .get(login)
+                .filter(|record| record.enabled)
+                .map(|record| record.cluster_admin)
+                .unwrap_or(false);
+        }
+        self.lab_bootstrap && login == "admin"
     }
 
     /// `025` T252: the node-local bootstrap identity. It is an ordinary
@@ -65,11 +126,15 @@ impl ClickHouseAuth {
             credential_generation: 1,
             enabled: true,
             bootstrap: true,
+            namespace_binding: None,
+            cluster_admin: false,
         };
         record.set_password(password, &[], id.as_bytes().to_vec(), 2048);
         let principals = Arc::new(PrincipalStore::new());
         principals.insert(record);
-        Self::new(principals).bind(login, namespace)
+        let mut auth = Self::new(principals).bind(login, namespace);
+        auth.lab_bootstrap = true;
+        auth
     }
 
     /// Confine `login` to `namespace` (FR-CH-234). The binding is the same
@@ -90,8 +155,20 @@ impl ClickHouseAuth {
     }
 
     /// The namespace a login is confined to, if it has a binding.
-    pub fn namespace_of(&self, login: &str) -> Option<&str> {
-        self.bindings.get(login).map(String::as_str)
+    pub fn namespace_of(&self, login: &str) -> Option<String> {
+        if let Some(tenancy) = &self.tenancy {
+            let record = self.principals.get(login)?;
+            if !record.enabled {
+                return None;
+            }
+            let id = record.namespace_binding?;
+            return tenancy
+                .registry
+                .lock()
+                .get_by_id(id)
+                .map(|ns| ns.name.clone());
+        }
+        self.bindings.get(login).cloned()
     }
 }
 
@@ -200,6 +277,8 @@ mod tests {
             credential_generation: 1,
             enabled: true,
             bootstrap: false,
+            namespace_binding: None,
+            cluster_admin: false,
         };
         record.set_password(password, &[], id.as_bytes().to_vec(), 2048);
         record
@@ -210,7 +289,7 @@ mod tests {
         let auth = ClickHouseAuth::bootstrap("demo", "demo", "demo");
         assert!(auth.verify("demo", "demo"));
         assert!(!auth.verify("demo", "wrong"));
-        assert_eq!(auth.namespace_of("demo"), Some("demo"));
+        assert_eq!(auth.namespace_of("demo").as_deref(), Some("demo"));
         let record = auth.principals().get("demo").expect("bootstrap record");
         assert!(record.bootstrap, "the node bootstrap principal is marked");
         assert!(record.enabled);
@@ -225,8 +304,36 @@ mod tests {
         assert!(auth.verify("alice", "alice-pw"));
         assert!(!auth.verify("alice", "wrong"));
         assert!(!auth.verify("missing", "alice-pw"));
-        assert_eq!(auth.namespace_of("alice"), Some("alpha"));
+        assert_eq!(auth.namespace_of("alice").as_deref(), Some("alpha"));
         assert_eq!(auth.namespace_of("bob"), None);
+    }
+
+    #[test]
+    fn tenant_principal_named_admin_is_not_cluster_admin_in_production() {
+        let tenancy = Arc::new(spacestorage_tenancy::Tenancy::new());
+        let store = Arc::new(PrincipalStore::new());
+        store.insert(record("admin", "tenant-pw"));
+        let auth = ClickHouseAuth::production(Arc::clone(&store), Arc::clone(&tenancy));
+        assert!(!auth.is_cluster_admin("admin"));
+        assert!(auth.is_cluster_admin("missing") == false);
+        let mut admin_record = record("root", "root-pw");
+        admin_record.cluster_admin = true;
+        store.insert(admin_record);
+        assert!(auth.is_cluster_admin("root"));
+        // Lab bootstrap keeps its explicit non-production admin convention.
+        let lab = ClickHouseAuth::bootstrap("admin", "demo", "demo");
+        assert!(lab.is_cluster_admin("admin"));
+    }
+
+    #[test]
+    fn query_credentials_allow_empty_password_string_for_http_gate() {
+        assert_eq!(
+            credentials_from_query(Some("demo"), Some("")),
+            Some(Credentials {
+                login: "demo".into(),
+                password: String::new(),
+            })
+        );
     }
 
     #[test]

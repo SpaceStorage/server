@@ -115,10 +115,7 @@ async fn drain<R: AsyncReadExt + Unpin>(stream: &mut R) -> Vec<u8> {
 }
 
 async fn native_connect(addr: std::net::SocketAddr, database: &str) -> (TcpStream, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(&client_hello(database)).await.unwrap();
-    let hello = drain(&mut stream).await;
-    (stream, hello)
+    native_connect_auth(addr, database, "demo", "demo").await
 }
 
 async fn native_query(stream: &mut TcpStream, sql: &str) -> Vec<u8> {
@@ -295,7 +292,13 @@ impl HttpReply {
 }
 
 async fn http_request(addr: std::net::SocketAddr, path: &str, body: &str) -> HttpReply {
-    http_request_with_headers(addr, path, body, &[]).await
+    http_request_with_headers(
+        addr,
+        path,
+        body,
+        &[("Authorization", "Basic ZGVtbzpkZW1v")],
+    )
+    .await
 }
 
 async fn http_request_with_headers(
@@ -1051,48 +1054,68 @@ async fn auth_and_tenant_errors_are_clickhouse_packets() {
         .lock()
         .create(Verb::CLUSTER_ADMIN.bits(), "demo")
         .unwrap();
+    for login in ["demo", "acme"] {
+        tenancy.roles.lock().insert(
+            login.to_string(),
+            Role {
+                name: login.to_string(),
+                scope_kind: ScopeKind::Namespace,
+                verbs: Verb::READ.bits() | Verb::WRITE.bits(),
+                container_ids: Vec::new(),
+            },
+        );
+    }
+    let store = Arc::new(PrincipalStore::new());
+    store.insert(principal_record("demo", "demo"));
+    store.insert(principal_record("acme", "acme"));
+    let auth = Arc::new(
+        ClickHouseAuth::new(store)
+            .bind("demo", "demo")
+            .bind("acme", "acme"),
+    );
 
-    // A table exists in `demo`, the namespace the HTTP smoke path uses.
-    let http = spawn_http_with(engine.clone(), Some(Arc::clone(&tenancy))).await;
+    let http = spawn_http_auth(
+        engine.clone(),
+        Some(Arc::clone(&tenancy)),
+        Some(Arc::clone(&auth)),
+    )
+    .await;
+    let native = spawn_native_auth(engine, Some(Arc::clone(&tenancy)), Some(auth)).await;
     create_and_fill(http.addr).await;
 
-    let native = spawn_native(engine, Some(Arc::clone(&tenancy))).await;
-
-    // An unregistered database is accepted as the session default (documented
-    // handshake policy), but the first statement is refused by name — never
-    // served from another tenant's data.
-    let (mut stream, reply) = native_connect(native.addr, "missing").await;
-    assert_eq!(reply.first(), Some(&0), "Hello succeeds for an unknown name");
-    let refused_unknown = native_query(&mut stream, "SELECT id FROM t").await;
-    assert_eq!(refused_unknown.first(), Some(&2));
-    let mut at = 1usize;
-    let code = i32::from_le_bytes(refused_unknown[at..at + 4].try_into().unwrap());
-    at += 4;
-    assert_eq!(code, 81, "an unregistered database is UNKNOWN_DATABASE");
-    assert_eq!(read_string(&refused_unknown, &mut at), "UNKNOWN_DATABASE");
-    let _ = read_string(&refused_unknown, &mut at); // message
+    // `031` FR-017 / 025 T249: a foreign presented database is `497` at Hello,
+    // before any namespace or descriptor work, never an anonymous fallback.
+    let (stream, refused) = native_connect_auth(native.addr, "missing", "demo", "demo").await;
+    assert_eq!(refused.first(), Some(&2), "Hello refusal is an Exception packet");
     assert_eq!(
-        read_string(&refused_unknown, &mut at),
-        "",
-        "stack_trace is empty"
+        i32::from_le_bytes(refused[1..5].try_into().unwrap()),
+        497,
+        "foreign presented database is ACCESS_DENIED"
     );
-    assert_eq!(refused_unknown[at], 0, "has_nested is always 0");
     drop(stream);
 
-    // Registered tenant, no table of its own: 60 UNKNOWN_TABLE, not demo rows.
-    let (mut acme, hello) = native_connect(native.addr, "acme").await;
-    assert_eq!(hello.first(), Some(&0));
-    let refused = native_query(&mut acme, "SELECT id FROM t").await;
+    // Registered tenant `acme` has no table of its own: 60 UNKNOWN_TABLE, not
+    // demo rows.
+    let (mut acme_native, hello) = native_connect_auth(native.addr, "acme", "acme", "acme").await;
+    assert_eq!(hello.first(), Some(&0), "bound acme Hello succeeds");
+    let refused = native_query(&mut acme_native, "SELECT id FROM t").await;
     assert_eq!(refused.first(), Some(&2));
     let mut at = 1usize;
     let code = i32::from_le_bytes(refused[at..at + 4].try_into().unwrap());
-    assert_eq!(code, 60);
     at += 4;
+    assert_eq!(code, 60);
     assert_eq!(read_string(&refused, &mut at), "UNKNOWN_TABLE");
-    drop(acme);
+    drop(acme_native);
 
-    // HTTP: the same tenant refusal is the exception header + 500.
-    let acme_http = http_request(http.addr, "/?database=acme", "SELECT id FROM t").await;
+    // HTTP: the same tenant refusal is the exception header + 500, no demo rows.
+    let acme = basic_header("acme", "acme");
+    let acme_http = http_request_with_headers(
+        http.addr,
+        "/?database=acme",
+        "SELECT id FROM t",
+        &[("Authorization", acme.as_str())],
+    )
+    .await;
     assert_eq!(acme_http.status, 500);
     assert_eq!(acme_http.header("x-clickhouse-exception-code"), Some("60"));
     assert!(!String::from_utf8_lossy(&acme_http.body).contains("1\ta"));
@@ -1407,13 +1430,14 @@ async fn node_wiring_rejects_bad_credentials_and_binds_tenant() {
     // The shipped bootstrap constructor is a real `014` record bound to `demo`.
     let shipped = bootstrap_clickhouse_auth();
     assert!(shipped.verify("demo", "demo"));
-    assert_eq!(shipped.namespace_of("demo"), Some("demo"));
+    assert_eq!(shipped.namespace_of("demo").as_deref(), Some("demo"));
 
     // No credentials → 516, never the old anonymous `demo` fallback.
-    let anonymous = http_request(
+    let anonymous = http_request_with_headers(
         http.addr,
         "/?database=demo",
         "SELECT id FROM t",
+        &[],
     )
     .await;
     assert_eq!(anonymous.header("x-clickhouse-exception-code"), Some("516"));
@@ -1542,6 +1566,8 @@ fn principal_record(login: &str, password: &str) -> PrincipalRecord {
         credential_generation: 1,
         enabled: true,
         bootstrap: false,
+        namespace_binding: None,
+        cluster_admin: false,
     };
     record.set_password(password, &[], id.as_bytes().to_vec(), 2048);
     record
@@ -1665,6 +1691,7 @@ fn boot_config(dir: &std::path::Path) -> NodeConfig {
         disable_admin: true,
         disable_admin_http: true,
         clickhouse: Default::default(),
+        mongodb: Default::default(),
         entrypoints: Vec::new(),
         buffers: BTreeMap::new(),
         cluster: ClusterDecl::default(),

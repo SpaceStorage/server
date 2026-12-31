@@ -126,6 +126,9 @@ pub struct SqlSessionSettings {
     /// Session write quorum for the next DML (`030`); mirrors read_consistency.
     pub write_consistency: Option<QuorumLevel>,
     pub idempotency_key: Option<IdempotencyToken>,
+    /// Explicit authenticated cluster-admin grant (`031` FR-017), never
+    /// derived from the login string.
+    pub cluster_admin: bool,
 }
 
 fn quorum_level_canonical(level: QuorumLevel) -> String {
@@ -224,6 +227,7 @@ fn build_options(settings: &SqlSessionSettings, principal: Option<&str>) -> Quer
     if let Some(login) = principal {
         options.principal = Some(login.to_string());
     }
+    options.cluster_admin = settings.cluster_admin;
     options
 }
 

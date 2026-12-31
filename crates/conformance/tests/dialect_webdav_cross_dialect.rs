@@ -55,7 +55,7 @@ impl S3Lab {
 async fn boot_cross() -> (WebDavLab, S3Lab) {
     let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
     let dav = support::webdav_live::boot_webdav_over(Arc::clone(&catalog), "demo").await;
-    let handler = S3Handler::with_demo(Arc::clone(&catalog));
+    let handler = S3Handler::with_demo(Arc::clone(&catalog)).with_suite_a_demo_auth();
     let cancel = CancellationToken::new();
     let addr = spawn_s3_handler(handler, cancel.clone()).await;
     (dav, S3Lab { addr, cancel })

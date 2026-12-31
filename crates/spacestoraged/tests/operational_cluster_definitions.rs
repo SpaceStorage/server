@@ -201,6 +201,9 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
             bootstrap: true,
             seed: None,
             join_token: None,
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
         NodePlan {
             name: "def-b".into(),
@@ -208,6 +211,9 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
             bootstrap: false,
             seed: Some("def-a".into()),
             join_token: None,
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
         NodePlan {
             name: "def-c".into(),
@@ -215,6 +221,9 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
             bootstrap: false,
             seed: Some("def-a".into()),
             join_token: None,
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
     ];
     let a = cluster.spawn(&plans[0]);
@@ -225,6 +234,9 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
     for plan in &plans[1..] {
         joiners.push(NodePlan {
             join_token: Some(admin_a.mint_join_token(&plan.name)),
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+            limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
             ..plan.clone()
         });
     }

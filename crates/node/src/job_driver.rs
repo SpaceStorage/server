@@ -230,11 +230,15 @@ pub fn spawn_lifecycle_tick(node: Arc<Node>) {
         tracing::debug!("lifecycle tick deferred: no tokio runtime");
         return;
     };
+    let cancel = node.cancel.clone();
     handle.spawn(async move {
         let mut interval = tokio::time::interval(LIFECYCLE_TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {}
+            }
             let Some(engine) = node.search.clone() else {
                 continue;
             };

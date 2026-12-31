@@ -89,6 +89,7 @@ impl IndexEngine {
         data_stream: Option<&str>,
         write_index: bool,
     ) -> Result<IndexMetadata, SearchError> {
+        let _create_guard = self.create_lock.lock().await;
         super::validate_index_name(name)?;
         if self.indices.read().contains_key(name) {
             return Err(SearchError::IndexAlreadyExists {

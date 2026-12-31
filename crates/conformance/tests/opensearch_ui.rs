@@ -793,7 +793,7 @@ async fn bridge_requires_a_cluster_scoped_session() {
     assert_eq!(status, 401, "the bridge is not anonymous");
 
     // A namespace-scoped session is refused by the bridge, not by the handler.
-    let cookie = mint_namespace_session(&lab, vec!["acme".into()]);
+    let cookie = mint_namespace_session(&lab, vec!["acme".into()]).await;
     let request = format!(
         "GET {BRIDGE}/_cluster/health HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
         ui.host
@@ -993,11 +993,13 @@ fn no_page_ships_for_an_unbacked_capability() {
 
 // ------------------------------------------------------------------ support --
 
-fn mint_namespace_session(lab: &LabNode, scopes: Vec<String>) -> String {
+async fn mint_namespace_session(lab: &LabNode, scopes: Vec<String>) -> String {
+    let principal_id = uuid::Uuid::new_v4();
+    spacestorage_conformance::seed_session_principal(&lab.node, principal_id, "ns_admin", 0).await;
     let mut store = lab.node.sessions.write().unwrap();
     let (hex, record) = store.issue(
-        uuid::Uuid::new_v4(),
-        "ns-admin",
+        principal_id,
+        "ns_admin",
         false,
         0,
         Duration::from_secs(3600),

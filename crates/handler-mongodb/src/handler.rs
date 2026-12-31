@@ -9,10 +9,11 @@ use spacestorage_commit::CommitService;
 use std::task::{Context, Poll};
 
 use bson::{Bson, Document};
+use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{ProtocolFamily, default_timeout, peek_signature};
 use spacestorage_types::ContainerCatalog;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{
@@ -20,6 +21,7 @@ use crate::auth::{
 };
 use crate::command;
 use crate::commit_path;
+use crate::rename::RenamePolicy;
 use crate::cursor::CursorMap;
 use crate::error::MongoError;
 use crate::wire::{self, FrameError, OpMsg};
@@ -28,6 +30,8 @@ use crate::wire::{self, FrameError, OpMsg};
 pub struct Session {
     pub login: Option<String>,
     pub auth_source: Option<String>,
+    principal_id: Option<uuid::Uuid>,
+    credential_generation: Option<u64>,
     pub conversation: Option<ScramConversation>,
     pub cursors: CursorMap,
     /// `j: true` waits for the durability hook, so the per-principal connection
@@ -40,6 +44,8 @@ impl Session {
         Self {
             login: None,
             auth_source: None,
+            principal_id: None,
+            credential_generation: None,
             conversation: None,
             cursors: CursorMap::new(),
             hold: None,
@@ -58,10 +64,24 @@ pub struct MongoDbHandler {
     pub auth: Arc<MongoDbAuth>,
     pub profile: DialectProfile,
     pub commit: Option<Arc<dyn CommitService>>,
+    pub rename_policy: RenamePolicy,
     /// Server default command deadline when the client omits `maxTimeMS`
     /// (FR-MDB-045): 30 s unless a test seam overrides it.
     pub default_timeout: std::time::Duration,
+    /// Awaited before each command (`031` FR-009).
+    pub identity_refresh: Option<IdentityRefresh>,
+    /// `031` FR-027: close an idle connection after handshake.
+    pub idle_timeout: std::time::Duration,
 }
+
+const DEFAULT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Awaited cluster-identity refresh installed by the node adapter.
+pub type IdentityRefresh = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl MongoDbHandler {
     pub fn new(catalog: Arc<RwLock<ContainerCatalog>>, auth: Arc<MongoDbAuth>) -> Self {
@@ -71,8 +91,21 @@ impl MongoDbHandler {
             auth,
             profile: DialectProfile::CompleteProduct,
             commit: None,
+            rename_policy: RenamePolicy::default(),
             default_timeout: std::time::Duration::from_secs(30),
+            identity_refresh: None,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     pub fn with_limits(
@@ -86,8 +119,16 @@ impl MongoDbHandler {
             auth,
             profile: DialectProfile::CompleteProduct,
             commit: None,
+            rename_policy: RenamePolicy::default(),
             default_timeout: std::time::Duration::from_secs(30),
+            identity_refresh: None,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
+    }
+
+    pub fn with_rename_policy(mut self, policy: RenamePolicy) -> Self {
+        self.rename_policy = policy;
+        self
     }
 
     /// Wire the node's neutral commit service (`030` phase 8).
@@ -151,55 +192,89 @@ impl MongoDbHandler {
         };
 
         let mut session = Session::new();
-        loop {
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let max_message = self.limits.limits().max_query_text;
+        let max_buf = max_message.saturating_add(wire::HEADER_LEN as u64);
+        let mut buf = BytesMut::new();
+        if conn.pos < conn.pending.len() {
+            buf.extend_from_slice(&conn.pending[conn.pos..]);
+            conn.pos = conn.pending.len();
+        }
+        let mut read_buf = [0u8; 8192];
+        'conn: loop {
             if cancel.is_cancelled() {
                 break;
             }
-            let read = tokio::select! {
+            loop {
+                let decoded = match wire::try_decode_buffered_op_msg(&mut buf, max_message) {
+                    Ok(result) => result,
+                    Err(FrameError::Io(_)) => break 'conn,
+                    Err(_) => break 'conn,
+                };
+                let Some(read) = decoded else {
+                    break;
+                };
+                idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                let msg = match read {
+                    Ok(msg) => msg,
+                    Err(FrameError::Oversize { .. }) => {
+                        let err = MongoError::limit_exceeded("query_text");
+                        let _ = writer
+                            .write_all(&wire::encode_reply(0, 0, &err.into_document()))
+                            .await;
+                        break 'conn;
+                    }
+                    Err(FrameError::Io(_)) => break 'conn,
+                    Err(FrameError::RefusedOpcode(name)) => {
+                        let err = MongoError::not_supported_with_code(
+                            crate::error::PROTOCOL_ERROR,
+                            name,
+                        );
+                        let _ = writer
+                            .write_all(&wire::encode_reply(0, 0, &err.into_document()))
+                            .await;
+                        break 'conn;
+                    }
+                    Err(_) => {
+                        let err = MongoError::protocol_mismatch();
+                        let _ = writer
+                            .write_all(&wire::encode_reply(0, 0, &err.into_document()))
+                            .await;
+                        break 'conn;
+                    }
+                };
+                let request_id = msg.header.request_id;
+                if let Some(refresh) = self.identity_refresh.as_ref() {
+                    refresh().await;
+                }
+                let (reply, close) = self.dispatch(&mut session, &msg).await;
+                let _ = writer
+                    .write_all(&wire::encode_reply(request_id, request_id, &reply))
+                    .await;
+                if close {
+                    break 'conn;
+                }
+            }
+            tokio::select! {
                 _ = cancel.cancelled() => break,
-                read = wire::read_op_msg(&mut conn, self.limits.limits().max_query_text) => read,
-            };
-            let msg = match read {
-                Ok(None) => break,
-                Ok(Some(Ok(msg))) => msg,
-                Ok(Some(Err(FrameError::Oversize { .. }))) => {
-                    // FR-MDB-100: refuse before any section is decoded, then
-                    // close. The bytes are never truncated into a document.
-                    let err = MongoError::limit_exceeded("query_text");
-                    let _ = writer
-                        .write_all(&wire::encode_reply(0, 0, &err.into_document()))
-                        .await;
-                    break;
+                _ = tokio::time::sleep_until(idle_deadline) => break,
+                n = conn.read(&mut read_buf) => {
+                    match n {
+                        Ok(0) => break,
+                        Err(_) => break,
+                        Ok(n) => {
+                            if buf.len().saturating_add(n) as u64 > max_buf {
+                                let err = MongoError::limit_exceeded("query_text");
+                                let _ = writer
+                                    .write_all(&wire::encode_reply(0, 0, &err.into_document()))
+                                    .await;
+                                break;
+                            }
+                            buf.extend_from_slice(&read_buf[..n]);
+                        }
+                    }
                 }
-                Ok(Some(Err(FrameError::Io(_)))) => break,
-                Ok(Some(Err(FrameError::RefusedOpcode(name)))) => {
-                    // FR-MDB-003: the refusal names the legacy opcode (incl.
-                    // `OP_COMPRESSED`) and the connection closes.
-                    let err = MongoError::not_supported_with_code(
-                        crate::error::PROTOCOL_ERROR,
-                        name,
-                    );
-                    let _ = writer
-                        .write_all(&wire::encode_reply(0, 0, &err.into_document()))
-                        .await;
-                    break;
-                }
-                Ok(Some(Err(_))) => {
-                    let err = MongoError::protocol_mismatch();
-                    let _ = writer
-                        .write_all(&wire::encode_reply(0, 0, &err.into_document()))
-                        .await;
-                    break;
-                }
-                Err(_) => break,
-            };
-            let request_id = msg.header.request_id;
-            let (reply, close) = self.dispatch(&mut session, &msg).await;
-            let _ = writer
-                .write_all(&wire::encode_reply(request_id, request_id, &reply))
-                .await;
-            if close {
-                break;
             }
         }
         drop(entrypoint);
@@ -234,6 +309,30 @@ impl MongoDbHandler {
         }
         let scope = command::database_scope(name);
         let database = command::command_database(&msg.body).unwrap_or("admin");
+        // `031` FR-009: a principal disabled after SASL must not keep using
+        // this connection. `listDatabases` and `getLog` previously trusted the
+        // session login without re-reading the projected store.
+        if let Some(login) = session.login.as_deref() {
+            let live = match (session.principal_id, session.credential_generation) {
+                (Some(id), Some(generation)) => spacestorage_authz::session_still_valid(
+                    self.auth.principals(),
+                    id,
+                    generation,
+                )
+                .is_some(),
+                // Production sessions must carry the id captured at SASL.
+                _ if self.auth.projected_bindings_handle().is_some() => false,
+                // Lab bootstrap sessions have no cluster principal id.
+                _ => self.auth.record(login).is_some(),
+            };
+            if !live {
+                session.login = None;
+                session.auth_source = None;
+                session.principal_id = None;
+                session.credential_generation = None;
+                return (MongoError::unauthorized(database).into_document(), false);
+            }
+        }
         match scope {
             DatabaseScope::Exempt => (self.exempt_command(name, session, msg), false),
             DatabaseScope::AuthSource => (self.auth_command(name, session, msg), false),
@@ -320,22 +419,31 @@ impl MongoDbHandler {
             Ok(p) => p,
             Err(e) => return e.into_document(),
         };
+        let record = self.auth.record(&proof.login);
+        let admin_granted = record
+            .as_ref()
+            .map(|r| r.cluster_admin)
+            .unwrap_or(false);
         // 1. Product tenant admission (tenancy helper, shared with other ports).
-        if spacestorage_tenancy::admit_tenant_login(&proof.login, Some(&proof.auth_source)).is_err()
+        if spacestorage_tenancy::admit_tenant_login_with_admin(
+            admin_granted,
+            &proof.login,
+            Some(&proof.auth_source),
+        )
+        .is_err()
         {
             return MongoError::authentication_failed().into_document();
         }
-        // 2. The handler's own namespace-resolution check. `admit_tenant_login`
-        //    accepts an unbound `admin` by design; this protocol does not
-        //    (FR-MDB-023), so the session needs a concrete binding.
+        // 2. The handler's own namespace-resolution check. This protocol
+        //    requires a concrete binding even for the product `admin`
+        //    (FR-MDB-023).
         if !self.auth.has_binding(&proof.login)
             || !self.auth.authorizes(&proof.login, &proof.auth_source)
         {
             return MongoError::authentication_failed().into_document();
         }
-        let principal_id = self
-            .auth
-            .record(&proof.login)
+        let principal_id = record
+            .as_ref()
             .map(|r| r.id.to_string())
             .unwrap_or_else(|| proof.login.clone());
         // RFC 5802 server-final-message; a bare base64 signature is a client
@@ -347,6 +455,10 @@ impl MongoDbHandler {
                 session.conversation = None;
                 session.login = Some(proof.login);
                 session.auth_source = Some(proof.auth_source);
+                if let Some(record) = record.as_ref() {
+                    session.principal_id = Some(record.id);
+                    session.credential_generation = Some(record.credential_generation);
+                }
                 command::sasl_continue_reply(server_final.as_bytes(), true)
             }
             Err(_) => MongoError::connection_limit("connections_principal").into_document(),
@@ -386,6 +498,7 @@ impl MongoDbHandler {
         command::rename_collection(
             &self.catalog,
             self.commit.clone(),
+            self.rename_policy,
             source_namespace,
             source_name,
             target_namespace,
@@ -502,11 +615,14 @@ impl MongoDbHandler {
                 database,
                 msg.body.get_bool("nameOnly").unwrap_or(false),
             ),
-            "listDatabases" => command::list_databases(
-                &self.catalog,
-                self.auth.namespaces_of(login),
-                msg.body.get_bool("nameOnly").unwrap_or(false),
-            ),
+            "listDatabases" => {
+                let namespaces = self.auth.namespaces_for_login(login);
+                command::list_databases(
+                    &self.catalog,
+                    &namespaces,
+                    msg.body.get_bool("nameOnly").unwrap_or(false),
+                )
+            }
             "collStats" => {
                 let collection = msg.body.get_str("collStats").unwrap_or_default();
                 command::coll_stats(&self.catalog, database, collection)
@@ -612,7 +728,14 @@ impl MongoDbHandler {
             }
             "getMore" => {
                 let collection = msg.body.get_str("collection").unwrap_or_default();
-                command::get_more(database, collection, &msg.body, &mut session.cursors)
+                command::get_more(
+                    &self.catalog,
+                    &self.limits,
+                    database,
+                    collection,
+                    &msg.body,
+                    &mut session.cursors,
+                )
             }
             "killCursors" => {
                 let collection = msg.body.get_str("killCursors").unwrap_or_default();

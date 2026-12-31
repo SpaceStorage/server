@@ -43,7 +43,7 @@ fn pubsub_sharded_and_normal_forms_share_one_bus() {
     let bus = Arc::new(PubSubBus::new());
     let mut sub = session(&bus, 1);
     let mut publisher = session(&bus, 2);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
     bus.attach(&sub.namespace.clone(), ConnectionId(1), tx);
 
     // SSUBSCRIBE registers the sharded channel on the same bus as normal
@@ -78,7 +78,7 @@ fn pubsub_delivery_is_namespace_scoped() {
     other_ns.namespace = "ns-b".into();
     let mut same_ns = session(&bus, 3);
     same_ns.namespace = "ns-a".into();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
     bus.attach("ns-a", ConnectionId(1), tx);
 
     dispatch(&mut sub, "SUBSCRIBE", &["ch"]);
@@ -102,7 +102,7 @@ fn pubsub_pattern_delivery_includes_matched_pattern() {
     let bus = Arc::new(PubSubBus::new());
     let mut sub = session(&bus, 1);
     let mut publisher = session(&bus, 2);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
     bus.attach(&sub.namespace.clone(), ConnectionId(1), tx);
 
     dispatch(&mut sub, "PSUBSCRIBE", &["news.*"]);

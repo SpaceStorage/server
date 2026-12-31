@@ -2,7 +2,8 @@
 
 use spacestorage_authz::Verb;
 use spacestorage_conformance::{
-    boot_tenancy_one_node, seed_namespace_binding, seed_namespace_role, LAB_ADMIN_TOKEN,
+    boot_tenancy_one_node, seed_namespace_binding, seed_namespace_role, seed_session_principal,
+    LAB_ADMIN_TOKEN,
 };
 use std::time::Duration;
 use uuid::Uuid;
@@ -28,9 +29,13 @@ async fn login_cookie(port: u16) -> (String, String) {
     (host, cookie)
 }
 
-fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, principal_id: Uuid) -> String {
+async fn mint_namespace_session(
+    node: &std::sync::Arc<spacestorage_node::Node>,
+    principal_id: Uuid,
+) -> String {
+    seed_session_principal(node, principal_id, "ns_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
-    let (hex, _) = store.issue(principal_id, "ns-admin", false, 0, Duration::from_secs(3600));
+    let (hex, _) = store.issue(principal_id, "ns_admin", false, 0, Duration::from_secs(3600));
     format!("ss_session={hex}")
 }
 
@@ -61,7 +66,7 @@ async fn namespace_admin_cluster_monitoring_forbidden() {
     seed_namespace_role(&lab.node, "metrics", Verb::METRICS_READ.bits()).await;
     let principal_id = Uuid::new_v4();
     seed_namespace_binding(&lab.node, principal_id, "acme", "metrics").await;
-    let cookie = mint_namespace_session(&lab.node, principal_id);
+    let cookie = mint_namespace_session(&lab.node, principal_id).await;
     let st = http_get(port, &host, &cookie, "/v1/ui/monitoring").await;
     assert_eq!(st, 403);
     let st2 = http_get(port, &host, &cookie, "/v1/ui/monitoring/namespaces/acme").await;

@@ -16,6 +16,9 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 subtle = { workspace = true }
 parking_lot = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tokio-rustls = { workspace = true }
 bytes = { workspace = true }
 uuid = { workspace = true }
 

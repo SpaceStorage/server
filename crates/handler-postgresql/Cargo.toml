@@ -14,6 +14,7 @@ query-distributed = ["spacestorage-query/query-distributed"]
 [dependencies]
 spacestorage-compat = { path = "../compat" }
 spacestorage-tenancy = { path = "../tenancy" }
+spacestorage-authz = { path = "../authz" }
 spacestorage-types = { path = "../types" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
@@ -28,6 +29,7 @@ uuid = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 pbkdf2 = { workspace = true }
+subtle = { workspace = true }
 rand = { workspace = true }
 async-trait = { workspace = true }
 

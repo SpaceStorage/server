@@ -18,7 +18,7 @@ use spacestorage_protocol_core::{
 };
 use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_search::index::IndexEngine;
-use spacestorage_search::security::SecurityModel;
+use spacestorage_search::security::{CredentialKind, SecurityModel};
 use spacestorage_search::{SearchOptions, SyncMode};
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -56,7 +56,22 @@ pub struct ElasticsearchHandler {
     /// is wired into the node yet); when present no route accepts `demo:demo`.
     pub security: Option<Arc<SecurityModel>>,
     demo_data_dir: Option<PathBuf>,
+    /// Awaited before each request (`031` FR-009).
+    pub identity_refresh: Option<IdentityRefresh>,
+    /// `031` FR-027: close an idle keep-alive connection.
+    pub idle_timeout: std::time::Duration,
+    /// `031` FR-027: configurable HTTP body cap.
+    pub max_body_bytes: usize,
 }
+
+const DEFAULT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
+/// Awaited cluster-identity refresh installed by the node adapter.
+pub type IdentityRefresh = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl Drop for ElasticsearchHandler {
     fn drop(&mut self) {
@@ -102,7 +117,31 @@ impl ElasticsearchHandler {
             search_absent_reason: None,
             security: None,
             demo_data_dir: None,
+            identity_refresh: None,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_body_bytes: crate::http::request::DEFAULT_BODY_LIMIT,
         }
+    }
+
+    /// Bind this listener to the cluster starter/declared namespace (`031` FR-009).
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into();
+        self
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
     }
 
     /// Wire a shared search engine into every connection of this handler.
@@ -173,9 +212,13 @@ impl ElasticsearchHandler {
             security: self.security.clone(),
             security_principal: None,
             current_task: None,
+            max_body_bytes: self.max_body_bytes,
         };
 
-        let limits = HttpLimits::default();
+        let limits = HttpLimits {
+            max_body_bytes: self.max_body_bytes,
+            ..HttpLimits::default()
+        };
         let mut parser = RequestParser::new(limits);
         if parser.feed(&peeked).is_err() {
             let _ = write_transport_error(&mut writer, HttpError::header_fields_too_large(
@@ -185,6 +228,8 @@ impl ElasticsearchHandler {
             return;
         }
 
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
         loop {
             let request = loop {
                 if cancel.is_cancelled() {
@@ -217,6 +262,7 @@ impl ElasticsearchHandler {
                 let mut chunk = [0u8; 16 * 1024];
                 let read = tokio::select! {
                     _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep_until(idle_deadline) => return,
                     read = reader.read(&mut chunk) => read,
                 };
                 match read {
@@ -230,7 +276,11 @@ impl ElasticsearchHandler {
                     Err(_) => return,
                 }
             };
+            idle_deadline = tokio::time::Instant::now() + idle_timeout;
 
+            if let Some(refresh) = self.identity_refresh.as_ref() {
+                refresh().await;
+            }
             let (bytes, close) = respond(&mut session, request).await;
             if writer.write_all(&bytes).await.is_err() {
                 return;
@@ -284,11 +334,83 @@ async fn respond(session: &mut SessionState, mut request: ParsedRequest) -> (Vec
 
     let (user, namespace, principal) = match session.security.clone() {
         Some(model) => match model.authenticate(&headers) {
-            Ok(principal) => (
-                principal.login.clone(),
-                session.namespace.clone(),
-                Some(principal),
-            ),
+            Ok(principal) => {
+                if let Some(tenancy) = model.tenancy() {
+                    let namespace_provisioned = {
+                        let registry = tenancy.registry.lock();
+                        registry.get_by_name(session.namespace.as_str()).is_some()
+                    };
+                    if !namespace_provisioned {
+                        return (
+                            render(error_reply(
+                                HttpError::forbidden(format!(
+                                    "namespace [{}] is not provisioned",
+                                    session.namespace
+                                )),
+                                &params,
+                            )),
+                            close,
+                        );
+                    }
+                    let enabled_tenants = {
+                        let registry = tenancy.registry.lock();
+                        registry
+                            .get_by_name(session.namespace.as_str())
+                            .map(|record| {
+                                model
+                                    .principals()
+                                    .enabled_tenant_count_for_namespace(record.id)
+                            })
+                            .unwrap_or(0)
+                    };
+                    if enabled_tenants == 0 {
+                        return (
+                            render(error_reply(
+                                HttpError::forbidden(format!(
+                                    "namespace [{}] has no provisioned tenant principal",
+                                    session.namespace
+                                )),
+                                &params,
+                            )),
+                            close,
+                        );
+                    }
+                    let bound_namespace = match principal.kind {
+                        CredentialKind::Basic => {
+                            let binding = model
+                                .principals()
+                                .get(&principal.login)
+                                .and_then(|record| record.namespace_binding);
+                            binding.and_then(|id| {
+                                let registry = tenancy.registry.lock();
+                                registry.get_by_id(id).map(|record| record.name.clone())
+                            })
+                        }
+                        CredentialKind::Bearer | CredentialKind::ApiKey => principal
+                            .access_key
+                            .as_deref()
+                            .and_then(|id| model.keys().lookup(id))
+                            .and_then(|record| record.namespace),
+                    };
+                    if bound_namespace.as_deref() != Some(session.namespace.as_str()) {
+                        return (
+                            render(error_reply(
+                                HttpError::forbidden(format!(
+                                    "credential is not bound to namespace [{}]",
+                                    session.namespace
+                                )),
+                                &params,
+                            )),
+                            close,
+                        );
+                    }
+                }
+                (
+                    principal.login.clone(),
+                    session.namespace.clone(),
+                    Some(principal),
+                )
+            }
             Err(error) => {
                 return (
                     render(error_reply(HttpError::security(error.reason), &params)),
@@ -305,7 +427,8 @@ async fn respond(session: &mut SessionState, mut request: ParsedRequest) -> (Vec
     session.security_principal = principal;
 
     if session.connection_quota.is_none() {
-        match spacestorage_tenancy::bind_namespace_session(
+        match spacestorage_tenancy::bind_namespace_session_with_admin(
+            false,
             session.tenancy.as_ref(),
             &user,
             session.namespace.as_str(),
@@ -345,12 +468,12 @@ async fn respond(session: &mut SessionState, mut request: ParsedRequest) -> (Vec
     if let Err(error) = check_content_type(&headers) {
         return (render(error_reply(error, &params)), close);
     }
-    match decode_request(&headers, &request.body) {
+    match decode_request(&headers, &request.body, session.max_body_bytes) {
         Ok(Some(decoded)) => request.body = decoded,
         Ok(None) => {}
         Err(error) => return (render(error_reply(error, &params)), close),
     }
-    let body_limit = HttpLimits::default().max_body_bytes;
+    let body_limit = session.max_body_bytes;
     if request.body.len() > body_limit {
         return (
             render(error_reply(
@@ -784,7 +907,7 @@ mod tests {
             .write_all(
                 format!(
                     "POST /_bulk HTTP/1.1\r\nHost: localhost\r\n{AUTH}\
-                     Content-Length: 3000000\r\nConnection: close\r\n\r\n"
+                     Content-Length: 16777217\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )

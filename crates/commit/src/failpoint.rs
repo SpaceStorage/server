@@ -62,11 +62,29 @@ fn block_at_site_inner(site: &str) {
     {
         let _ = writeln!(file, "{site}");
     }
-    let Ok(mut reader) = OpenOptions::new().read(true).open(&fifo) else {
-        return;
-    };
-    let mut byte = [0u8; 1];
-    let _ = reader.read(&mut byte);
+    // Opening the fifo and reading the release byte both block. Doing that on a
+    // Tokio worker stalls accept loops on a small runtime (`threads 2` in the
+    // process harness): the paused rename then leaves admin HTTP unanswered.
+    block_without_stalling_runtime(|| {
+        let Ok(mut reader) = OpenOptions::new().read(true).open(&fifo) else {
+            return;
+        };
+        let mut byte = [0u8; 1];
+        let _ = reader.read(&mut byte);
+    });
+}
+
+/// Run a blocking failpoint wait without occupying a multi-thread Tokio worker.
+#[cfg(debug_assertions)]
+fn block_without_stalling_runtime(wait: impl FnOnce()) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            tokio::task::block_in_place(wait);
+        }
+        _ => wait(),
+    }
 }
 
 #[cfg(test)]

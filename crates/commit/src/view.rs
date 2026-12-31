@@ -1,10 +1,12 @@
 //! Level arithmetic over the committed replica view.
 //!
 //! Every count is over `pinned_in_domain`: the pinned replicas of the applied
-//! generation that are admitted and in the container's source `quorum_domain`,
-//! durable plus memory. The narrowing happens in `NodeCommit` when it builds the
-//! view, so a [`ReplicaView`] can only hold in-domain pins. Nothing else is
-//! counted — not process count, not voter count, not a protocol constant.
+//! generation in the container's source `quorum_domain`, durable plus memory.
+//! A pinned replica that is missing or not admitted stays in the denominator;
+//! `admitted` only decides whether the coordinator can dial it (INV-003). The
+//! narrowing happens in `NodeCommit` when it builds the view, so a
+//! [`ReplicaView`] can only hold in-domain pins. Nothing else is counted — not
+//! process count, not voter count, not a protocol constant.
 
 use crate::CommitError;
 use serde::{Deserialize, Serialize};
@@ -60,7 +62,7 @@ impl ReplicaView {
         }
     }
 
-    /// The pins of the applied generation, admitted and in the source domain.
+    /// The pins of the applied generation in the source domain (admitted or not).
     pub fn pinned(&self) -> &[PinnedReplica] {
         &self.pinned
     }

@@ -38,7 +38,10 @@ impl VersionedValue {
         }
     }
 
-    /// Body equality ignores `op_id` (the idempotency key is compared separately).
+    /// Body equality ignores `op_id` (the idempotency key is compared separately)
+    /// and `placement_generation` (placement metadata, not client body): a
+    /// drain/rebalance copy re-stamps a row under the current placement
+    /// generation while keeping the same `op_id` and body.
     pub fn same_body(&self, other: &Self) -> bool {
         self.container_id == other.container_id
             && self.key == other.key
@@ -47,7 +50,6 @@ impl VersionedValue {
             && self.hlc == other.hlc
             && self.storage_mode == other.storage_mode
             && self.domain == other.domain
-            && self.placement_generation == other.placement_generation
             && self.idempotency == other.idempotency
     }
 
@@ -207,6 +209,23 @@ mod tests {
     fn same_op_same_body_is_duplicate() {
         let incoming = put(1, 10, b"v");
         let stored = VersionedValue::from_record(&incoming);
+        assert_eq!(
+            apply_record(Some(&stored), &incoming).unwrap(),
+            ApplyOutcome::Duplicate
+        );
+    }
+
+    #[test]
+    fn same_op_same_body_restamped_generation_is_duplicate() {
+        let stored = VersionedValue::from_record(&put(1, 10, b"v"));
+        let mut incoming = put(1, 10, b"v");
+        if let ReplicationRecord::Put {
+            placement_generation,
+            ..
+        } = &mut incoming
+        {
+            *placement_generation = 2;
+        }
         assert_eq!(
             apply_record(Some(&stored), &incoming).unwrap(),
             ApplyOutcome::Duplicate

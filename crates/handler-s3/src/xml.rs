@@ -21,6 +21,31 @@ pub fn s3_bucket_list_name(canonical: &str) -> String {
     }
 }
 
+/// Hidden system containers (`.` or `__` prefix) are not exposed on client S3 routes.
+pub fn is_hidden_system_container(name: &str) -> bool {
+    name.starts_with('.') || name.starts_with("__")
+}
+
+/// Decode a client-facing bucket name (`x--<hex>` or DNS-valid) to the catalog name.
+pub fn s3_bucket_canonical_from_client(name: &str) -> Option<String> {
+    if let Some(hexpart) = name.strip_prefix("x--") {
+        let bytes = hex::decode(hexpart).ok()?;
+        String::from_utf8(bytes).ok()
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Refuse client access when the bucket names a hidden system container.
+pub fn client_hidden_bucket_refusal(bucket: &str) -> Option<(&'static str, String)> {
+    let canonical = s3_bucket_canonical_from_client(bucket)?;
+    if is_hidden_system_container(&canonical) {
+        Some(("NoSuchBucket", bucket.to_string()))
+    } else {
+        None
+    }
+}
+
 pub fn list_buckets_xml(buckets: &[(String, String)]) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Buckets>",
@@ -122,11 +147,34 @@ pub fn list_parts_xml(upload_id: &str, parts: &[(u32, String)]) -> String {
     xml
 }
 
-pub fn list_multipart_uploads_xml(bucket: &str, uploads: &[(String, String, String)]) -> String {
+pub fn list_multipart_uploads_xml(
+    bucket: &str,
+    uploads: &[(String, String, String)],
+    max_uploads: usize,
+    key_marker: &str,
+    upload_id_marker: &str,
+    is_truncated: bool,
+    next_key_marker: Option<&str>,
+    next_upload_id_marker: Option<&str>,
+) -> String {
     let mut xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult><Bucket>{}</Bucket><Uploads>",
-        xml_escape(bucket)
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult>\
+         <Bucket>{}</Bucket><KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker>\
+         <MaxUploads>{}</MaxUploads><IsTruncated>{}</IsTruncated>",
+        xml_escape(bucket),
+        xml_escape(key_marker),
+        xml_escape(upload_id_marker),
+        max_uploads,
+        is_truncated
     );
+    if let (Some(key), Some(id)) = (next_key_marker, next_upload_id_marker) {
+        xml.push_str(&format!(
+            "<NextKeyMarker>{}</NextKeyMarker><NextUploadIdMarker>{}</NextUploadIdMarker>",
+            xml_escape(key),
+            xml_escape(id)
+        ));
+    }
+    xml.push_str("<Uploads>");
     for (key, upload_id, _) in uploads {
         xml.push_str(&format!(
             "<Upload><Key>{}</Key><UploadId>{}</UploadId></Upload>",

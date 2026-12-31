@@ -30,11 +30,22 @@ fn restore_acknowledged_values_onto_fresh_data_directory() {
 
     let mut pg = PgClient::connect(cluster.postgresql_addr(0))
         .unwrap_or_else(|e| cluster.panic_with_logs(&e));
-    pg.query("CREATE TABLE IF NOT EXISTS demo.t (id text PRIMARY KEY, v text)")
+    let created = pg
+        .query("CREATE TABLE IF NOT EXISTS demo.t (id text PRIMARY KEY, v text)")
         .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+    assert!(
+        created.error.is_none(),
+        "postgres CREATE TABLE error: {}",
+        created.error_text()
+    );
     let inserted = pg
         .query("INSERT INTO demo.t (id, v) VALUES ('1', 'pg-row')")
         .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+    assert!(
+        inserted.error.is_none(),
+        "postgres INSERT error: {}",
+        inserted.error_text()
+    );
     assert_eq!(inserted.tag, "INSERT 0 1", "postgres INSERT must ack");
 
     let s3_key = "restore-object";
@@ -56,6 +67,9 @@ fn restore_acknowledged_values_onto_fresh_data_directory() {
             bootstrap: true,
             seed: None,
             join_token: None,
+            production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
         &snapshot,
     );
@@ -84,6 +98,70 @@ fn restore_acknowledged_values_onto_fresh_data_directory() {
     assert_eq!(got.body(), s3_body);
 }
 
+/// Qualified `schema.table` SQL must commit under the table container identity,
+/// not the first identifier segment, so boot restore projects rows onto `demo/t`.
+#[test]
+fn postgresql_qualified_table_row_survives_two_restarts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let root = tempfile::tempdir().expect("temp root");
+    let mut cluster = boot_three_surfaces(&root);
+    let node = 0usize;
+
+    let mut pg = PgClient::connect(cluster.postgresql_addr(node))
+        .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+    pg.query("CREATE TABLE IF NOT EXISTS demo.t (id text PRIMARY KEY, v text)")
+        .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+    pg.query("INSERT INTO demo.t (id, v) VALUES ('1', 'pg-row')")
+        .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+
+    let table_id = spacestorage_types::container_id_for("demo", "t");
+    let versions = std::fs::read_to_string(
+        cluster
+            .data_dir(node)
+            .join("replication")
+            .join("versions.jsonl"),
+    )
+    .expect("version log after INSERT");
+    assert!(
+        versions.contains(&table_id.to_string()),
+        "INSERT must commit under demo/t id, not a mis-parsed name: {versions}"
+    );
+    let stray_id = spacestorage_types::container_id_for("demo", "demo");
+    assert_ne!(
+        table_id, stray_id,
+        "test must detect the historical mis-parse container name"
+    );
+
+    let assert_row = |cluster: &Cluster, index: usize, label: &str| {
+        let mut pg = PgClient::connect(cluster.postgresql_addr(index))
+            .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+        let all = pg
+            .query("SELECT id, v FROM demo.t")
+            .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+        let row = pg
+            .query("SELECT v FROM demo.t WHERE id = '1'")
+            .unwrap_or_else(|e| cluster.panic_with_logs(&e));
+        if !row
+            .rows
+            .iter()
+            .any(|cols| cols.iter().any(|c| c.as_deref() == Some("pg-row")))
+        {
+            cluster.panic_with_logs(&format!(
+                "{label}: qualified demo.t row missing (all={all:?}, filter={row:?})"
+            ));
+        }
+    };
+
+    assert_row(&cluster, node, "before first restart");
+    cluster.restart(node);
+    cluster.wait_ready(node);
+    assert_row(&cluster, node, "after first restart");
+
+    cluster.restart(node);
+    cluster.wait_ready(node);
+    assert_row(&cluster, node, "after second restart");
+}
+
 fn boot_three_surfaces(root: &tempfile::TempDir) -> Cluster {
     let mut cluster = Cluster::create(root.path());
     let plans = [
@@ -93,6 +171,9 @@ fn boot_three_surfaces(root: &tempfile::TempDir) -> Cluster {
             bootstrap: true,
             seed: None,
             join_token: None,
+            production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
         NodePlan {
             name: "restore-b".into(),
@@ -100,6 +181,9 @@ fn boot_three_surfaces(root: &tempfile::TempDir) -> Cluster {
             bootstrap: false,
             seed: Some("restore-a".into()),
             join_token: None,
+            production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
         NodePlan {
             name: "restore-c".into(),
@@ -107,6 +191,9 @@ fn boot_three_surfaces(root: &tempfile::TempDir) -> Cluster {
             bootstrap: false,
             seed: Some("restore-a".into()),
             join_token: None,
+            production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
     ];
     let a = cluster.spawn(&plans[0]);
@@ -115,6 +202,9 @@ fn boot_three_surfaces(root: &tempfile::TempDir) -> Cluster {
     for plan in &plans[1..] {
         let join = NodePlan {
             join_token: Some(admin.mint_join_token(&plan.name)),
+            production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+            limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
             ..plan.clone()
         };
         let index = cluster.spawn(&join);

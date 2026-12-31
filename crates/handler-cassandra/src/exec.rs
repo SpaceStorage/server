@@ -304,6 +304,17 @@ pub trait TableAccess {
         Ok(())
     }
 
+    /// Read one partition from the local store (memtable + SSTable + catalog overlay).
+    fn read_partition(
+        &self,
+        store: &Arc<TableStore>,
+        key: &[u8],
+        now: i64,
+        include_tombstones: bool,
+    ) -> Result<Option<Partition>> {
+        store.read_partition(key, now, include_tombstones)
+    }
+
     /// Whether row LWT compares are wired to the neutral commit path.
     fn commit_lwt_enabled(&self) -> bool {
         // See `CassandraEngine::row_durability` — LWT compares ride the commit
@@ -841,9 +852,8 @@ impl<'a> Executor<'a> {
             ));
         }
 
-        let rows = self.collect_rows(table, &store, &keys, now)?;
-
-        if s.items.iter().any(SelectItem::is_aggregate) {
+        let is_aggregate = s.items.iter().any(SelectItem::is_aggregate);
+        if is_aggregate {
             // FR-CNP-031: a single aggregate row cannot be paged by bytes; the
             // budget is refused rather than ignored.
             if opts.page_size_bytes.is_some() {
@@ -851,15 +861,34 @@ impl<'a> Executor<'a> {
                     "Paging in bytes cannot be specified for aggregation queries".into(),
                 ));
             }
+            let rows = self.collect_rows(table, &store, &keys, now, usize::MAX)?;
             return self.aggregate(table, s, &keys, rows, opts);
         }
+        // INV-006: byte-budgeted paging streams candidate rows from the store
+        // and stops as soon as the first page (plus one look-ahead row) is
+        // known, instead of materializing the full matching set first.
+        if opts.page_size_bytes.is_some() {
+            return self.select_byte_paged(table, s, &keys, &store, now, opts);
+        }
+        // Row-count paging streams matching rows and keeps only the current
+        // page. An offset token still skips earlier matches, but those rows are
+        // not retained, so a later page does not grow with the skipped prefix
+        // (`031` INV-006).
+        if opts.page_size.is_some() {
+            return self.select_row_paged(table, s, &keys, &store, now, opts);
+        }
+        if s.limit.is_some() {
+            return self.select_limit_streamed(table, s, &keys, &store, now, opts);
+        }
+        let rows = self.collect_rows(table, &store, &keys, now, usize::MAX)?;
 
         // Filter, de-duplicate for DISTINCT and apply ORDER BY on rows (which
-        // arrive in ring order) before projecting.
-        let mut selected: Vec<&Row> = Vec::new();
+        // arrive in ring order) before projecting. Rows are owned so each
+        // source row can be dropped as soon as it is projected (`031` INV-006).
+        let mut selected: Vec<Row> = Vec::new();
         let mut seen_partitions = BTreeSet::new();
-        for row in &rows {
-            if !self.row_matches(table, row, &keys)? {
+        for row in rows {
+            if !self.row_matches(table, &row, &keys)? {
                 continue;
             }
             if s.distinct && !seen_partitions.insert(row.partition.clone()) {
@@ -874,9 +903,9 @@ impl<'a> Executor<'a> {
         // Per-partition limits are applied per partition group.
         if let Some(limit) = &s.per_partition_limit {
             let limit = self.limit_value(limit)?;
-            let mut counts: BTreeMap<&Vec<u8>, usize> = BTreeMap::new();
+            let mut counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
             selected.retain(|row| {
-                let count = counts.entry(&row.partition).or_insert(0);
+                let count = counts.entry(row.partition.clone()).or_insert(0);
                 if *count < limit {
                     *count += 1;
                     true
@@ -888,7 +917,7 @@ impl<'a> Executor<'a> {
 
         let mut projected = Vec::with_capacity(selected.len());
         for row in selected {
-            projected.push(self.project(table, s, row)?);
+            projected.push(self.project(table, s, &row)?);
         }
 
         let total_limit = match &s.limit {
@@ -905,6 +934,408 @@ impl<'a> Executor<'a> {
             limit,
             opts,
         )
+    }
+
+    /// Visit materialized rows in ring order (or the reverse when `reverse`),
+    /// stopping as soon as `visit` returns `Ok(false)`. Unlike [`Self::collect_rows`]
+    /// this never holds the whole matching set in memory.
+    fn for_each_row(
+        &self,
+        table: &Table,
+        store: &Arc<TableStore>,
+        keys: &KeyRestrictions,
+        now: i64,
+        reverse: bool,
+        key_page: usize,
+        max_partitions: Option<usize>,
+        visit: &mut dyn FnMut(Row) -> Result<bool>,
+    ) -> Result<()> {
+        let mut partitions_touched = 0usize;
+        let visit_partition = |pk: Vec<u8>,
+                                   partition: Partition,
+                                   visit: &mut dyn FnMut(Row) -> Result<bool>|
+         -> Result<bool> {
+            if !self.token_allowed(table, &partition, &pk, keys) {
+                return Ok(true);
+            }
+            let mut rows = materialize(table, &pk, &partition, now);
+            if reverse {
+                rows.reverse();
+            }
+            for row in rows {
+                if !visit(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if keys.eq.contains_key(&table.partition_key[0])
+            || keys
+                .in_values
+                .contains_key(table.partition_key.last().expect("partition key"))
+        {
+            let mut addresses = self.address_partitions(table, keys)?;
+            if reverse {
+                addresses.reverse();
+            }
+            for address in addresses {
+                if max_partitions.is_some_and(|max| partitions_touched >= max) {
+                    break;
+                }
+                let pk = keys::encode_partition_key(table, &address);
+                partitions_touched += 1;
+                if let Some(partition) =
+                    self.access.read_partition(store, &pk, now, false)?
+                {
+                    self.access.on_partition_read(
+                        &table.keyspace,
+                        &table.name,
+                        &pk,
+                        &partition,
+                        self.consistency,
+                    )?;
+                    if !visit_partition(pk, partition, visit)? {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Page partition keys so a SELECT/page never materializes the full key
+        // vector (`031` INV-006). The visitor still stops at the row budget.
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let batch = if reverse {
+                store.partition_keys_before(cursor.as_deref(), key_page)
+            } else {
+                store.partition_keys_after(cursor.as_deref(), key_page)
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let mut stop = false;
+            for pk in batch {
+                if max_partitions.is_some_and(|max| partitions_touched >= max) {
+                    stop = true;
+                    break;
+                }
+                cursor = Some(pk.clone());
+                partitions_touched += 1;
+                let Some(partition) = self.access.read_partition(store, &pk, now, false)?
+                else {
+                    continue;
+                };
+                self.access.on_partition_read(
+                    &table.keyspace,
+                    &table.name,
+                    &pk,
+                    &partition,
+                    self.consistency,
+                )?;
+                if !visit_partition(pk, partition, visit)? {
+                    stop = true;
+                    break;
+                }
+            }
+            if stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Byte-budgeted `SELECT` (`Page_size_in_bytes`, INV-006). Rows are
+    /// filtered, de-duplicated, projected and counted as they stream out of the
+    /// store; collection stops at the page boundary (plus one look-ahead row).
+    fn select_byte_paged(
+        &self,
+        table: &Table,
+        s: &SelectStatement,
+        keys: &KeyRestrictions,
+        store: &Arc<TableStore>,
+        now: i64,
+        opts: &SelectOptions,
+    ) -> Result<ExecResult> {
+        let budget = opts.page_size_bytes.expect("byte paging");
+        let offset = match &opts.paging_state {
+            Some(state) => decode_paging_state(state)?,
+            None => 0,
+        };
+        let total_limit = match &s.limit {
+            Some(e) => Some(self.limit_value(e)?),
+            None => None,
+        };
+        let limit = min_opt(total_limit, opts.limit);
+        let max_rows = limit.unwrap_or(usize::MAX);
+        let per_partition_limit = match &s.per_partition_limit {
+            Some(e) => Some(self.limit_value(e)?),
+            None => None,
+        };
+        let keyspace = keyspace_of(&self.keyspace, table);
+        let specs = if s.json {
+            vec![ColumnSpec::new(&keyspace, &table.name, "[json]", CqlType::Text)]
+        } else {
+            self.output_columns(table, &s.items, &keyspace)
+        };
+        let json_columns = if s.json {
+            self.json_columns(table, &s.items)
+        } else {
+            Vec::new()
+        };
+        let mut set = RowSet::empty(specs);
+        let mut seen_partitions = BTreeSet::new();
+        let mut per_partition_counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut skipped = 0usize;
+        let mut emitted = 0usize;
+        let mut used_bytes = 0usize;
+        let mut truncated = false;
+        let reverse = reverse_ordering(table, &s.order_by);
+        self.for_each_row(table, store, keys, now, reverse, 256, None, &mut |row| {
+            if !self.row_matches(table, &row, keys)? {
+                return Ok(true);
+            }
+            if s.distinct && !seen_partitions.insert(row.partition.clone()) {
+                return Ok(true);
+            }
+            if let Some(per) = per_partition_limit {
+                let count = per_partition_counts.entry(row.partition.clone()).or_insert(0);
+                if *count >= per {
+                    return Ok(true);
+                }
+                *count += 1;
+            }
+            if skipped < offset {
+                skipped += 1;
+                return Ok(true);
+            }
+            if emitted >= max_rows {
+                truncated = true;
+                return Ok(false);
+            }
+            let values = self.project(table, s, &row)?;
+            let cells = if s.json {
+                let mut object = serde_json::Map::new();
+                for (col, value) in json_columns.iter().zip(values) {
+                    object.insert(
+                        col.clone(),
+                        json_from_cell(&value, table.column_type(col).unwrap()),
+                    );
+                }
+                let text = serde_json::Value::Object(object).to_string();
+                vec![Some(encode_value(
+                    &CqlType::Text,
+                    &CqlValue::Text(text),
+                )?)]
+            } else {
+                values
+            };
+            let row_bytes: usize = cells
+                .iter()
+                .map(|cell| 4 + cell.as_ref().map_or(0, Vec::len))
+                .sum();
+            if emitted > 0 && used_bytes.saturating_add(row_bytes) > budget {
+                truncated = true;
+                return Ok(false);
+            }
+            used_bytes = used_bytes.saturating_add(row_bytes);
+            set.push_row(cells);
+            emitted += 1;
+            Ok(true)
+        })?;
+        if skipped < offset {
+            return Err(CassandraError::Invalid("Invalid paging state".into()));
+        }
+        if truncated {
+            let next = offset.saturating_add(emitted);
+            set.paging_state = Some(next.to_be_bytes().to_vec());
+        }
+        Ok(ExecResult::Rows(set))
+    }
+
+    /// `SELECT ... LIMIT n` without protocol paging streams matches until `n`
+    /// rows are projected and does not retain the rest (`031` INV-006).
+    fn select_limit_streamed(
+        &self,
+        table: &Table,
+        s: &SelectStatement,
+        keys: &KeyRestrictions,
+        store: &Arc<TableStore>,
+        now: i64,
+        opts: &SelectOptions,
+    ) -> Result<ExecResult> {
+        let total_limit = match &s.limit {
+            Some(e) => Some(self.limit_value(e)?),
+            None => None,
+        };
+        let effective = min_opt(total_limit, opts.limit).unwrap_or(usize::MAX);
+        let per_partition_limit = match &s.per_partition_limit {
+            Some(e) => Some(self.limit_value(e)?),
+            None => None,
+        };
+        let keyspace = keyspace_of(&self.keyspace, table);
+        let specs = if s.json {
+            vec![ColumnSpec::new(&keyspace, &table.name, "[json]", CqlType::Text)]
+        } else {
+            self.output_columns(table, &s.items, &keyspace)
+        };
+        let json_columns = if s.json {
+            self.json_columns(table, &s.items)
+        } else {
+            Vec::new()
+        };
+        let mut set = RowSet::empty(specs);
+        let mut seen_partitions = BTreeSet::new();
+        let mut per_partition_counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut emitted = 0usize;
+        let reverse = reverse_ordering(table, &s.order_by);
+        let key_page = effective.saturating_add(1).clamp(1, 256);
+        let max_partitions = Some(effective);
+        self.for_each_row(
+            table,
+            store,
+            keys,
+            now,
+            reverse,
+            key_page,
+            max_partitions,
+            &mut |row| {
+            if !self.row_matches(table, &row, keys)? {
+                return Ok(true);
+            }
+            if s.distinct && !seen_partitions.insert(row.partition.clone()) {
+                return Ok(true);
+            }
+            if let Some(per) = per_partition_limit {
+                let count = per_partition_counts.entry(row.partition.clone()).or_insert(0);
+                if *count >= per {
+                    return Ok(true);
+                }
+                *count += 1;
+            }
+            if emitted >= effective {
+                return Ok(false);
+            }
+            let values = self.project(table, s, &row)?;
+            let cells = if s.json {
+                let mut object = serde_json::Map::new();
+                for (col, value) in json_columns.iter().zip(values) {
+                    object.insert(
+                        col.clone(),
+                        json_from_cell(&value, table.column_type(col).unwrap()),
+                    );
+                }
+                let text = serde_json::Value::Object(object).to_string();
+                vec![Some(encode_value(
+                    &CqlType::Text,
+                    &CqlValue::Text(text),
+                )?)]
+            } else {
+                values
+            };
+            set.push_row(cells);
+            emitted += 1;
+            Ok(true)
+        })?;
+        Ok(ExecResult::Rows(set))
+    }
+
+    /// Row-count `SELECT` page (`031` INV-006). Matching rows are filtered in
+    /// scan order; the skipped prefix is not retained; collection stops after
+    /// the page plus one look-ahead row.
+    fn select_row_paged(
+        &self,
+        table: &Table,
+        s: &SelectStatement,
+        keys: &KeyRestrictions,
+        store: &Arc<TableStore>,
+        now: i64,
+        opts: &SelectOptions,
+    ) -> Result<ExecResult> {
+        let offset = match &opts.paging_state {
+            Some(state) => decode_paging_state(state)?,
+            None => 0,
+        };
+        let page = opts.page_size.unwrap_or(usize::MAX);
+        let total_limit = match &s.limit {
+            Some(e) => Some(self.limit_value(e)?),
+            None => None,
+        };
+        let effective = min_opt(total_limit, opts.limit)
+            .unwrap_or(usize::MAX)
+            .min(page);
+        let per_partition_limit = match &s.per_partition_limit {
+            Some(e) => Some(self.limit_value(e)?),
+            None => None,
+        };
+        let keyspace = keyspace_of(&self.keyspace, table);
+        let specs = if s.json {
+            vec![ColumnSpec::new(&keyspace, &table.name, "[json]", CqlType::Text)]
+        } else {
+            self.output_columns(table, &s.items, &keyspace)
+        };
+        let json_columns = if s.json {
+            self.json_columns(table, &s.items)
+        } else {
+            Vec::new()
+        };
+        let mut set = RowSet::empty(specs);
+        let mut seen_partitions = BTreeSet::new();
+        let mut per_partition_counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut skipped = 0usize;
+        let mut emitted = 0usize;
+        let mut truncated = false;
+        let reverse = reverse_ordering(table, &s.order_by);
+        self.for_each_row(table, store, keys, now, reverse, 256, None, &mut |row| {
+            if !self.row_matches(table, &row, keys)? {
+                return Ok(true);
+            }
+            if s.distinct && !seen_partitions.insert(row.partition.clone()) {
+                return Ok(true);
+            }
+            if let Some(per) = per_partition_limit {
+                let count = per_partition_counts.entry(row.partition.clone()).or_insert(0);
+                if *count >= per {
+                    return Ok(true);
+                }
+                *count += 1;
+            }
+            if skipped < offset {
+                skipped += 1;
+                return Ok(true);
+            }
+            if emitted >= effective {
+                truncated = true;
+                return Ok(false);
+            }
+            let values = self.project(table, s, &row)?;
+            let cells = if s.json {
+                let mut object = serde_json::Map::new();
+                for (col, value) in json_columns.iter().zip(values) {
+                    object.insert(
+                        col.clone(),
+                        json_from_cell(&value, table.column_type(col).unwrap()),
+                    );
+                }
+                let text = serde_json::Value::Object(object).to_string();
+                vec![Some(encode_value(
+                    &CqlType::Text,
+                    &CqlValue::Text(text),
+                )?)]
+            } else {
+                values
+            };
+            set.push_row(cells);
+            emitted += 1;
+            Ok(true)
+        })?;
+        if skipped < offset {
+            return Err(CassandraError::Invalid("Invalid paging state".into()));
+        }
+        if truncated {
+            let next = offset.saturating_add(emitted);
+            set.paging_state = Some(next.to_be_bytes().to_vec());
+        }
+        Ok(ExecResult::Rows(set))
     }
 
     fn limit_value(&self, e: &Expr) -> Result<usize> {
@@ -961,13 +1392,14 @@ impl<'a> Executor<'a> {
         Ok(())
     }
 
-    /// Load every candidate row, in ring (clustering) order.
+    /// Load candidate rows up to `max_rows` when paging is enabled (INV-006).
     fn collect_rows(
         &self,
         table: &Table,
         store: &Arc<TableStore>,
         keys: &KeyRestrictions,
         now: i64,
+        max_rows: usize,
     ) -> Result<Vec<Row>> {
         let mut partitions: Vec<(Vec<u8>, Partition)> = Vec::new();
         if keys.eq.contains_key(&table.partition_key[0])
@@ -978,7 +1410,7 @@ impl<'a> Executor<'a> {
             let addresses = self.address_partitions(table, keys)?;
             for address in addresses {
                 let pk = keys::encode_partition_key(table, &address);
-                if let Some(p) = store.read_partition(&pk, now, false)? {
+                if let Some(p) = self.access.read_partition(store, &pk, now, false)? {
                     self.access.on_partition_read(
                         &table.keyspace,
                         &table.name,
@@ -989,15 +1421,96 @@ impl<'a> Executor<'a> {
                     partitions.push((pk, p));
                 }
             }
+        } else if max_rows < usize::MAX {
+            let mut out = Vec::new();
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                if out.len() >= max_rows {
+                    break;
+                }
+                let batch = store.partition_keys_after(cursor.as_deref(), max_rows.saturating_sub(out.len()).max(1));
+                if batch.is_empty() {
+                    break;
+                }
+                for pk in batch {
+                    cursor = Some(pk.clone());
+                    let Some(partition) =
+                        self.access.read_partition(store, &pk, now, false)?
+                    else {
+                        continue;
+                    };
+                    self.access.on_partition_read(
+                        &table.keyspace,
+                        &table.name,
+                        &pk,
+                        &partition,
+                        self.consistency,
+                    )?;
+                    if !self.token_allowed(table, &partition, &pk, keys) {
+                        continue;
+                    }
+                    for row in materialize(table, &pk, &partition, now) {
+                        out.push(row);
+                        if out.len() >= max_rows {
+                            break;
+                        }
+                    }
+                    if out.len() >= max_rows {
+                        break;
+                    }
+                }
+            }
+            return Ok(out);
         } else {
-            partitions = store.scan(now, false)?;
+            // Unpaged SELECT walks partition keys in pages and projects each
+            // partition immediately so the coordinator does not retain the
+            // full table (`INV-006`). The client asked for every matching row,
+            // so the result itself still grows with the match count.
+            let mut out = Vec::new();
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let batch = store.partition_keys_after(cursor.as_deref(), 256);
+                if batch.is_empty() {
+                    break;
+                }
+                for pk in batch {
+                    cursor = Some(pk.clone());
+                    let Some(partition) =
+                        self.access.read_partition(store, &pk, now, false)?
+                    else {
+                        continue;
+                    };
+                    self.access.on_partition_read(
+                        &table.keyspace,
+                        &table.name,
+                        &pk,
+                        &partition,
+                        self.consistency,
+                    )?;
+                    if !self.token_allowed(table, &partition, &pk, keys) {
+                        continue;
+                    }
+                    for row in materialize(table, &pk, &partition, now) {
+                        out.push(row);
+                        if out.len() >= max_rows {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            return Ok(out);
         }
         let mut out = Vec::new();
-        for (pk, partition) in partitions {
+        'partitions: for (pk, partition) in partitions {
             if !self.token_allowed(table, &partition, &pk, keys) {
                 continue;
             }
-            out.extend(materialize(table, &pk, &partition, now));
+            for row in materialize(table, &pk, &partition, now) {
+                out.push(row);
+                if out.len() >= max_rows {
+                    break 'partitions;
+                }
+            }
         }
         Ok(out)
     }

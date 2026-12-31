@@ -126,6 +126,28 @@ async fn insert_select_update_delete_roundtrip() {
 }
 
 #[tokio::test]
+async fn partial_insert_after_flush_keeps_untouched_columns() {
+    let mut h = Harness::new().await;
+    h.run("CREATE TABLE row_pair (id int PRIMARY KEY, a text, b text)")
+        .await;
+    h.run("INSERT INTO row_pair (id, a, b) VALUES (2, 'a2', 'b2')")
+        .await;
+    h.engine
+        .flush_table("ks", "row_pair")
+        .expect("flush table");
+    h.run("INSERT INTO row_pair (id, a) VALUES (2, 'a2-new')")
+        .await;
+    let row = decode(h.run("SELECT id, a, b FROM row_pair WHERE id = 2").await);
+    assert_eq!(row.len(), 1);
+    assert_eq!(row[0].get("a"), Some(&text("a2-new")));
+    assert_eq!(
+        row[0].get("b"),
+        Some(&text("b2")),
+        "omitted column must remain after partial INSERT over flushed row"
+    );
+}
+
+#[tokio::test]
 async fn lwt_insert_if_not_exists_and_update_if() {
     let mut h = Harness::new().await;
     h.run("CREATE TABLE accounts (id int PRIMARY KEY, balance int)")
@@ -263,6 +285,98 @@ async fn batch_static_columns_and_paging_shape() {
 }
 
 #[tokio::test]
+async fn byte_budgeted_select_pages_in_order_without_gaps() {
+    let mut h = Harness::new().await;
+    h.run(
+        "CREATE TABLE items (pk int, ck int, payload text, PRIMARY KEY (pk, ck))",
+    )
+    .await;
+    for pk in 0..4 {
+        for ck in 0..5 {
+            h.run(&format!(
+                "INSERT INTO items (pk, ck, payload) VALUES ({pk}, {ck}, '{}')",
+                "x".repeat(32)
+            ))
+            .await;
+        }
+    }
+    let statement = parser::parse("SELECT pk, ck, payload FROM items").unwrap();
+    let full = decode(
+        h.engine
+            .execute(&mut h.session, &statement, &[], &SelectOptions::default())
+            .await
+            .unwrap(),
+    );
+    let full_order: Vec<(CqlValue, CqlValue)> = full
+        .iter()
+        .map(|row| {
+            (
+                row.get("pk").cloned().unwrap().unwrap(),
+                row.get("ck").cloned().unwrap().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(full_order.len(), 20);
+
+    // One row is 8 (int) + 8 (int) + 40 (text) = 56 wire bytes: a 3-row budget
+    // must split the scan into several pages.
+    let budget = 3 * 56;
+    let mut order = Vec::new();
+    let mut state: Option<Vec<u8>> = None;
+    let mut pages = 0;
+    loop {
+        let opts = SelectOptions {
+            page_size_bytes: Some(budget),
+            paging_state: state.clone(),
+            ..Default::default()
+        };
+        let ExecResult::Rows(rows) = h
+            .engine
+            .execute(&mut h.session, &statement, &[], &opts)
+            .await
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        pages += 1;
+        assert!(!rows.rows.is_empty(), "a page must make progress");
+        assert!(rows.rows.len() <= 3, "byte budget must bound each page");
+        for row in &rows.rows {
+            let pk = CqlValue::decode(&rows.columns[0].ty, row[0].as_deref())
+                .unwrap()
+                .unwrap();
+            let ck = CqlValue::decode(&rows.columns[1].ty, row[1].as_deref())
+                .unwrap()
+                .unwrap();
+            order.push((pk, ck));
+        }
+        state = rows.paging_state.clone();
+        if state.is_none() {
+            break;
+        }
+    }
+    assert!(pages > 1, "fixture must span multiple byte-budgeted pages");
+    assert_eq!(order, full_order, "pages must preserve order with no gaps");
+
+    // A budget smaller than one row still returns one row per page rather than
+    // looping forever.
+    let tiny = SelectOptions {
+        page_size_bytes: Some(1),
+        ..Default::default()
+    };
+    let ExecResult::Rows(first) = h
+        .engine
+        .execute(&mut h.session, &statement, &[], &tiny)
+        .await
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(first.rows.len(), 1);
+    assert!(first.paging_state.is_some());
+}
+
+#[tokio::test]
 async fn writes_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     {
@@ -288,6 +402,32 @@ async fn writes_survive_restart() {
     let rows = decode(exec(&engine, &mut session, "SELECT v FROM t WHERE k = 'a'").await);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("v"), Some(&Some(CqlValue::Int(1))));
+}
+
+/// `031` INV-006: `SELECT ... LIMIT` without protocol paging must stream rows and
+/// not read every partition in the table.
+#[tokio::test]
+async fn select_limit_streams_without_full_table_read() {
+    let mut h = Harness::new().await;
+    h.run("CREATE TABLE t (id int PRIMARY KEY, v text)")
+        .await;
+    let blob = "x".repeat(128 * 1024);
+    for i in 0..40 {
+        h.run(&format!("INSERT INTO t (id, v) VALUES ({i}, '{blob}')"))
+            .await;
+    }
+    let reads_before = h.engine.table_stats("ks", "t").unwrap().read_count;
+    let rows = decode(
+        h.run(&format!("SELECT id, v FROM t LIMIT 10"))
+            .await,
+    );
+    assert_eq!(rows.len(), 10);
+    let reads_after = h.engine.table_stats("ks", "t").unwrap().read_count;
+    let partition_reads = reads_after.saturating_sub(reads_before);
+    assert!(
+        partition_reads <= 12,
+        "LIMIT 10 must not walk the full 40-partition fixture (reads={partition_reads})"
+    );
 }
 
 #[tokio::test]

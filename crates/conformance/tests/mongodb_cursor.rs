@@ -275,8 +275,10 @@ async fn result_limit_not_truncated() {
     )
     .await;
     let mut conn = authenticated(&lab).await;
+    // Each document alone must exceed `max_result` so refusal is keyed to the
+    // returned page, not the unseen remainder of the matching set (`031` FR-024).
     let documents: Vec<Document> = (0..3)
-        .map(|i| doc! {"_id": i, "text": "0123456789abcdef"})
+        .map(|i| doc! {"_id": i, "text": "x".repeat(96)})
         .collect();
     let inserted = conn
         .command_with_sequences(

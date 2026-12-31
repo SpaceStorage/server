@@ -9,12 +9,25 @@
 //! empty bus. Delivery is confined to the connection's own namespace.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use crate::session::ConnectionId;
+
+static PUBSUB_SLOW_DISCONNECT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// `031` SC-013: process-local counter mirrored on `/metrics`.
+pub fn slow_disconnect_total() -> u64 {
+    PUBSUB_SLOW_DISCONNECT_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Increment the slow-disconnect counter (queue saturation or push write failure).
+pub fn record_slow_disconnect() {
+    PUBSUB_SLOW_DISCONNECT_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
 
 /// One out-of-band frame pushed to a subscriber connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +45,7 @@ pub enum PushFrame {
 /// Per-connection subscription state inside the bus.
 #[derive(Debug)]
 struct ConnSub {
-    tx: Option<UnboundedSender<PushFrame>>,
+    tx: Option<Sender<PushFrame>>,
     channels: BTreeSet<Bytes>,
     patterns: BTreeSet<Bytes>,
 }
@@ -52,14 +65,32 @@ impl ConnSub {
 }
 
 /// Process-local pub/sub bus keyed by namespace then connection id.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PubSubBus {
     inner: Mutex<HashMap<String, HashMap<ConnectionId, ConnSub>>>,
+    queue_depth: usize,
+}
+
+impl Default for PubSubBus {
+    fn default() -> Self {
+        Self::with_queue_depth(1024)
+    }
 }
 
 impl PubSubBus {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_queue_depth(queue_depth: u32) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            queue_depth: queue_depth.max(1) as usize,
+        }
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.queue_depth
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, HashMap<ConnectionId, ConnSub>>> {
@@ -70,7 +101,7 @@ impl PubSubBus {
 
     /// Register a connection's push channel (idempotent; keeps any existing
     /// channel/pattern state).
-    pub fn attach(&self, ns: &str, id: ConnectionId, tx: UnboundedSender<PushFrame>) {
+    pub fn attach(&self, ns: &str, id: ConnectionId, tx: Sender<PushFrame>) {
         let mut inner = self.lock();
         let conn = inner
             .entry(ns.to_string())
@@ -210,33 +241,53 @@ impl PubSubBus {
     /// process. Channel subscribers get [`PushFrame::Message`]; each matching
     /// pattern gets [`PushFrame::PMessage`].
     pub fn publish(&self, ns: &str, channel: &Bytes, payload: &Bytes) -> usize {
-        let inner = self.lock();
-        let Some(map) = inner.get(ns) else {
+        let mut inner = self.lock();
+        let Some(map) = inner.get_mut(ns) else {
             return 0;
         };
         let mut delivered = 0usize;
-        for conn in map.values() {
+        let mut disconnect: BTreeSet<ConnectionId> = BTreeSet::new();
+        for (id, conn) in map.iter() {
             if conn.channels.contains(channel) {
                 if let Some(tx) = &conn.tx {
-                    let _ = tx.send(PushFrame::Message {
+                    match tx.try_send(PushFrame::Message {
                         channel: channel.clone(),
                         payload: payload.clone(),
-                    });
+                    }) {
+                        Ok(()) => delivered += 1,
+                        Err(_) => {
+                            disconnect.insert(*id);
+                        }
+                    }
+                } else {
+                    delivered += 1;
                 }
-                delivered += 1;
             }
             for pat in &conn.patterns {
                 if pattern_matches(pat, channel) {
                     if let Some(tx) = &conn.tx {
-                        let _ = tx.send(PushFrame::PMessage {
+                        match tx.try_send(PushFrame::PMessage {
                             pattern: pat.clone(),
                             channel: channel.clone(),
                             payload: payload.clone(),
-                        });
+                        }) {
+                            Ok(()) => delivered += 1,
+                            Err(_) => {
+                                disconnect.insert(*id);
+                            }
+                        }
+                    } else {
+                        delivered += 1;
                     }
-                    delivered += 1;
                 }
             }
+        }
+        for id in disconnect {
+            map.remove(&id);
+            record_slow_disconnect();
+        }
+        if map.is_empty() {
+            inner.remove(ns);
         }
         delivered
     }
@@ -404,9 +455,32 @@ mod tests {
     }
 
     #[test]
+    fn slow_subscriber_is_disconnected_when_push_queue_fills() {
+        let before = slow_disconnect_total();
+        let bus = PubSubBus::with_queue_depth(4);
+        let (tx_slow, _rx_slow) = tokio::sync::mpsc::channel(1);
+        let (tx_fast, mut rx_fast) = tokio::sync::mpsc::channel(4);
+        bus.attach("ns", ConnectionId(1), tx_slow);
+        bus.attach("ns", ConnectionId(2), tx_fast);
+        let ch = Bytes::from_static(b"ch");
+        let p1 = Bytes::from_static(b"one");
+        let p2 = Bytes::from_static(b"two");
+        bus.subscribe("ns", ConnectionId(1), &[ch.clone()]);
+        bus.subscribe("ns", ConnectionId(2), &[ch.clone()]);
+        assert_eq!(bus.publish("ns", &ch, &p1), 2);
+        assert_eq!(bus.publish("ns", &ch, &p2), 1);
+        assert_eq!(slow_disconnect_total(), before + 1);
+        let _ = rx_fast.try_recv();
+        assert!(matches!(
+            rx_fast.try_recv(),
+            Ok(PushFrame::Message { .. })
+        ));
+    }
+
+    #[test]
     fn bus_is_namespace_keyed() {
         let bus = PubSubBus::new();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
         bus.attach("a", ConnectionId(1), tx);
         let ch = Bytes::from_static(b"ch");
         let payload = Bytes::from_static(b"p");

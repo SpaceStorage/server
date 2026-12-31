@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,7 +18,7 @@ use spacestorage_commit::{CommitService, QuorumLevel, ReadRequest};
 use spacestorage_storage::{DriveWal, SyncMode, WalMetrics};
 use spacestorage_types::{
     container_id_for, CqlType, CqlValue, ContainerCatalog, ContainerDefinitionRecord,
-    ExpectedVersion,
+    ContainerId, ExpectedVersion,
 };
 use uuid::Uuid;
 
@@ -106,6 +106,8 @@ pub struct EngineConfig {
     /// (FR-CNP-032), so nothing reads this field; it is a candidate for removal.
     pub page_size: usize,
     pub write_request_timeout_ms: u64,
+    /// `031` T099: projected cluster principals replace the on-disk lab role.
+    pub production_auth: Option<Arc<crate::auth::ProductionAuth>>,
 }
 
 impl EngineConfig {
@@ -119,6 +121,7 @@ impl EngineConfig {
             memtable_flush_bytes: crate::store::DEFAULT_MEMTABLE_FLUSH_BYTES,
             page_size: 5000,
             write_request_timeout_ms: 2000,
+            production_auth: None,
         }
     }
 }
@@ -249,6 +252,9 @@ pub struct CassandraEngine {
     last_timestamp: AtomicI64,
     /// Serialises auth and DDL only; LWT compares ride `ExpectedVersion` on commit.
     schema_change_gate: tokio::sync::Mutex<()>,
+    /// Serialises schema snapshot persistence (`persist_schema`), which is also
+    /// called from the committed-schema projection outside the DDL gate.
+    schema_persist_lock: Mutex<()>,
     /// Writes owed to replicas that were down when the coordinator ran.
     pub(crate) hints: HintStore,
     /// Weak self-handle, so the synchronous read path can schedule read repair.
@@ -264,6 +270,8 @@ pub struct CassandraEngine {
     product_namespace: String,
     /// Neutral commit service; user rows acknowledge through this when present.
     commit: RwLock<Option<Arc<dyn CommitService>>>,
+    /// Committed row projection for lazy per-key overlay on reads (`031` INV-006).
+    catalog: RwLock<Option<Arc<RwLock<ContainerCatalog>>>>,
 }
 
 impl std::fmt::Debug for CassandraEngine {
@@ -305,16 +313,18 @@ impl CassandraEngine {
             peers: RwLock::new(Vec::new()),
             last_timestamp: AtomicI64::new(0),
             schema_change_gate: tokio::sync::Mutex::new(()),
+            schema_persist_lock: Mutex::new(()),
             hints: HintStore::open(&root)?,
             self_ref: OnceLock::new(),
             read_repairs: AtomicU64::new(0),
             started_at_ms: now_ms(),
-            auth: crate::auth::AuthStore::load(&root)?,
+            auth: crate::auth::AuthStore::load_with(&root, config.production_auth.clone())?,
             traces: crate::trace::TraceStore::default(),
             events: tokio::sync::broadcast::channel(128).0,
             config,
             product_namespace: "demo".into(),
             commit: RwLock::new(None),
+            catalog: RwLock::new(None),
         });
         let _ = engine.self_ref.set(Arc::downgrade(&engine));
         engine.open_stores().await?;
@@ -328,6 +338,12 @@ impl CassandraEngine {
 
     pub fn with_commit(self: Arc<Self>, commit: Arc<dyn CommitService>) -> Arc<Self> {
         *self.commit.write().expect("commit") = Some(commit);
+        self
+    }
+
+    /// Wire the node's committed catalog for per-key overlay on local reads.
+    pub fn with_catalog(self: Arc<Self>, catalog: Arc<RwLock<ContainerCatalog>>) -> Arc<Self> {
+        *self.catalog.write().expect("catalog") = Some(catalog);
         self
     }
 
@@ -385,25 +401,90 @@ impl CassandraEngine {
         }
     }
 
-    /// Project committed catalog rows into memtables (no private WAL replay).
-    pub fn recover_from_catalog(&self, catalog: &ContainerCatalog) {
+    /// Hydrate committed catalog rows into memtables (`031` INV-006).
+    ///
+    /// Returns, per Cassandra container that had CQL catalog payloads, the row
+    /// map that should replace the in-memory projection (keys already on disk
+    /// with an equal-or-newer SSTable timestamp are omitted). The daemon applies
+    /// that trim via [`ContainerCatalog::replace_rows`] on the pre-`Ready` path.
+    pub fn recover_from_catalog(
+        &self,
+        catalog: &ContainerCatalog,
+    ) -> Vec<(ContainerId, HashMap<String, Vec<u8>>)> {
+        let mut catalog_trims = Vec::new();
         if !self.commit_enabled() {
-            return;
+            return catalog_trims;
         }
         for store in self.stores.read().expect("stores").values() {
             let container = self.container_for(&store.keyspace, &store.table);
             let container_id = container_id_for(&store.keyspace, &container);
+            let Ok(described) = catalog.describe(&store.keyspace, &container) else {
+                continue;
+            };
+            if described.model != spacestorage_types::L3Model::CassandraTable {
+                continue;
+            }
             let Ok(keys) = catalog.keys(container_id) else {
                 continue;
             };
-            let mut rows = Vec::new();
+            let mut catalog_after = std::collections::HashMap::new();
+            let mut saw_cql_payload = false;
             for key in keys {
-                if let Ok(Some(bytes)) = catalog.get(container_id, &key) {
-                    rows.push((key.into_bytes(), bytes.to_vec()));
+                let Ok(Some(bytes)) = catalog.get(container_id, &key) else {
+                    continue;
+                };
+                let Ok(catalog_ts) = Mutation::peek_timestamp(bytes) else {
+                    continue;
+                };
+                saw_cql_payload = true;
+                if store.has_sstable_catalog_key(&key) {
+                    let Some(sstable_ts) = store.sstable_partition_write_ts_for_catalog_key(&key)
+                    else {
+                        continue;
+                    };
+                    if catalog_ts <= sstable_ts {
+                        continue;
+                    }
+                    let Ok(mutation) = Mutation::decode(bytes) else {
+                        continue;
+                    };
+                    if !mutation.keyspace.eq_ignore_ascii_case(&store.keyspace)
+                        || !mutation.table.eq_ignore_ascii_case(&store.table)
+                    {
+                        continue;
+                    }
+                    store.apply_committed_mutation(&mutation);
+                    catalog_after.insert(key, bytes.to_vec());
+                    continue;
                 }
+                let Ok(mutation) = Mutation::decode(bytes) else {
+                    continue;
+                };
+                if !mutation.keyspace.eq_ignore_ascii_case(&store.keyspace)
+                    || !mutation.table.eq_ignore_ascii_case(&store.table)
+                {
+                    continue;
+                }
+                store.apply_committed_mutation(&mutation);
+                catalog_after.insert(key, bytes.to_vec());
             }
-            store.replay_committed_rows(&rows);
+            if !saw_cql_payload {
+                continue;
+            }
+            catalog_trims.push((container_id, catalog_after));
         }
+        catalog_trims
+    }
+
+    fn partition_write_ts(partition: &Partition) -> i64 {
+        partition
+            .cells
+            .values()
+            .map(|cell| cell.ts)
+            .chain(partition.static_cells.values().map(|cell| cell.ts))
+            .chain(partition.partition_tombstone.iter().map(|cell| cell.ts))
+            .max()
+            .unwrap_or(i64::MIN)
     }
 
     /// Install keyspace and table metadata from committed cluster records (`030` T071).
@@ -647,6 +728,13 @@ impl CassandraEngine {
     // -- schema persistence ------------------------------------------------
 
     fn persist_schema(&self) -> Result<()> {
+        // DDL and the committed-schema projection can persist concurrently;
+        // serialise snapshot read+write so an older snapshot cannot overwrite a
+        // newer one and temp files never race.
+        let _persist = self
+            .schema_persist_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let schema = self.schema.read().expect("schema").clone();
         let json = serde_json::to_vec_pretty(&schema)
             .map_err(|e| CassandraError::Storage(format!("serialize schema: {e}")))?;
@@ -1281,6 +1369,65 @@ impl TableAccess for CassandraEngine {
         self.commit_enabled()
     }
 
+    fn read_partition(
+        &self,
+        store: &Arc<TableStore>,
+        key: &[u8],
+        now: i64,
+        include_tombstones: bool,
+    ) -> Result<Option<Partition>> {
+        let mut found = false;
+        let mut merged = match store.read_partition_merged(key)? {
+            Some(partition) => {
+                found = true;
+                partition
+            }
+            None => Partition::default(),
+        };
+        if self.commit_enabled() {
+            if let Some(catalog) = self.catalog.read().expect("catalog").clone() {
+                let container = self.container_for(&store.keyspace, &store.table);
+                let container_id = container_id_for(&store.keyspace, &container);
+                let catalog_key = String::from_utf8_lossy(key).into_owned();
+                let catalog = catalog
+                    .read()
+                    .map_err(|_| CassandraError::Storage("catalog poisoned".into()))?;
+                if let Some(bytes) = catalog
+                    .get(container_id, &catalog_key)
+                    .map_err(|_| CassandraError::Storage("catalog read failed".into()))?
+                {
+                    let local_ts = Self::partition_write_ts(&merged);
+                    let need_overlay = !found
+                        || Mutation::peek_timestamp(bytes).map_or(true, |catalog_ts| {
+                            catalog_ts > local_ts
+                        });
+                    if need_overlay {
+                        let mutation = Mutation::decode(bytes)?;
+                        if mutation.keyspace.eq_ignore_ascii_case(&store.keyspace)
+                            && mutation.table.eq_ignore_ascii_case(&store.table)
+                            && mutation.partition == *key
+                        {
+                            mutation.apply_to_partition(&mut merged);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return Ok(None);
+        }
+        let visible = merged.visible(now, include_tombstones);
+        if visible.cells.is_empty()
+            && visible.static_cells.is_empty()
+            && visible.partition_tombstone.is_none()
+            && !include_tombstones
+        {
+            return Ok(None);
+        }
+        Ok(Some(visible))
+    }
+
     fn on_partition_read(
         &self,
         keyspace: &str,
@@ -1405,7 +1552,19 @@ fn load_schema(root: &Path, cluster_name: &str) -> Result<Schema> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CassandraError::Storage(format!("create {}: {e}", parent.display()))
+        })?;
+    }
+    // Unique per call: concurrent persist_schema callers (DDL vs committed
+    // schema projection) must never share one temp path and race the rename.
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     {
         use std::io::Write as _;
         let mut file = std::fs::File::create(&tmp)
@@ -1622,6 +1781,26 @@ fn unused(_: WalMetrics, _: ColumnKind) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_atomic_writes_do_not_race_the_temp_path() {
+        let root = tempfile::tempdir().expect("temp");
+        let path = root.path().join("schema.json");
+        let handles: Vec<_> = (0..8u8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    write_atomic(&path, &[b'a' + i; 64]).expect("atomic write");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("join");
+        }
+        let bytes = std::fs::read(&path).expect("read final");
+        assert_eq!(bytes.len(), 64);
+        assert!(bytes.iter().all(|b| *b == bytes[0]));
+    }
 
     #[test]
     fn consistency_requirements_match_cassandra() {

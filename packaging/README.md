@@ -23,6 +23,8 @@ docker run --rm -e DISTRO=ubuntu-24.04 -e PKG_FORMAT=deb \
 
 The unit `spacestoraged.service` is installed but not enabled. Create `/etc/spacestorage/master.key`, `admin.token`, and `join.secret` before `systemctl enable --now spacestoraged`.
 
+The packaged `/etc/spacestorage/node.conf` is the lab `docs/examples/one-node.conf`: `production_profile` is off, listeners are plaintext, and lab tenant logins remain. A production node must set `cluster { production_profile on; }`, declare `tls` on internode, replication, and tenant listeners, and provision principals through admin HTTP.
+
 ## Automatic GitHub Release
 
 `.github/workflows/release-please.yml` runs on every push to `main`. It uses [Release Please](https://github.com/googleapis/release-please) and conventional commits (`feat:`, `fix:`, `feat!:`) since the last tag:

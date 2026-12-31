@@ -1,6 +1,7 @@
 //! Async CQL native v4/v5 serve loop (HandlersComplete smoke).
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
@@ -16,7 +17,8 @@ use crate::engine::{CassandraEngine, EngineSession};
 use crate::native;
 use crate::dispatch::{CassandraReply, SessionState, dispatch_async, dispatch_cql};
 use crate::frame::{
-    OP_AUTH_RESPONSE, OP_EXECUTE, OP_OPTIONS, OP_PREPARE, OP_QUERY, OP_STARTUP, TYPE_VARCHAR,
+    OP_AUTH_RESPONSE, OP_BATCH, OP_EXECUTE, OP_OPTIONS, OP_PREPARE, OP_QUERY, OP_REGISTER,
+    OP_STARTUP, TYPE_VARCHAR,
     VERSION_V4, encode_auth_success, encode_authenticate, encode_error, encode_prepared_result,
     encode_protocol_error, encode_ready, encode_rows_result, encode_supported_v4_only,
     encode_void_result,
@@ -46,7 +48,24 @@ pub struct CassandraHandler {
     /// the full native protocol by the engine; otherwise the historical
     /// classification-gated dialect path handles the connection.
     pub engine: Option<Arc<CassandraEngine>>,
+    /// `031` T099: production credentials + namespace bindings from cluster state.
+    pub production_auth: Option<Arc<crate::auth::ProductionAuth>>,
+    /// Awaited before each CQL frame (`031` FR-009).
+    pub identity_refresh: Option<IdentityRefresh>,
+    /// `031` FR-027: close an idle connection after handshake.
+    pub idle_timeout: Duration,
+    /// `031` FR-027: configurable CQL frame body cap.
+    pub max_frame_bytes: usize,
 }
+
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Awaited cluster-identity refresh installed by the node adapter.
+pub type IdentityRefresh = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Mirrors the bytes a `peek_signature` call consumed, so a refused peek can be
 /// reconsidered by the engine path instead of being reported as a mismatch.
@@ -97,7 +116,28 @@ impl CassandraHandler {
             namespace_control: None,
             timeseries: None,
             engine: None,
+            production_auth: None,
+            identity_refresh: None,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_frame_bytes: crate::frame::MAX_BODY_LEN,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: u64) -> Self {
+        self.max_frame_bytes = usize::try_from(max_frame_bytes)
+            .unwrap_or(crate::frame::MAX_BODY_LEN)
+            .min(crate::frame::MAX_BODY_LEN);
+        self
     }
 
     /// Attach the real Cassandra engine; this switches the wire path from the
@@ -123,7 +163,18 @@ impl CassandraHandler {
             namespace_control: self.namespace_control.clone(),
             timeseries: self.timeseries.clone(),
             engine: Some(engine),
+            production_auth: self.production_auth.clone(),
+            identity_refresh: self.identity_refresh.clone(),
+            idle_timeout: self.idle_timeout,
+            max_frame_bytes: self.max_frame_bytes,
         }
+    }
+
+    /// `031` T099: authenticate production listeners against projected cluster
+    /// principals and their one-namespace bindings.
+    pub fn with_production_auth(mut self, auth: Arc<crate::auth::ProductionAuth>) -> Self {
+        self.production_auth = Some(auth);
+        self
     }
 
     /// Inject the node's one time-series engine handle (`021` T180; FR-116).
@@ -183,10 +234,16 @@ impl CassandraHandler {
             return;
         }
 
+        let production = self.production_auth.as_ref();
+        let initial_namespace = if production.is_some() {
+            String::new()
+        } else {
+            self.namespace.clone()
+        };
         let mut session = SessionState {
             catalog: Arc::clone(&self.catalog),
-            namespace: self.namespace.clone(),
-            bound_namespace: self.namespace.clone(),
+            namespace: initial_namespace.clone(),
+            bound_namespace: initial_namespace,
             profile: self.profile,
             prepared: std::collections::HashMap::new(),
             limit_services: self.limit_services.clone(),
@@ -195,20 +252,28 @@ impl CassandraHandler {
             namespace_control: self.namespace_control.clone(),
             connection_quota: None,
             principal: None,
+            principal_id: None,
+            credential_generation: None,
             registry_accepted: false,
             timeseries: self.timeseries.clone(),
-            admin_granted: expected_is_admin(&self.expected_user),
+            admin_granted: production.is_none() && expected_is_admin(&self.expected_user),
             consistency: None,
             commit: None,
         };
         let mut phase = ConnPhase::PreAuth;
         let mut wire_version = VERSION_V4;
         let mut read_buf = vec![0u8; 4096];
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
 
         loop {
             if cancel.is_cancelled() {
                 break;
             }
+            if let Some(refresh) = self.identity_refresh.as_ref() {
+                refresh().await;
+            }
+            let before = buf.len();
             if !drain_frames(
                 &mut buf,
                 &mut writer,
@@ -217,18 +282,37 @@ impl CassandraHandler {
                 &mut wire_version,
                 &self.expected_user,
                 &self.expected_pass,
+                production,
+                self.identity_refresh.as_ref(),
+                self.max_frame_bytes,
             )
             .await
             {
                 return;
             }
+            if buf.len() < before {
+                idle_deadline = tokio::time::Instant::now() + idle_timeout;
+            }
 
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(idle_deadline) => break,
                 n = reader.read(&mut read_buf) => {
                     match n {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => buf.extend_from_slice(&read_buf[..n]),
+                        Ok(n) => {
+                            buf.extend_from_slice(&read_buf[..n]);
+                            if buf.len() > crate::frame::HEADER_LEN + self.max_frame_bytes {
+                                let frame = crate::frame::encode_protocol_error(
+                                    wire_version,
+                                    0,
+                                    "body too large",
+                                );
+                                let _ = writer.write_all(&frame).await;
+                                let _ = writer.flush().await;
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -244,9 +328,12 @@ async fn drain_frames<W: AsyncWrite + Unpin>(
     wire_version: &mut u8,
     expected_user: &str,
     expected_pass: &str,
+    production: Option<&Arc<crate::auth::ProductionAuth>>,
+    identity_refresh: Option<&IdentityRefresh>,
+    max_frame_bytes: usize,
 ) -> bool {
     loop {
-        match try_decode_frame(buf) {
+        match crate::frame::try_decode_frame_limited(buf, max_frame_bytes) {
             Ok(None) => return true,
             Err(e) => {
                 debug!(error = %e, "cql frame decode");
@@ -255,6 +342,9 @@ async fn drain_frames<W: AsyncWrite + Unpin>(
                 return false;
             }
             Ok(Some(frame)) => {
+                if let Some(refresh) = identity_refresh {
+                    refresh().await;
+                }
                 *wire_version = frame.version & 0x7f;
                 let replies = match handle_frame(
                     session,
@@ -262,6 +352,7 @@ async fn drain_frames<W: AsyncWrite + Unpin>(
                     &frame,
                     expected_user,
                     expected_pass,
+                    production,
                 )
                 .await
                 {
@@ -294,10 +385,29 @@ async fn handle_frame(
     frame: &crate::frame::Frame,
     expected_user: &str,
     expected_pass: &str,
+    production: Option<&Arc<crate::auth::ProductionAuth>>,
 ) -> Result<Vec<Vec<u8>>, String> {
     let v = frame.version;
     let stream = frame.stream;
     match frame.opcode {
+        OP_OPTIONS
+            if *phase == ConnPhase::Ready
+                && production.is_some_and(|auth| {
+                    match (session.principal_id, session.credential_generation) {
+                        (Some(id), Some(generation)) => {
+                            spacestorage_authz::session_still_valid(
+                                auth.principals(),
+                                id,
+                                generation,
+                            )
+                            .is_none()
+                        }
+                        _ => true,
+                    }
+                }) =>
+        {
+            Err("connection is not authenticated".into())
+        }
         OP_OPTIONS => {
             parse_options(&frame.body).map_err(|e| e.to_string())?;
             // The dialect path serves unframed v4; only the engine path speaks v5.
@@ -310,7 +420,12 @@ async fn handle_frame(
                 .find(|(k, _)| k.eq_ignore_ascii_case("KEYSPACE"))
                 .map(|(_, v)| v.as_str())
             {
-                session.try_registry_accept_presented_keyspace(ks);
+                if production.is_some() {
+                    // Validated after credentials bind the one namespace.
+                    session.namespace = ks.to_string();
+                } else {
+                    session.try_registry_accept_presented_keyspace(ks);
+                }
             }
             Ok(vec![encode_authenticate(v, stream)])
         }
@@ -318,18 +433,40 @@ async fn handle_frame(
             let mut off = 0;
             let token = read_bytes(&frame.body, &mut off).map_err(|e| e.to_string())?;
             let token = token.ok_or_else(|| "missing auth token".to_string())?;
-            if !check_sasl_plain(&token, expected_user, expected_pass) {
-                return Ok(vec![encode_error(
-                    v,
-                    stream,
-                    0x0100, // AUTHENTICATION_ERROR
-                    "Invalid credentials",
-                )]);
-            }
+            let (login, admin_granted) = if let Some(production) = production {
+                let Some((user, password)) = sasl_plain_parts(&token) else {
+                    return Ok(vec![encode_error(v, stream, 0x0100, "Invalid credentials")]);
+                };
+                let Some(record) = production.authenticate(&user, &password) else {
+                    return Ok(vec![encode_error(v, stream, 0x0100, "Invalid credentials")]);
+                };
+                let requested = (!session.namespace.is_empty()).then_some(session.namespace.as_str());
+                let bound = match production.bind_namespace(&user, requested) {
+                    Ok(bound) => bound,
+                    Err(message) => {
+                        return Ok(vec![encode_error(v, stream, 0x0100, &message)]);
+                    }
+                };
+                session.namespace = bound;
+                session.principal_id = Some(record.id);
+                session.credential_generation = Some(record.credential_generation);
+                (user, record.cluster_admin)
+            } else {
+                if !check_sasl_plain(&token, expected_user, expected_pass) {
+                    return Ok(vec![encode_error(
+                        v,
+                        stream,
+                        0x0100, // AUTHENTICATION_ERROR
+                        "Invalid credentials",
+                    )]);
+                }
+                (expected_user.to_string(), expected_is_admin(expected_user))
+            };
             if session.connection_quota.is_none() {
-                match spacestorage_tenancy::bind_namespace_session(
+                match spacestorage_tenancy::bind_namespace_session_with_admin(
+                    admin_granted,
                     session.tenancy.as_ref(),
-                    expected_user,
+                    &login,
                     session.namespace.as_str(),
                 ) {
                     Ok(hold) => session.connection_quota = hold,
@@ -339,7 +476,7 @@ async fn handle_frame(
                 }
             }
             if session.principal_hold.is_none() {
-                match session.limit_services.try_hold_principal(expected_user) {
+                match session.limit_services.try_hold_principal(&login) {
                     Ok(hold) => session.principal_hold = Some(hold),
                     Err(e) => {
                         return Ok(vec![encode_error(
@@ -351,12 +488,35 @@ async fn handle_frame(
                     }
                 }
             }
-            session.principal = Some(expected_user.to_string());
+            session.principal = Some(login);
+            session.bound_namespace = session.namespace.clone();
+            if production.is_some() {
+                session.registry_accepted = true;
+            }
+            session.admin_granted = admin_granted;
             *phase = ConnPhase::Ready;
             Ok(vec![
                 encode_auth_success(v, stream),
                 encode_ready(v, stream),
             ])
+        }
+        OP_QUERY | OP_PREPARE | OP_EXECUTE
+            if *phase == ConnPhase::Ready
+                && production.is_some_and(|auth| {
+                    match (session.principal_id, session.credential_generation) {
+                        (Some(id), Some(generation)) => {
+                            spacestorage_authz::session_still_valid(
+                                auth.principals(),
+                                id,
+                                generation,
+                            )
+                            .is_none()
+                        }
+                        _ => true,
+                    }
+                }) =>
+        {
+            Err("connection is not authenticated".into())
         }
         OP_QUERY if *phase == ConnPhase::Ready => {
             let cql = parse_query_cql(&frame.body).map_err(|e| e.to_string())?;
@@ -465,6 +625,13 @@ struct NativeConn {
     /// role (keeps the in-process test fixtures working).
     fallback_user: String,
     fallback_pass: String,
+    /// `031` T099: production projected principals; `None` keeps the lab path.
+    production: Option<Arc<crate::auth::ProductionAuth>>,
+    bound_namespace: Option<String>,
+    cluster_admin: bool,
+    presented_keyspace: Option<String>,
+    principal_id: Option<uuid::Uuid>,
+    credential_generation: Option<u64>,
 }
 
 impl CassandraHandler {
@@ -485,12 +652,21 @@ impl CassandraHandler {
             registered: Default::default(),
             fallback_user: self.expected_user.clone(),
             fallback_pass: self.expected_pass.clone(),
+            production: self.production_auth.clone(),
+            bound_namespace: None,
+            cluster_admin: false,
+            presented_keyspace: None,
+            principal_id: None,
+            credential_generation: None,
         };
         let mut read_buf = vec![0u8; 8192];
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
         // The handshake is always unframed: a v5 client sends its first
         // envelopes the v4 way and v5 framing starts only after STARTUP is
         // answered. This matches Cassandra's `InitialConnectionHandler`.
-        let mut codec = crate::framing::WireCodec::handshake();
+        let mut codec = crate::framing::WireCodec::handshake()
+            .with_max_body_len(self.max_frame_bytes);
         let mut events = engine.subscribe_events();
         loop {
             if cancel.is_cancelled() {
@@ -515,7 +691,11 @@ impl CassandraHandler {
                 if frames.is_empty() {
                     break;
                 }
+                idle_deadline = tokio::time::Instant::now() + idle_timeout;
                 for frame in frames {
+                    if let Some(refresh) = self.identity_refresh.as_ref() {
+                        refresh().await;
+                    }
                     let tracing = frame.flags & native::HEADER_TRACING != 0;
                     let mut collector = if tracing {
                         let mut collector = crate::trace::TraceCollector::new();
@@ -559,14 +739,23 @@ impl CassandraHandler {
                     // just written stays in the old format, everything after it
                     // uses the new codec.
                     if let Some(next) = replies.next_codec {
-                        codec = next;
+                        codec = next.with_max_body_len(self.max_frame_bytes);
                     }
                 }
             }
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(idle_deadline) => break,
                 event = events.recv() => match event {
                     Ok(event) => {
+                        if let Some(refresh) = self.identity_refresh.as_ref() {
+                            refresh().await;
+                        }
+                        if let Some(auth) = conn.production.as_ref() {
+                            if conn.authenticated && !cassandra_session_still_valid(auth, &conn) {
+                                return;
+                            }
+                        }
                         if conn.registered.contains(event.event_type()) {
                             let version = 0x80 | codec.major();
                             let envelope = native::encode_event(version, &event);
@@ -581,7 +770,18 @@ impl CassandraHandler {
                 },
                 n = reader.read(&mut read_buf) => match n {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => buf.extend_from_slice(&read_buf[..n]),
+                    Ok(n) => {
+                        buf.extend_from_slice(&read_buf[..n]);
+                        if buf.len() > crate::frame::HEADER_LEN + self.max_frame_bytes {
+                            let error = crate::error::CassandraError::Protocol(
+                                "body too large".into(),
+                            );
+                            let reply = native::encode_error(0x80 | codec.major(), 0, &error);
+                            let _ = writer.write_all(&codec.encode(&reply)).await;
+                            let _ = writer.flush().await;
+                            return;
+                        }
+                    }
                 },
             }
         }
@@ -753,6 +953,15 @@ async fn native_reply(
     }
 
     match frame.opcode {
+        OP_OPTIONS
+            if conn.authenticated
+                && conn.production.as_ref().is_some_and(|auth| {
+                    !cassandra_session_still_valid(auth, conn)
+                }) =>
+        {
+            conn.authenticated = false;
+            protocol_error("connection is not authenticated".into())
+        }
         OP_OPTIONS => NativeReplies::one(encode_supported(version, stream)),
         OP_STARTUP => {
             let options = match parse_startup(&frame.body) {
@@ -766,9 +975,13 @@ async fn native_reply(
             if let Some(keyspace) = options
                 .iter()
                 .rfind(|(key, _)| key.eq_ignore_ascii_case("KEYSPACE"))
-                .map(|(_, value)| value.clone())
+                .map(|(_, value)| value.to_ascii_lowercase())
             {
-                conn.session.keyspace = keyspace.to_ascii_lowercase();
+                if conn.production.is_some() {
+                    conn.presented_keyspace = Some(keyspace);
+                } else {
+                    conn.session.keyspace = keyspace;
+                }
             }
             // The STARTUP response itself is still written in the handshake
             // format; framing and compression start with the next frame.
@@ -795,19 +1008,60 @@ async fn native_reply(
                     ),
                 ));
             };
-            let known_role = engine.auth.authenticate(&user, &password).is_some();
-            let fallback = user == conn.fallback_user && password == conn.fallback_pass;
-            if !known_role && !fallback {
-                return NativeReplies::one(native::encode_error(
-                    version,
-                    stream,
-                    &crate::error::CassandraError::BadCredentials(
-                        "Provided username and/or password are incorrect".into(),
-                    ),
-                ));
+            if let Some(production) = conn.production.clone() {
+                let Some(record) = production.authenticate(&user, &password) else {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::BadCredentials(
+                            "Provided username and/or password are incorrect".into(),
+                        ),
+                    ));
+                };
+                let bound = match production.bind_namespace(
+                    &user,
+                    conn.presented_keyspace.as_deref(),
+                ) {
+                    Ok(bound) => bound,
+                    Err(message) => {
+                        return NativeReplies::one(native::encode_error(
+                            version,
+                            stream,
+                            &crate::error::CassandraError::Unauthorized(message),
+                        ));
+                    }
+                };
+                if engine.auth.authenticate(&user, &password).is_none() {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::BadCredentials(
+                            "Provided username and/or password are incorrect".into(),
+                        ),
+                    ));
+                }
+                conn.session.keyspace = bound.clone();
+                conn.bound_namespace = Some(bound);
+                conn.cluster_admin = record.cluster_admin;
+                conn.authenticated = true;
+                conn.session.user = Some(user);
+                conn.principal_id = Some(record.id);
+                conn.credential_generation = Some(record.credential_generation);
+            } else {
+                let known_role = engine.auth.authenticate(&user, &password).is_some();
+                let fallback = user == conn.fallback_user && password == conn.fallback_pass;
+                if !known_role && !fallback {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::BadCredentials(
+                            "Provided username and/or password are incorrect".into(),
+                        ),
+                    ));
+                }
+                conn.authenticated = true;
+                conn.session.user = Some(user);
             }
-            conn.authenticated = true;
-            conn.session.user = Some(user);
             NativeReplies::many(vec![
                 encode_auth_success(version, stream),
                 encode_ready(version, stream),
@@ -816,6 +1070,14 @@ async fn native_reply(
         OP_QUERY | OP_PREPARE | OP_EXECUTE | OP_BATCH | OP_REGISTER
             if !conn.authenticated =>
         {
+            protocol_error("connection is not authenticated".into())
+        }
+        OP_QUERY | OP_PREPARE | OP_EXECUTE | OP_BATCH | OP_REGISTER
+            if conn.production.as_ref().is_some_and(|auth| {
+                !cassandra_session_still_valid(auth, conn)
+            }) =>
+        {
+            conn.authenticated = false;
             protocol_error("connection is not authenticated".into())
         }
         OP_QUERY => {
@@ -827,6 +1089,13 @@ async fn native_reply(
                 return protocol_error(message);
             }
             if let Some(keyspace) = &options.keyspace {
+                if let Some(error) = production_keyspace_error(conn, keyspace) {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::Unauthorized(error),
+                    ));
+                }
                 conn.session.keyspace = keyspace.to_ascii_lowercase();
             }
             let statement = match crate::parser::parse(&cql) {
@@ -844,6 +1113,22 @@ async fn native_reply(
                     return replies;
                 }
             };
+            if let Statement::Use(name) = &statement {
+                if let Some(error) = production_keyspace_error(conn, name) {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::Unauthorized(error),
+                    ));
+                }
+            }
+            if let Some(error) = production_statement_error(conn, &statement) {
+                return NativeReplies::one(native::encode_error(
+                    version,
+                    stream,
+                    &crate::error::CassandraError::Unauthorized(error),
+                ));
+            }
             let reply = run_native_statement(
                 engine,
                 &mut conn.session,
@@ -864,6 +1149,22 @@ async fn native_reply(
             let keyspace = keyspace
                 .map(|keyspace| keyspace.to_ascii_lowercase())
                 .unwrap_or_else(|| conn.session.keyspace.clone());
+            if let Some(error) = production_keyspace_error(conn, &keyspace) {
+                return NativeReplies::one(native::encode_error(
+                    version,
+                    stream,
+                    &crate::error::CassandraError::Unauthorized(error),
+                ));
+            }
+            if let Ok(statement) = crate::parser::parse(&cql) {
+                if let Some(error) = production_statement_error(conn, &statement) {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::Unauthorized(error),
+                    ));
+                }
+            }
             let envelope = match engine.prepare(&keyspace, &cql) {
                 Ok(prepared) => {
                     let pk = pk_indexes(engine, &prepared);
@@ -893,9 +1194,30 @@ async fn native_reply(
             // explicit v5 keyspace applies when the statement carries none.
             let mut session = conn.session.clone();
             if !prepared.keyspace.is_empty() {
+                if let Some(error) = production_keyspace_error(conn, &prepared.keyspace) {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::Unauthorized(error),
+                    ));
+                }
                 session.keyspace = prepared.keyspace.clone();
             } else if let Some(keyspace) = &options.keyspace {
+                if let Some(error) = production_keyspace_error(conn, keyspace) {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::Unauthorized(error),
+                    ));
+                }
                 session.keyspace = keyspace.to_ascii_lowercase();
+            }
+            if let Some(error) = production_statement_error(conn, &prepared.statement) {
+                return NativeReplies::one(native::encode_error(
+                    version,
+                    stream,
+                    &crate::error::CassandraError::Unauthorized(error),
+                ));
             }
             let query = prepared.query.clone();
             let reply = run_native_statement(
@@ -920,11 +1242,27 @@ async fn native_reply(
                 return protocol_error(message);
             }
             if let Some(keyspace) = &options.keyspace {
+                if let Some(error) = production_keyspace_error(conn, keyspace) {
+                    return NativeReplies::one(native::encode_error(
+                        version,
+                        stream,
+                        &crate::error::CassandraError::Unauthorized(error),
+                    ));
+                }
                 conn.session.keyspace = keyspace.to_ascii_lowercase();
             }
             let request = format!("BATCH ({} statements)", entries.len());
             match build_native_batch(engine, &conn.session.keyspace, kind, &entries) {
                 Ok((batch, values)) => {
+                    if let Some(error) =
+                        production_statement_error(conn, &Statement::Batch(batch.clone()))
+                    {
+                        return NativeReplies::one(native::encode_error(
+                            version,
+                            stream,
+                            &crate::error::CassandraError::Unauthorized(error),
+                        ));
+                    }
                     let reply = run_native_statement(
                         engine,
                         &mut conn.session,
@@ -960,6 +1298,147 @@ async fn native_reply(
         },
         other => protocol_error(format!("unsupported opcode 0x{other:02x}")),
     }
+}
+
+fn cassandra_session_still_valid(
+    auth: &crate::auth::ProductionAuth,
+    conn: &NativeConn,
+) -> bool {
+    let (Some(id), Some(generation)) = (conn.principal_id, conn.credential_generation) else {
+        return false;
+    };
+    spacestorage_authz::session_still_valid(auth.principals(), id, generation).is_some()
+}
+
+fn production_keyspace_error(conn: &NativeConn, keyspace: &str) -> Option<String> {
+    let production = conn.production.as_ref()?;
+    let login = conn.session.user.as_deref().unwrap_or("");
+    let keyspace = keyspace.to_ascii_lowercase();
+    if !conn.cluster_admin && conn.bound_namespace.as_deref() != Some(keyspace.as_str()) {
+        return Some(format!(
+            "AccessDenied{{verb=bind, datatype=keyspace, namespace={keyspace}}}"
+        ));
+    }
+    production.bind_namespace(login, Some(&keyspace)).err()
+}
+
+fn push_table_keyspace(out: &mut Vec<String>, table: &crate::ast::TableRef) {
+    if let Some(keyspace) = &table.keyspace {
+        out.push(keyspace.to_ascii_lowercase());
+    }
+}
+
+/// Keyspaces explicitly named by a statement (qualified tables, type/index
+/// keyspaces, grants). Unqualified names use the bound session keyspace.
+fn statement_explicit_keyspaces(statement: &Statement) -> Vec<String> {
+    let mut out = Vec::new();
+    match statement {
+        Statement::Select(s) => push_table_keyspace(&mut out, &s.table),
+        Statement::Insert(s) => push_table_keyspace(&mut out, &s.table),
+        Statement::Update(s) => push_table_keyspace(&mut out, &s.table),
+        Statement::Delete(s) => push_table_keyspace(&mut out, &s.table),
+        Statement::Batch(batch) => {
+            for inner in &batch.statements {
+                match inner {
+                    BatchStatement::Insert(s) => push_table_keyspace(&mut out, &s.table),
+                    BatchStatement::Update(s) => push_table_keyspace(&mut out, &s.table),
+                    BatchStatement::Delete(s) => push_table_keyspace(&mut out, &s.table),
+                }
+            }
+        }
+        Statement::CreateTable(s) => push_table_keyspace(&mut out, &s.table),
+        Statement::AlterTable(s) => push_table_keyspace(&mut out, &s.table),
+        Statement::DropTable { table, .. } => push_table_keyspace(&mut out, table),
+        Statement::Truncate { table } => push_table_keyspace(&mut out, table),
+        Statement::CreateIndex(s) => push_table_keyspace(&mut out, &s.table),
+        Statement::CreateView(s) => {
+            push_table_keyspace(&mut out, &s.view);
+            push_table_keyspace(&mut out, &s.base);
+        }
+        Statement::DropView { view, .. } => push_table_keyspace(&mut out, view),
+        Statement::CreateType(create) => {
+            if let Some(keyspace) = &create.keyspace {
+                out.push(keyspace.to_ascii_lowercase());
+            }
+        }
+        Statement::AlterType(alter) => {
+            if let Some(keyspace) = &alter.keyspace {
+                out.push(keyspace.to_ascii_lowercase());
+            }
+        }
+        Statement::DropIndex {
+            keyspace: Some(keyspace),
+            ..
+        }
+        | Statement::DropType {
+            keyspace: Some(keyspace),
+            ..
+        } => out.push(keyspace.to_ascii_lowercase()),
+        Statement::Grant(grant) | Statement::Revoke(grant) => match &grant.resource {
+            crate::ast::Resource::Keyspace(keyspace) => out.push(keyspace.to_ascii_lowercase()),
+            crate::ast::Resource::Table(table) => push_table_keyspace(&mut out, table),
+            _ => {}
+        },
+        _ => {}
+    }
+    out
+}
+
+fn is_system_keyspace(keyspace: &str) -> bool {
+    matches!(
+        keyspace.to_ascii_lowercase().as_str(),
+        "system"
+            | "system_schema"
+            | "system_auth"
+            | "system_distributed"
+            | "system_traces"
+            | "system_views"
+    )
+}
+
+/// Production gate for native CQL statements: keyspace DDL requires the
+/// cluster-admin grant, and explicit keyspace references must stay inside the
+/// principal's one bound namespace (cluster admins may use any registered
+/// namespace). A tenant whose login string is `admin` gains nothing here.
+fn production_statement_error(conn: &NativeConn, statement: &Statement) -> Option<String> {
+    let production = conn.production.as_ref()?;
+    match statement {
+        Statement::CreateKeyspace(_) => {
+            if !conn.cluster_admin {
+                return Some("NotClusterAdmin".to_string());
+            }
+        }
+        Statement::AlterKeyspace(alter) => {
+            if !conn.cluster_admin {
+                return Some("NotClusterAdmin".to_string());
+            }
+            if let Some(error) = production_keyspace_error(conn, &alter.name) {
+                return Some(error);
+            }
+        }
+        Statement::DropKeyspace { name, .. } => {
+            if !conn.cluster_admin {
+                return Some("NotClusterAdmin".to_string());
+            }
+            if let Some(error) = production_keyspace_error(conn, name) {
+                return Some(error);
+            }
+        }
+        _ => {}
+    }
+    let login = conn.session.user.as_deref().unwrap_or("");
+    if production.principal(login).is_none() {
+        return Some("principal is not provisioned".to_string());
+    }
+    for keyspace in statement_explicit_keyspaces(statement) {
+        if is_system_keyspace(&keyspace) {
+            continue;
+        }
+        if let Some(error) = production_keyspace_error(conn, &keyspace) {
+            return Some(error);
+        }
+    }
+    None
 }
 
 fn sasl_plain_parts(token: &[u8]) -> Option<(String, String)> {

@@ -192,6 +192,8 @@ impl SecurityModel {
             credential_generation: 1,
             enabled: true,
             bootstrap: false,
+            namespace_binding: None,
+            cluster_admin: false,
         };
         record.set_password(password, &[], id.as_bytes().to_vec(), 4096);
         self.principals.insert(record.clone());
@@ -254,6 +256,7 @@ impl SecurityModel {
             .principals
             .authenticate(login, password)
             .ok_or_else(AuthError::rejected)?;
+        self.ensure_roles_for_login(record.login.as_str());
         Ok(self.principal_from(record.login.as_str(), CredentialKind::Basic, None, None))
     }
 
@@ -262,6 +265,10 @@ impl SecurityModel {
             .keys
             .lookup_session(token)
             .ok_or_else(AuthError::rejected)?;
+        if !self.principal_is_enabled(&record.login) {
+            return Err(AuthError::rejected());
+        }
+        self.ensure_roles_for_login(&record.login);
         Ok(self.principal_from(
             &record.login,
             CredentialKind::Bearer,
@@ -275,15 +282,46 @@ impl SecurityModel {
         let text = String::from_utf8(decoded).map_err(|_| AuthError::malformed())?;
         let (key_id, secret) = text.split_once(':').ok_or_else(AuthError::malformed)?;
         let record = self.keys.lookup(key_id).ok_or_else(AuthError::rejected)?;
-        if record.secret != secret {
+        if !Self::secrets_equal(&record.secret, secret) {
             return Err(AuthError::rejected());
         }
+        if !self.principal_is_enabled(&record.login) {
+            return Err(AuthError::rejected());
+        }
+        self.ensure_roles_for_login(&record.login);
         Ok(self.principal_from(
             &record.login,
             CredentialKind::ApiKey,
             Some(record.access_key_id),
             Some(record.grants.bits()),
         ))
+    }
+
+    fn principal_is_enabled(&self, login: &str) -> bool {
+        self.principals
+            .get(login)
+            .is_some_and(|record| record.enabled)
+    }
+
+    /// Derive a default role mapping from a projected cluster principal when
+    /// the caller has not configured one explicitly. Production nodes share
+    /// the cluster `PrincipalStore`, which does not carry OpenSearch roles.
+    fn ensure_roles_for_login(&self, login: &str) {
+        if !self.roles.roles_for(login).is_empty() {
+            return;
+        }
+        let Some(record) = self.principals.get(login) else {
+            return;
+        };
+        if !record.enabled {
+            return;
+        }
+        if record.cluster_admin {
+            self.roles.map_role(login, "all_access");
+        } else if record.namespace_binding.is_some() {
+            self.roles.map_role(login, "write_all");
+            self.roles.map_role(login, "cluster_monitor");
+        }
     }
 
     fn principal_from(
@@ -300,6 +338,19 @@ impl SecurityModel {
             roles: self.roles.roles_for(login),
             grants,
         }
+    }
+
+    fn secrets_equal(expected: &str, presented: &str) -> bool {
+        let expected = expected.as_bytes();
+        let presented = presented.as_bytes();
+        if expected.len() != presented.len() {
+            return false;
+        }
+        expected
+            .iter()
+            .zip(presented.iter())
+            .fold(0u8, |acc, (left, right)| acc | (left ^ right))
+            == 0
     }
 
     fn record_authn_failure(&self, principal: Option<String>, detail: &str) {

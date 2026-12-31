@@ -713,6 +713,14 @@ async fn ch_native_hello(client: &mut tokio::io::DuplexStream) {
     let mut hello = Vec::new();
     ch_write_var_uint(&mut hello, 0);
     ch_write_string(&mut hello, "click");
+    // `031` FR-017: the Hello carries the explicit lab credentials.
+    ch_write_var_uint(&mut hello, 24);
+    ch_write_var_uint(&mut hello, 8);
+    ch_write_var_uint(&mut hello, 54460);
+    ch_write_var_uint(&mut hello, 1);
+    ch_write_string(&mut hello, "demo");
+    ch_write_string(&mut hello, "demo");
+    ch_write_string(&mut hello, "demo");
     client.write_all(&hello).await.unwrap();
     let mut resp = vec![0u8; 256];
     let n = client.read(&mut resp).await.unwrap();
@@ -804,7 +812,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
     client
         .write_all(
             format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),
@@ -818,7 +826,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
     client
         .write_all(
             format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ins}",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ins}",
                 ins.len()
             )
             .as_bytes(),
@@ -832,7 +840,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
     client
         .write_all(
             format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dict}",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dict}",
                 dict.len()
             )
             .as_bytes(),
@@ -846,7 +854,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
     client
         .write_all(
             format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{mv}",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{mv}",
                 mv.len()
             )
             .as_bytes(),
@@ -862,7 +870,7 @@ async fn wire_clickhouse_http_must_and_dictionary_must_not() {
     client
         .write_all(
             format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rep}",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rep}",
                 rep.len()
             )
             .as_bytes(),
@@ -1054,6 +1062,12 @@ async fn spawn_s3_tcp(handler: S3Handler, cancel: CancellationToken) -> std::net
                         multipart_registry: Arc::clone(&handler.multipart_registry),
                         timeseries: handler.timeseries.clone(),
                         commit: handler.commit.clone(),
+                        production_profile: handler.production_profile,
+                        tenant_principals: handler.tenant_principals.clone(),
+                        max_request_bytes: handler.max_request_bytes,
+                        idle_timeout: handler.idle_timeout,
+                        identity_refresh: handler.identity_refresh.clone(),
+                        allow_demo_auth: handler.allow_demo_auth,
                     };
                     let c = cancel.child_token();
                     tokio::spawn(async move { h.serve(sock, c).await });
@@ -1069,7 +1083,7 @@ async fn wire_s3_sigv4_must_put_get_versioning_must_not() {
     assert_must_not_classified(ProtocolId::S3, "VERSIONING");
 
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
-    let handler = S3Handler::with_demo(Arc::clone(&cat));
+    let handler = S3Handler::with_demo(Arc::clone(&cat)).with_suite_a_demo_auth();
     let cancel = CancellationToken::new();
     let addr = spawn_s3_tcp(handler, cancel.clone()).await;
     let host = format!("127.0.0.1:{}", addr.port());
@@ -1172,7 +1186,7 @@ async fn wire_webdav_must_propfind_and_lock_must_acl_must_not() {
     assert_must_not_classified(ProtocolId::WebDav, "ACL");
 
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
-    let handler = WebDavHandler::with_demo(cat);
+    let handler = WebDavHandler::with_demo(cat).with_suite_a_demo_auth();
     let (mut client, server) = tokio::io::duplex(65536);
     let cancel = CancellationToken::new();
     tokio::spawn({

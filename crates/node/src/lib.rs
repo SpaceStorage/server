@@ -31,7 +31,7 @@ use spacestorage_crypto::SharedKeyAuthority;
 use spacestorage_handler_cassandra::engine::{CassandraEngine, EngineConfig};
 use spacestorage_membership::MembershipService;
 use spacestorage_storage::StorageEngine;
-use spacestorage_types::ContainerCatalog;
+use spacestorage_types::{ContainerCatalog, RowMaterialization};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -103,7 +103,9 @@ pub struct Node {
     /// `014` SessionToken store for admin/UI bearer sessions.
     pub sessions: Arc<std::sync::RwLock<spacestorage_authz::SessionTokenStore>>,
     /// Shared `014` principal credentials (admin-http password login).
-    pub principals: spacestorage_authz::PrincipalStore,
+    pub principals: Arc<spacestorage_authz::PrincipalStore>,
+    /// Projected durable protocol access keys (`031` FR-012).
+    pub access_keys: Arc<spacestorage_authz::AccessKeyStore>,
     /// In-process audit log for `audit_list` (018); cluster-log apply deferred.
     pub audit: Arc<spacestorage_authz::SharedAuditLog>,
     /// Kafka / syslog ingest (009 slice 11).
@@ -138,6 +140,13 @@ pub struct Node {
     /// The same injection shape as `with_engine_handle`: an `Arc`'d slot shared
     /// with the handler, no global, no `OnceLock`.
     pub commit: Arc<std::sync::RwLock<Option<Arc<dyn spacestorage_commit::CommitService>>>>,
+    /// MongoDB SCRAM namespace bindings projected from cluster principals (`031`).
+    pub mongodb_projected_bindings:
+        Arc<std::sync::RwLock<std::collections::HashMap<String, Vec<String>>>>,
+    /// Last cluster apply generation installed into the local identity stores.
+    pub identity_generation: std::sync::atomic::AtomicU64,
+    /// Serializes identity `replace_all` so a stale snapshot cannot land after a newer one.
+    pub identity_projection: std::sync::Mutex<()>,
 }
 
 /// Whether the daemon-built catalog is a **production** catalog (`030` FR-003).
@@ -151,6 +160,30 @@ pub struct Node {
 /// once every protocol surface commits through [`CommitService`].
 pub fn commit_path_production(_cfg: &NodeConfig) -> bool {
     true
+}
+
+/// Whether cluster safety credentials and listeners are fail-closed (`031`).
+pub fn production_profile(cfg: &NodeConfig) -> bool {
+    cfg.cluster.production_profile
+}
+
+/// Resolve the namespace a listener binds when no credential names one:
+/// configured `starter_namespace` wins, then the first non-empty declared
+/// namespace, then `fallback` (`031` FR-009/FR-010).
+pub fn resolve_listener_namespace<'a, I>(starter: Option<&str>, declared: I, fallback: &str) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if let Some(name) = starter.map(str::trim).filter(|name| !name.is_empty()) {
+        return name.to_string();
+    }
+    for name in declared {
+        let name = name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    fallback.to_string()
 }
 
 impl Node {
@@ -187,13 +220,30 @@ impl Node {
             }
         }
         config.node.host_id = membership_id;
+        if production_profile(&snapshot) {
+            config.production_auth = Some(Arc::new(
+                spacestorage_handler_cassandra::auth::ProductionAuth::new(
+                    Arc::clone(&self.principals),
+                    Arc::clone(&self.tenancy),
+                ),
+            ));
+        }
         let engine = CassandraEngine::open(config)
             .await
             .map_err(|error| error.to_string())?;
         let engine = if let Some(commit) = self.commit.read().ok().and_then(|slot| slot.clone()) {
-            let engine = engine.with_commit(commit);
-            if let Ok(catalog) = self.catalog.read() {
-                engine.recover_from_catalog(&catalog);
+            let engine = engine
+                .with_commit(commit)
+                .with_catalog(Arc::clone(&self.catalog));
+            if let Ok(mut catalog) = self.catalog.write() {
+                let trims = engine.recover_from_catalog(&catalog);
+                for (container_id, catalog_after) in trims {
+                    let _ = catalog.replace_rows(
+                        container_id,
+                        catalog_after,
+                        RowMaterialization::Hydration,
+                    );
+                }
             }
             engine
         } else {
@@ -312,6 +362,22 @@ impl Node {
             fabric_cfg,
             Vec::new(),
         ));
+        let mut trust_pems: Vec<std::path::PathBuf> = Vec::new();
+        for ep in cfg.entrypoints.iter().filter(|e| {
+            e.handler == "internode" || e.handler == "replication"
+        }) {
+            if ep.transport == spacestorage_config::model::Transport::Tls {
+                if let Some(tls) = ep.tls.as_ref() {
+                    let path = std::path::PathBuf::from(&tls.certificate);
+                    if !trust_pems.contains(&path) {
+                        trust_pems.push(path);
+                    }
+                }
+            }
+        }
+        if !trust_pems.is_empty() {
+            spacestorage_internode::connect::install_tls_trust_pems(trust_pems);
+        }
         let durable = Arc::new(spacestorage_replication::DurableAccept::new(
             replication_dir,
             1,
@@ -329,7 +395,8 @@ impl Node {
         let sessions = Arc::new(std::sync::RwLock::new(
             spacestorage_authz::SessionTokenStore::new(),
         ));
-        let principals = spacestorage_authz::PrincipalStore::new();
+        let principals = Arc::new(spacestorage_authz::PrincipalStore::new());
+        let access_keys = Arc::new(spacestorage_authz::AccessKeyStore::new());
         let audit = Arc::new(spacestorage_authz::SharedAuditLog::new());
         let sessions_for_ui = Arc::clone(&sessions);
         // The node is the complete product (`CLIENT_RELEASE`), so its single
@@ -427,6 +494,7 @@ impl Node {
             admin_ui,
             sessions,
             principals,
+            access_keys,
             audit,
             ingest,
             later: LaterSurfaces::new(),
@@ -441,6 +509,11 @@ impl Node {
             drain_flag: Arc::new(AtomicBool::new(false)),
             session_counters: Arc::new(spacestorage_compat::SessionCounters::new()),
             commit: Arc::new(std::sync::RwLock::new(None)),
+            mongodb_projected_bindings: Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            identity_generation: std::sync::atomic::AtomicU64::new(0),
+            identity_projection: std::sync::Mutex::new(()),
             vector: Arc::new(std::sync::RwLock::new(None)),
             timeseries: engine_mount::TimeseriesHub::new(
                 spacestorage_handler_prometheus::EngineRegistry::new(),
@@ -500,6 +573,8 @@ impl Node {
             let vector: spacestorage_query::capability::SharedVectorCapability =
                 engine_mount::shared_vector_slot(Arc::clone(&node.vector));
             let timeseries = engine_mount::shared_timeseries_hub(node.timeseries.clone());
+            let cfg_snap = node.config.load();
+            let protocol_limits = spacestorage_config::ProtocolLimitSettings::from_node(&cfg_snap);
             let mut pg_handler = postgresql::PostgresqlPortHandler::with_namespace_control(
                 Arc::clone(&node.catalog),
                 CLIENT_RELEASE,
@@ -507,10 +582,21 @@ impl Node {
                 Arc::clone(&node.controlplane),
                 Arc::clone(&node.tenancy),
             )
-            .with_vector(Arc::clone(&vector));
+            .with_vector(Arc::clone(&vector))
+            .with_node_sync(std::sync::Arc::downgrade(&node));
+            if production_profile(&cfg_snap) {
+                pg_handler = pg_handler.with_production_auth(
+                    Arc::clone(&node.principals),
+                    Arc::clone(&node.tenancy),
+                );
+            }
             if let Some(commit) = node_commit.clone() {
                 pg_handler = pg_handler.with_commit(commit);
             }
+            pg_handler = pg_handler.with_protocol_limits(
+                protocol_limits.postgresql_max_message_bytes,
+                protocol_limits.postgresql_idle_timeout,
+            );
             reg.register(Arc::new(pg_handler)).unwrap();
             // `017` US4 T051/T054: real node facts for `INFO` and the configured
             // `max_block` cap for blocking commands.
@@ -518,16 +604,43 @@ impl Node {
                 redis::NodeRedisInfo::new(node.metrics.started, node.stats.workers()),
             );
             let redis_max_block = node.config.load().protocols.redis.max_block;
+            // `031` FR-009/FR-010: the Redis listener namespace is the
+            // configured starter (or first declared) namespace, never a
+            // hard-coded `demo`.
+            let redis_namespace = resolve_listener_namespace(
+                cfg_snap.cluster.starter_namespace.as_deref(),
+                cfg_snap.namespaces.iter().map(|declared| declared.name.as_str()),
+                "demo",
+            );
+            let redis_namespace_id = node
+                .tenancy
+                .registry
+                .lock()
+                .get_by_name(&redis_namespace)
+                .map(|record| record.id);
             let mut redis_handler = redis::RedisPortHandler::with_controlplane(
                 Arc::clone(&node.catalog),
                 limit_services.clone(),
                 Arc::clone(&node.controlplane),
                 Arc::clone(&node.tenancy),
+                redis_namespace.clone(),
             )
+            .with_namespace(redis_namespace)
             .with_node_info(redis_info)
             .with_max_block(redis_max_block)
+            .with_max_frame_bytes(protocol_limits.redis_max_frame_bytes)
+            .with_idle_timeout(protocol_limits.redis_idle_timeout)
+            .with_pubsub_queue_depth(protocol_limits.redis_pubsub_queue_depth)
             .with_vector(Arc::clone(&vector))
             .with_key_lease_holder(Arc::clone(&node.redis_key_lease_holder));
+            if let Some(namespace_id) = redis_namespace_id {
+                redis_handler = redis_handler.with_production_namespace_id(namespace_id);
+            }
+            if production_profile(&cfg_snap) {
+                redis_handler = redis_handler
+                    .with_production_auth(Arc::clone(&node.principals))
+                    .with_node_sync(std::sync::Arc::downgrade(&node));
+            }
             if let Some(commit) = node_commit.clone() {
                 redis_handler = redis_handler.with_commit(commit);
             }
@@ -540,7 +653,17 @@ impl Node {
                     Arc::clone(&node.tenancy),
                 )
                 .with_engine_handle(Arc::clone(&node.cassandra))
-                .with_timeseries(Arc::clone(&timeseries));
+                .with_timeseries(Arc::clone(&timeseries))
+                .with_idle_timeout(protocol_limits.cassandra_idle_timeout)
+                .with_max_frame_bytes(protocol_limits.cassandra_max_frame_bytes);
+            if production_profile(&cfg_snap) {
+                cassandra_handler = cassandra_handler
+                    .with_production_auth(
+                        Arc::clone(&node.principals),
+                        Arc::clone(&node.tenancy),
+                    )
+                    .with_node_sync(std::sync::Arc::downgrade(&node));
+            }
             if let Some(commit) = node_commit.clone() {
                 cassandra_handler = cassandra_handler.with_commit(commit);
             }
@@ -548,13 +671,40 @@ impl Node {
             // 023 T064/T065: the node's single search engine is injected here; a
             // node without one keeps the handler registered and refuses every
             // route with `503 search_engine_unavailable` naming the reason.
-            let elasticsearch =
+            let search_namespace = resolve_listener_namespace(
+                cfg_snap.cluster.starter_namespace.as_deref(),
+                cfg_snap.namespaces.iter().map(|declared| declared.name.as_str()),
+                crate::handler::elasticsearch::SEARCH_NAMESPACE,
+            );
+            let mut elasticsearch =
                 crate::handler::elasticsearch::ElasticsearchPortHandler::with_tenancy(
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
                     Arc::clone(&node.tenancy),
                 )
-                .with_vector(Arc::clone(&vector));
+                .with_namespace(search_namespace)
+                .with_vector(Arc::clone(&vector))
+                .with_idle_timeout(protocol_limits.opensearch_idle_timeout)
+                .with_max_body_bytes(
+                    usize::try_from(protocol_limits.opensearch_max_body_bytes)
+                        .unwrap_or(16 * 1024 * 1024),
+                );
+            if production_profile(&cfg_snap) {
+                let security = Arc::new(
+                    spacestorage_search::security::SecurityModel::with_parts(
+                        Arc::clone(&node.principals),
+                        Arc::clone(&node.access_keys),
+                        Arc::new(
+                            spacestorage_search::security::RoleRegistry::with_builtins(),
+                        ),
+                        Arc::new(spacestorage_search::security::AuditSink::default()),
+                    )
+                    .with_tenancy(Arc::clone(&node.tenancy)),
+                );
+                elasticsearch = elasticsearch
+                    .with_security(security)
+                    .with_node_sync(std::sync::Arc::downgrade(&node));
+            }
             let elasticsearch = match node.search.as_ref() {
                 Some(engine) => elasticsearch.with_search(Arc::clone(engine)),
                 None => elasticsearch.refusing_search(
@@ -564,13 +714,23 @@ impl Node {
                 ),
             };
             reg.register(Arc::new(elasticsearch)).unwrap();
-            // `025` T252/T254: the product `014` store is wired only in the
-            // `clickhouse` build, so a default build keeps the pre-`025`
-            // credential-less `021` Hello unchanged (FR-CH-273 / SC-CH-013 /
-            // `plan.md:78`). Registration stays unconditional either way.
-            #[cfg(feature = "clickhouse")]
-            let clickhouse_auth = crate::handler::clickhouse::bootstrap_clickhouse_auth();
-            let clickhouse_native =
+            // `031` T101/FR-017: every non-production listener carries the
+            // explicit lab bootstrap store (`demo`/`demo`, bound to `demo`),
+            // even in a default build (`clickhouse` feature off). A
+            // credential-less Hello/HTTP request is refused on every build;
+            // production profile wires the projected cluster principals.
+            let clickhouse_is_production = production_profile(&cfg_snap);
+            let clickhouse_auth: Option<
+                Arc<spacestorage_handler_clickhouse::ClickHouseAuth>,
+            > = if clickhouse_is_production {
+                Some(crate::handler::clickhouse::production_clickhouse_auth(
+                    Arc::clone(&node.principals),
+                    Arc::clone(&node.tenancy),
+                ))
+            } else {
+                Some(crate::handler::clickhouse::bootstrap_clickhouse_auth())
+            };
+            let mut clickhouse_native =
                 crate::handler::clickhouse::ClickHousePortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
@@ -578,11 +738,16 @@ impl Node {
                     Arc::clone(&node.tenancy),
                 )
                 .with_columnar_slot(Arc::clone(&node.columnar))
-                .with_timeseries(Arc::clone(&timeseries));
-            #[cfg(feature = "clickhouse")]
-            let clickhouse_native = clickhouse_native.with_auth(Arc::clone(&clickhouse_auth));
+                .with_timeseries(Arc::clone(&timeseries))
+                .with_production_profile(clickhouse_is_production)
+                .with_idle_timeout(protocol_limits.clickhouse_idle_timeout)
+                .with_max_body_bytes(protocol_limits.clickhouse_max_body_bytes)
+                .with_node_sync(Arc::downgrade(&node));
+            if let Some(auth) = &clickhouse_auth {
+                clickhouse_native = clickhouse_native.with_auth(Arc::clone(auth));
+            }
             reg.register(Arc::new(clickhouse_native)).unwrap();
-            let clickhouse_http =
+            let mut clickhouse_http =
                 crate::handler::clickhouse::ClickHouseHttpPortHandler::with_namespace_control(
                     Arc::clone(&node.catalog),
                     limit_services.clone(),
@@ -590,9 +755,16 @@ impl Node {
                     Arc::clone(&node.tenancy),
                 )
                 .with_columnar_slot(Arc::clone(&node.columnar))
-                .with_timeseries(Arc::clone(&timeseries));
-            #[cfg(feature = "clickhouse")]
-            let clickhouse_http = clickhouse_http.with_auth(Arc::clone(&clickhouse_auth));
+                .with_timeseries(Arc::clone(&timeseries))
+                .with_production_profile(clickhouse_is_production)
+                .with_node_sync(Arc::downgrade(&node));
+            if let Some(auth) = &clickhouse_auth {
+                clickhouse_http = clickhouse_http.with_auth(Arc::clone(auth));
+            }
+            let clickhouse_http = clickhouse_http.with_body_limits(
+                protocol_limits.clickhouse_max_body_bytes,
+                protocol_limits.clickhouse_idle_timeout,
+            );
             reg.register(Arc::new(clickhouse_http)).unwrap();
             let s3_proto = node.config.load().protocols.s3.clone();
             let mut s3_handler = crate::handler::s3::S3PortHandler::with_tenancy_and_protocol(
@@ -601,18 +773,35 @@ impl Node {
                 Arc::clone(&node.tenancy),
                 s3_proto,
             );
-            let mut webdav_handler = crate::handler::webdav::WebDavPortHandler::with_tenancy(
+            let webdav_proto = cfg_snap.protocols.webdav.clone();
+            let mut webdav_handler = crate::handler::webdav::WebDavPortHandler::with_tenancy_and_protocol(
                 Arc::clone(&node.catalog),
                 limit_services.clone(),
                 Arc::clone(&node.tenancy),
+                webdav_proto,
             )
             .with_vector(Arc::clone(&vector));
             s3_handler = s3_handler.with_timeseries(Arc::clone(&timeseries));
             webdav_handler = webdav_handler.with_timeseries(Arc::clone(&timeseries));
+            if production_profile(&cfg_snap) {
+                s3_handler = s3_handler
+                    .with_production_tenants(
+                        Arc::clone(&node.principals),
+                        Arc::clone(&node.access_keys),
+                    )
+                    .with_node_sync(std::sync::Arc::downgrade(&node));
+                webdav_handler = webdav_handler
+                    .with_production_tenants(Arc::clone(&node.principals))
+                    .with_node_sync(std::sync::Arc::downgrade(&node));
+            }
             if let Some(commit) = node_commit.clone() {
                 s3_handler = s3_handler.with_commit(Arc::clone(&commit));
                 webdav_handler = webdav_handler.with_commit(commit);
             }
+            s3_handler = s3_handler.with_request_limits(
+                protocol_limits.s3_max_request_bytes,
+                protocol_limits.s3_idle_timeout,
+            );
             reg.register(Arc::new(s3_handler)).unwrap();
             reg.register(Arc::new(webdav_handler)).unwrap();
             reg.register(Arc::new(crate::handler::syslog::SyslogPortHandler {
@@ -622,7 +811,12 @@ impl Node {
             let prometheus = crate::handler::prometheus::PrometheusPortHandler::from_config_with_registry(
                 &node.config.load(),
                 node.timeseries.registry.clone(),
-            );
+            )
+            .with_tenant_auth(Arc::clone(&node.access_keys))
+            .with_principals(Arc::clone(&node.principals))
+            .with_node_sync(Arc::downgrade(&node))
+            .with_idle_timeout(protocol_limits.prometheus_idle_timeout)
+            .with_max_request_bytes(protocol_limits.prometheus_max_request_bytes);
             // `021` T151: the scheduled rollup/retention tick shares this
             // entrypoint's engine registry, so the job runs over exactly the
             // containers the Prometheus surface serves.
@@ -630,13 +824,41 @@ impl Node {
             crate::job_driver::spawn_timeseries_reconcile(Arc::clone(&node));
             reg.register(Arc::new(prometheus)).unwrap();
             // `026` T024: dedicated MongoDB OP_MSG port on its own entrypoint.
+            let mongodb_auth = if production_profile(&cfg_snap) {
+                crate::handler::mongodb::production_mongodb_auth(
+                    Arc::clone(&node.principals),
+                    Arc::clone(&node.mongodb_projected_bindings),
+                )
+            } else {
+                crate::handler::mongodb::bootstrap_mongodb_auth()
+            };
             let mut mongodb_handler = crate::handler::mongodb::MongoDbPortHandler::with_limits(
                 Arc::clone(&node.catalog),
-                crate::handler::mongodb::bootstrap_mongodb_auth(),
+                mongodb_auth,
                 limit_services.clone(),
-            );
+            )
+            .with_idle_timeout(protocol_limits.mongodb_idle_timeout);
+            if production_profile(&cfg_snap) {
+                mongodb_handler =
+                    mongodb_handler.with_node_sync(std::sync::Arc::downgrade(&node));
+            }
             if let Some(commit) = node_commit.clone() {
                 mongodb_handler = mongodb_handler.with_commit(commit);
+            }
+            {
+                use spacestorage_config::model::RenameInventoryMode as CfgRenameInventoryMode;
+                use spacestorage_handler_mongodb::rename::{
+                    RenameInventoryMode, RenamePolicy,
+                };
+                let cfg = node.config.load();
+                let mode = match cfg.mongodb.rename_inventory {
+                    CfgRenameInventoryMode::Committed => RenameInventoryMode::Committed,
+                    CfgRenameInventoryMode::LocalCatalog => RenameInventoryMode::LocalCatalog,
+                };
+                mongodb_handler = mongodb_handler.with_rename_policy(RenamePolicy {
+                    mode,
+                    production_profile: production_profile(&cfg),
+                });
             }
             reg.register(Arc::new(mongodb_handler)).unwrap();
             let _ = limit_services;
@@ -663,6 +885,13 @@ impl Node {
     }
 
     async fn run_inner(self: Arc<Self>) -> Result<(), String> {
+        // `031` FR-019: refuse a production plaintext fabric before any side
+        // effect (membership, Raft, storage recovery, listener bind).
+        if let Err(error) = lifecycle::validate_transport_security(&self.config.load()) {
+            tracing::error!(%error, "transport security validation failed");
+            self.state.set(lifecycle::NodeState::Failed);
+            return Err(error);
+        }
         self.install_session_hmac_key().await;
         let sig_node = self.clone();
         tokio::spawn(async move {
@@ -682,6 +911,9 @@ impl Node {
             self.state.set(lifecycle::NodeState::Failed);
             return Err(e);
         }
+        // `031` FR-009: project disable/rotation onto this node as soon as the
+        // cluster log applies, including connections that authenticated earlier.
+        lifecycle::spawn_identity_projection(Arc::clone(&self));
 
         // 023 T158: exactly one elected lifecycle executor per cluster.
         crate::job_driver::spawn_lifecycle_tick(Arc::clone(&self));
@@ -825,6 +1057,8 @@ impl Node {
         if !self.state.try_ready() {
             return Ok(());
         }
+        // Start drain/rebalance workers only after recovery and listeners are up (`031` T085).
+        crate::replica_plan::spawn_supervisor(Arc::clone(&self));
         info!(state = "ready", "node ready");
 
         lifecycle::spawn_otel_export(Arc::clone(&self));
@@ -922,5 +1156,36 @@ mod columnar_wiring_tests {
         assert!(std::ptr::eq(native_ops.admission(), ops.admission()));
         assert!(std::ptr::eq(http_ops.admission(), ops.admission()));
         assert!(std::ptr::eq(native_ops.admission(), http_ops.admission()));
+    }
+}
+
+#[cfg(test)]
+mod listener_namespace_tests {
+    use super::resolve_listener_namespace;
+
+    #[test]
+    fn starter_namespace_wins_over_declared() {
+        assert_eq!(
+            resolve_listener_namespace(Some("starter"), ["first", "second"], "demo"),
+            "starter"
+        );
+    }
+
+    #[test]
+    fn first_declared_namespace_is_used_without_starter() {
+        assert_eq!(
+            resolve_listener_namespace(None, ["", "first", "second"], "demo"),
+            "first"
+        );
+        assert_eq!(
+            resolve_listener_namespace(Some("  "), ["first"], "demo"),
+            "first"
+        );
+    }
+
+    #[test]
+    fn demo_fallback_when_nothing_declared() {
+        assert_eq!(resolve_listener_namespace(None, [], "demo"), "demo");
+        assert_eq!(resolve_listener_namespace(Some(""), ["", "  "], "demo"), "demo");
     }
 }

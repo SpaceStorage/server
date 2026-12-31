@@ -4,7 +4,7 @@ use spacestorage_admin_proto::AdminOp;
 use spacestorage_authz::Verb;
 use spacestorage_conformance::{
     admin_tcp_json, boot_tenancy_one_node, seed_namespace_binding, seed_namespace_role,
-    LAB_ADMIN_TOKEN,
+    seed_session_principal, LAB_ADMIN_TOKEN,
 };
 use std::time::Duration;
 use uuid::Uuid;
@@ -30,9 +30,13 @@ fn body_json(text: &str) -> serde_json::Value {
     serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap_or_default()
 }
 
-fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, principal_id: Uuid) -> String {
+async fn mint_namespace_session(
+    node: &std::sync::Arc<spacestorage_node::Node>,
+    principal_id: Uuid,
+) -> String {
+    seed_session_principal(node, principal_id, "ns_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
-    let (hex, _) = store.issue(principal_id, "ns-admin", false, 0, Duration::from_secs(3600));
+    let (hex, _) = store.issue(principal_id, "ns_admin", false, 0, Duration::from_secs(3600));
     format!("ss_session={hex}")
 }
 
@@ -79,7 +83,7 @@ async fn namespace_session_refuses_cluster_admin_ops() {
     seed_namespace_role(&lab.node, "reader", Verb::READ.bits()).await;
     let principal_id = Uuid::new_v4();
     seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
-    let cookie = mint_namespace_session(&lab.node, principal_id);
+    let cookie = mint_namespace_session(&lab.node, principal_id).await;
     let sess = session_affordances(port, &host, &cookie).await;
     let aff = sess.get("affordances").unwrap();
     assert_eq!(aff.get("namespace_write").and_then(|v| v.as_bool()), Some(false));
@@ -135,7 +139,7 @@ async fn namespace_session_refuses_foreign_describe_and_leases() {
     seed_namespace_role(&lab.node, "reader", Verb::READ.bits()).await;
     let principal_id = Uuid::new_v4();
     seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
-    let cookie = mint_namespace_session(&lab.node, principal_id);
+    let cookie = mint_namespace_session(&lab.node, principal_id).await;
     let sess = session_affordances(port, &host, &cookie).await;
     let csrf = sess
         .get("csrf_token")

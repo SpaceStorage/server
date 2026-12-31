@@ -15,8 +15,9 @@
 //! never calls `ColumnarOps`.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
+use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, Document};
 use spacestorage_types::{ContainerCatalog, ContainerId, L3Model};
 
@@ -25,7 +26,7 @@ use crate::catalog_exec::SharedCatalog;
 use crate::error::ExecError;
 use crate::relational::{
     AggregateNode, ArrayJoinNode, Expr, FilterNode, JoinNode, LimitNode, LiteralValue, ProjectNode,
-    RelationalNode, RelationalPlan, ScanNode, SortNode, UnaryOp, BinaryOp,
+    Projection, RelationalNode, RelationalPlan, ScanNode, SortNode, UnaryOp, BinaryOp,
 };
 
 // ---------------------------------------------------------------------------
@@ -640,6 +641,199 @@ pub fn hidden_by_ttl(defs: &[IndexDef], document: &Document, now_millis: i64) ->
         })
 }
 
+/// Dot-separated field paths referenced by a lowered filter or sort expression.
+fn collect_expr_field_paths(expr: &Expr, paths: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Column(column) => {
+            paths.insert(column.name.clone());
+        }
+        Expr::Literal(_) => {}
+        Expr::Unary { expr, .. } => collect_expr_field_paths(expr, paths),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_field_paths(left, paths);
+            collect_expr_field_paths(right, paths);
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            ..
+        } => {
+            collect_expr_field_paths(expr, paths);
+            collect_expr_field_paths(low, paths);
+            collect_expr_field_paths(high, paths);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_expr_field_paths(expr, paths);
+            for item in list {
+                collect_expr_field_paths(item, paths);
+            }
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_field_paths(arg, paths);
+            }
+        }
+        Expr::Cast { expr, .. } => collect_expr_field_paths(expr, paths),
+        Expr::GroupKey(_)
+        | Expr::AggregateRef(_)
+        | Expr::WindowRef(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Exists { .. } => {}
+    }
+}
+
+/// Field paths that must be present to evaluate filter, sort keys, and TTL hiding
+/// during a sorted-find heap scan (without decoding unreferenced payload columns).
+fn collect_sorted_find_scan_paths(
+    filter: Option<&Expr>,
+    sort: &SortNode,
+    ttl_defs: &[IndexDef],
+) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    if let Some(predicate) = filter {
+        collect_expr_field_paths(predicate, &mut paths);
+    }
+    for key in &sort.keys {
+        collect_expr_field_paths(&key.expr, &mut paths);
+    }
+    for def in ttl_defs {
+        if def.expire_after_seconds.is_some() {
+            for (field, _) in &def.key {
+                paths.insert(field.clone());
+            }
+        }
+    }
+    paths
+}
+
+/// Sorted-find heap scans can use catalog keys alone when only `_id` is needed.
+fn sorted_find_scan_without_row_get(
+    paths: &BTreeSet<String>,
+    ttl_defs: &[IndexDef],
+) -> bool {
+    ttl_defs.is_empty() && paths.iter().all(|path| path == "_id")
+}
+
+fn bson_id_from_catalog_key(key: &str) -> Bson {
+    let Some(rest) = key.strip_prefix("mdb1:") else {
+        return Bson::String(key.to_string());
+    };
+    let Some(raw) = hex_decode(rest) else {
+        return Bson::String(key.to_string());
+    };
+    bson_from_value_bytes(&raw).unwrap_or(Bson::String(key.to_string()))
+}
+
+fn document_from_catalog_key(key: &str) -> Document {
+    let mut document = Document::new();
+    document.insert("_id", bson_id_from_catalog_key(key));
+    document
+}
+
+fn sparse_paths_found(document: &Document, paths: &BTreeSet<String>) -> bool {
+    paths
+        .iter()
+        .all(|path| resolve_path(document, path).is_some())
+}
+
+fn field_path_needed(field: &str, prefix: &str, paths: &BTreeSet<String>) -> bool {
+    let full = if prefix.is_empty() {
+        field.to_string()
+    } else {
+        format!("{prefix}.{field}")
+    };
+    if paths.contains(&full) {
+        return true;
+    }
+    let child_prefix = format!("{full}.");
+    paths.iter().any(|path| path.starts_with(&child_prefix))
+}
+
+fn materialize_bson_ref(
+    value: RawBsonRef<'_>,
+    path: &str,
+    paths: &BTreeSet<String>,
+) -> Result<Bson, ExecError> {
+    let child_prefix = format!("{path}.");
+    let has_child_paths = paths.iter().any(|candidate| candidate.starts_with(&child_prefix));
+    match value {
+        RawBsonRef::Document(raw) if has_child_paths => {
+            let mut out = Document::new();
+            for element in raw.iter_elements() {
+                let element = element
+                    .map_err(|error| ExecError::Msg(format!("document_scan:decode:{error}")))?;
+                let key = element.key().as_str();
+                if field_path_needed(key, path, paths) {
+                    let child_path = if path.is_empty() {
+                        key.to_string()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    let raw_value = element
+                        .value()
+                        .map_err(|error| ExecError::Msg(format!("document_scan:decode:{error}")))?;
+                    out.insert(
+                        key.to_string(),
+                        materialize_bson_ref(raw_value, &child_path, paths)?,
+                    );
+                }
+            }
+            Ok(Bson::Document(out))
+        }
+        RawBsonRef::Array(raw) if has_child_paths => {
+            let mut items = Vec::new();
+            let mut index = 0usize;
+            for element in raw.iter_elements() {
+                let element = element
+                    .map_err(|error| ExecError::Msg(format!("document_scan:decode:{error}")))?;
+                let child_path = format!("{path}.{index}");
+                index += 1;
+                if paths.contains(&child_path)
+                    || paths
+                        .iter()
+                        .any(|candidate| candidate.starts_with(&format!("{child_path}.")))
+                {
+                    let raw_value = element
+                        .value()
+                        .map_err(|error| ExecError::Msg(format!("document_scan:decode:{error}")))?;
+                    items.push(materialize_bson_ref(raw_value, &child_path, paths)?);
+                } else {
+                    items.push(Bson::Null);
+                }
+            }
+            Ok(Bson::Array(items))
+        }
+        other => Bson::try_from(other).map_err(|error| ExecError::Msg(format!("bson:{error}"))),
+    }
+}
+
+/// Decode only the BSON fields needed to evaluate predicates and sort keys,
+/// stopping before later unreferenced payload fields.
+fn sparse_document_from_raw(raw: &[u8], paths: &BTreeSet<String>) -> Result<Document, ExecError> {
+    let raw_doc = RawDocument::from_bytes(raw)
+        .map_err(|error| ExecError::Msg(format!("document_scan:decode:{error}")))?;
+    let mut out = Document::new();
+    for element in raw_doc.iter_elements() {
+        let element =
+            element.map_err(|error| ExecError::Msg(format!("document_scan:decode:{error}")))?;
+        let key = element.key().as_str();
+        if field_path_needed(key, "", paths) {
+            let raw_value = element
+                .value()
+                .map_err(|error| ExecError::Msg(format!("document_scan:decode:{error}")))?;
+            out.insert(
+                key.to_string(),
+                materialize_bson_ref(raw_value, key, paths)?,
+            );
+            if sparse_paths_found(&out, paths) {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether a document is currently hidden by any TTL index of its collection.
 /// The `_id` fast path and the scan both call this, so a stale row is never
 /// served while the background pass has not run yet (data-model §9).
@@ -1227,6 +1421,690 @@ pub fn execute_document_rows(
     eval_node(&plan.root, catalog, &plan.settings)
 }
 
+// ---------------------------------------------------------------------------
+// Bounded streaming find pages (031 T105)
+// ---------------------------------------------------------------------------
+
+/// Key-batch size for streaming scans: bounded key strings held at once.
+const SCAN_KEY_PAGE: usize = 256;
+
+#[derive(Debug, Clone)]
+struct FindSpec {
+    namespace: String,
+    table: String,
+    filter: Option<Expr>,
+    project_items: Vec<Projection>,
+    project_exclude: Vec<String>,
+    project_keep_all: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FindParts {
+    spec: FindSpec,
+    sort: Option<SortNode>,
+    skip: u64,
+    limit: u64,
+}
+
+/// Decompose `Project?(Limit?(Sort?(Filter?(Scan))))` from `find_plan`.
+fn decompose_find(plan: &RelationalPlan) -> Option<FindParts> {
+    let mut node = &plan.root;
+    let project = match node {
+        RelationalNode::Project(project) => {
+            node = &project.input;
+            Some(project)
+        }
+        _ => None,
+    };
+    let limit_node = match node {
+        RelationalNode::Limit(limit) => {
+            node = &limit.input;
+            Some(limit)
+        }
+        _ => None,
+    };
+    let sort = match node {
+        RelationalNode::Sort(sort) => {
+            node = &sort.input;
+            Some(sort)
+        }
+        _ => None,
+    };
+    if let Some(sort) = sort {
+        if sort.limit.is_some() || sort.offset != 0 {
+            return None;
+        }
+    }
+    let filter = match node {
+        RelationalNode::Filter(filter) => {
+            node = &filter.input;
+            Some(filter.predicate.clone())
+        }
+        _ => None,
+    };
+    let RelationalNode::Scan(scan) = node else {
+        return None;
+    };
+    let crate::columnar_ir::TableSource::User { database, table } = &scan.source else {
+        return None;
+    };
+    let (skip, limit) = match limit_node {
+        Some(limit) => (limit.offset, limit.limit),
+        None => (0, u64::MAX),
+    };
+    let sort = sort.filter(|sort| !sort.keys.is_empty()).cloned();
+    let project_items = project
+        .map(|project| project.items.clone())
+        .unwrap_or_default();
+    let project_exclude = plan
+        .settings
+        .get("mdb.projection.exclude")
+        .map(|s| {
+            s.split(',')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let project_keep_all = plan
+        .settings
+        .get("mdb.projection.keep_all")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    Some(FindParts {
+        spec: FindSpec {
+            namespace: database.clone(),
+            table: table.clone(),
+            filter,
+            project_items,
+            project_exclude,
+            project_keep_all,
+        },
+        sort,
+        skip,
+        limit,
+    })
+}
+
+/// Row window for one sorted-find page: bounded `limit`, or `batch_size` when
+/// the plan has no limit (`limit == u64::MAX`, including MongoDB `limit: 0`).
+fn sorted_find_page_row_limit(limit: u64, batch_size: usize) -> u64 {
+    if limit == u64::MAX {
+        batch_size.max(1) as u64
+    } else {
+        limit
+    }
+}
+
+/// Top-K heap capacity for sorted find paging: rows skipped plus rows returned.
+fn sorted_find_top_k_cap(skip: u64, limit: u64, batch_size: usize) -> Option<u64> {
+    let rows = sorted_find_page_row_limit(limit, batch_size);
+    skip.checked_add(rows)
+        .filter(|k| *k <= usize::MAX as u64)
+}
+
+/// Whether [`execute_find_first_page`] can serve this plan with bounded memory.
+pub fn can_execute_find_page(plan: &RelationalPlan, batch_size: usize) -> bool {
+    let Some(parts) = decompose_find(plan) else {
+        return false;
+    };
+    if parts.sort.is_some() {
+        return sorted_find_top_k_cap(parts.skip, parts.limit, batch_size).is_some();
+    }
+    true
+}
+
+struct DocumentScanner<'a> {
+    cat: &'a ContainerCatalog,
+    container: ContainerId,
+    ttl_defs: Vec<IndexDef>,
+    now: i64,
+    filter: Option<&'a Expr>,
+    after: Option<String>,
+    pending: VecDeque<String>,
+    exhausted: bool,
+    /// When set, only these field paths are decoded from each catalog row.
+    sparse_paths: Option<&'a BTreeSet<String>>,
+    /// Sorted top-K scan: derive `_id` from the catalog key without `get`.
+    catalog_key_only: bool,
+}
+
+impl<'a> DocumentScanner<'a> {
+    fn new(
+        cat: &'a ContainerCatalog,
+        container: ContainerId,
+        namespace: &str,
+        table: &str,
+        filter: Option<&'a Expr>,
+        after: Option<String>,
+        sparse_paths: Option<&'a BTreeSet<String>>,
+        catalog_key_only: bool,
+    ) -> Self {
+        let ttl_defs = index_defs(cat, namespace, table)
+            .into_iter()
+            .filter(|def| def.expire_after_seconds.is_some())
+            .collect();
+        Self {
+            cat,
+            container,
+            ttl_defs,
+            now: bson::DateTime::now().timestamp_millis(),
+            filter,
+            after,
+            pending: VecDeque::new(),
+            exhausted: false,
+            sparse_paths,
+            catalog_key_only,
+        }
+    }
+
+    /// Next live document matching the lowered filter, in catalog key order.
+    fn next_matching(&mut self) -> Result<Option<(String, Document)>, ExecError> {
+        loop {
+            if let Some(key) = self.pending.pop_front() {
+                self.after = Some(key.clone());
+                let doc = if self.catalog_key_only {
+                    document_from_catalog_key(&key)
+                } else {
+                    let Some(raw) = self
+                        .cat
+                        .get(self.container, &key)
+                        .map_err(|e| ExecError::Msg(format!("catalog:{e}")))?
+                    else {
+                        continue;
+                    };
+                    if let Some(paths) = self.sparse_paths {
+                        sparse_document_from_raw(raw, paths).map_err(|error| {
+                            ExecError::Msg(format!("document_scan:decode:{key}:{error}"))
+                        })?
+                    } else if let Ok(doc) = Document::from_reader(raw) {
+                        doc
+                    } else {
+                        return Err(ExecError::Msg(format!("document_scan:decode:{key}")));
+                    }
+                };
+                if !self.ttl_defs.is_empty() && hidden_by_ttl(&self.ttl_defs, &doc, self.now) {
+                    continue;
+                }
+                if let Some(predicate) = self.filter {
+                    if !eval_predicate(predicate, &doc)? {
+                        continue;
+                    }
+                }
+                return Ok(Some((key, doc)));
+            }
+            if self.exhausted {
+                return Ok(None);
+            }
+            let (keys, _next) = self
+                .cat
+                .keys_page(
+                    self.container,
+                    self.after.as_deref(),
+                    SCAN_KEY_PAGE,
+                    None,
+                )
+                .map_err(|e| ExecError::Msg(format!("catalog:{e}")))?;
+            if keys.is_empty() {
+                self.exhausted = true;
+                return Ok(None);
+            }
+            if keys.len() < SCAN_KEY_PAGE {
+                self.exhausted = true;
+            }
+            self.pending.extend(keys);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TopKEntry {
+    keys: Vec<Bson>,
+    seq: u64,
+    descending: Vec<bool>,
+    /// Catalog row key; full documents are loaded only for the returned page.
+    doc_key: String,
+}
+
+impl PartialEq for TopKEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopKEntry {}
+
+impl PartialOrd for TopKEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopKEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (index, descending) in self.descending.iter().enumerate() {
+            let cmp = compare_bson(&self.keys[index], &other.keys[index]);
+            let cmp = if *descending { cmp.reverse() } else { cmp };
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        // Stable tie-break: earlier scan position sorts first.
+        self.seq.cmp(&other.seq)
+    }
+}
+
+/// Resumable state for a lazy find cursor. The first page kept at most one
+/// batch; sorted bounded results keep their bounded top-K remainder.
+#[derive(Debug, Clone)]
+pub struct FindContinuation {
+    spec: FindSpec,
+    after_key: Option<String>,
+    remaining_rows: u64,
+    buffered: Option<Vec<Document>>,
+    buffered_pos: usize,
+    /// Unbounded sort re-scans with a heap of `skip + batch` instead of
+    /// buffering the full ordered set (`031` INV-006).
+    sort: Option<SortNode>,
+    skip: u64,
+    resort: bool,
+}
+
+/// One bounded find page plus its optional lazy continuation.
+#[derive(Debug, Clone)]
+pub struct FindFirstPage {
+    pub rows: Vec<Document>,
+    pub total_bytes: u64,
+    pub continuation: Option<FindContinuation>,
+}
+
+/// Execute the first page of a supported find plan without collecting the full
+/// matching set. `result_cap` permits an early exit once the total result size
+/// already exceeds the protocol cap.
+pub fn execute_find_first_page(
+    plan: &RelationalPlan,
+    catalog: &SharedCatalog,
+    batch_size: usize,
+    result_cap: u64,
+) -> Result<FindFirstPage, ExecError> {
+    let parts = decompose_find(plan)
+        .ok_or_else(|| ExecError::NotSupported("document_scan:find_page_shape".into()))?;
+    let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+    let container = cat
+        .describe(&parts.spec.namespace, &parts.spec.table)
+        .map_err(|e| ExecError::Msg(format!("catalog:{e}")))?;
+    if container.model != L3Model::DocumentStore {
+        return Err(ExecError::NotSupported(format!(
+            "document_scan:model:{}",
+            container.model.machine_name()
+        )));
+    }
+    let container_id = container.id;
+    let batch_size = batch_size.max(1);
+
+    if let Some(sort) = parts.sort.clone() {
+        let unbounded = parts.limit == u64::MAX;
+        let page_limit = sorted_find_page_row_limit(parts.limit, batch_size);
+        let (rows, total_bytes, matched) = sorted_find_page(
+            &cat,
+            container_id,
+            &parts.spec,
+            &sort,
+            parts.skip,
+            page_limit,
+            batch_size,
+        )?;
+        let continuation = if unbounded {
+            (matched > parts.skip.saturating_add(rows.len() as u64)).then(|| FindContinuation {
+                spec: parts.spec,
+                after_key: None,
+                remaining_rows: matched.saturating_sub(parts.skip.saturating_add(rows.len() as u64)),
+                buffered: None,
+                buffered_pos: 0,
+                sort: Some(sort),
+                skip: parts.skip.saturating_add(rows.len() as u64),
+                resort: true,
+            })
+        } else {
+            let mut iter = rows.into_iter();
+            let first: Vec<Document> = iter.by_ref().take(batch_size).collect();
+            let rest: Vec<Document> = iter.collect();
+            let continuation = (!rest.is_empty()).then(|| FindContinuation {
+                spec: parts.spec,
+                after_key: None,
+                remaining_rows: rest.len() as u64,
+                buffered: Some(rest),
+                buffered_pos: 0,
+                sort: None,
+                skip: 0,
+                resort: false,
+            });
+            return Ok(FindFirstPage {
+                rows: first,
+                total_bytes,
+                continuation,
+            });
+        };
+        return Ok(FindFirstPage {
+            rows,
+            total_bytes,
+            continuation,
+        });
+    }
+
+    let spec = parts.spec;
+    let unbounded = parts.limit == u64::MAX;
+    let mut scanner = DocumentScanner::new(
+        &cat,
+        container_id,
+        &spec.namespace,
+        &spec.table,
+        spec.filter.as_ref(),
+        None,
+        None,
+        false,
+    );
+    let mut rows = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut skip_remaining = parts.skip;
+    let mut resume_after_key: Option<String> = None;
+    let mut accepted_after_skip = 0u64;
+    let mut capped = false;
+    'page: loop {
+        if rows.len() >= batch_size {
+            break;
+        }
+        if !unbounded && accepted_after_skip >= parts.limit {
+            break;
+        }
+        let Some((key, doc)) = scanner.next_matching()? else {
+            break;
+        };
+        if skip_remaining > 0 {
+            skip_remaining -= 1;
+            continue;
+        }
+        accepted_after_skip += 1;
+        let identity = identity_projection(&spec.project_items, &spec.project_exclude);
+        let bytes = if identity {
+            cat.get(container_id, &key)
+                .map_err(|e| ExecError::Msg(format!("catalog:{e}")))?
+                .map(|raw| raw.len() as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let projected = project_one(
+            doc,
+            &spec.project_items,
+            &spec.project_exclude,
+            spec.project_keep_all,
+        )?;
+        let bytes = if identity {
+            bytes
+        } else {
+            projected
+                .to_vec()
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0)
+        };
+        let new_total = total_bytes.saturating_add(bytes);
+        if new_total > result_cap {
+            capped = true;
+            total_bytes = new_total;
+            rows.push(projected);
+            break 'page;
+        }
+        total_bytes = new_total;
+        rows.push(projected);
+        if rows.len() == batch_size {
+            resume_after_key = Some(key);
+        }
+    }
+    let has_more = if capped {
+        false
+    } else if rows.len() < batch_size {
+        false
+    } else if !unbounded && accepted_after_skip >= parts.limit {
+        false
+    } else {
+        scanner.next_matching()?.is_some()
+    };
+    let continuation = if has_more {
+        let remaining_rows = if unbounded {
+            u64::MAX
+        } else {
+            parts.limit.saturating_sub(accepted_after_skip)
+        };
+        Some(FindContinuation {
+            spec,
+            after_key: resume_after_key,
+            remaining_rows,
+            buffered: None,
+            buffered_pos: 0,
+            sort: None,
+            skip: 0,
+            resort: false,
+        })
+    } else {
+        None
+    };
+    Ok(FindFirstPage {
+        rows,
+        total_bytes,
+        continuation,
+    })
+}
+
+fn sorted_find_page(
+    cat: &ContainerCatalog,
+    container_id: ContainerId,
+    spec: &FindSpec,
+    sort: &SortNode,
+    skip: u64,
+    limit: u64,
+    batch_size: usize,
+) -> Result<(Vec<Document>, u64, u64), ExecError> {
+    let row_limit = sorted_find_page_row_limit(limit, batch_size);
+    let k = sorted_find_top_k_cap(skip, limit, batch_size)
+        .ok_or_else(|| ExecError::NotSupported("document_scan:find_page_shape".into()))?
+        as usize;
+    let ttl_defs = index_defs(cat, &spec.namespace, &spec.table)
+        .into_iter()
+        .filter(|def| def.expire_after_seconds.is_some())
+        .collect::<Vec<_>>();
+    let sparse_paths = collect_sorted_find_scan_paths(spec.filter.as_ref(), sort, &ttl_defs);
+    let catalog_key_only =
+        sorted_find_scan_without_row_get(&sparse_paths, &ttl_defs);
+    let mut scanner = DocumentScanner::new(
+        cat,
+        container_id,
+        &spec.namespace,
+        &spec.table,
+        spec.filter.as_ref(),
+        None,
+        if catalog_key_only {
+            None
+        } else {
+            Some(&sparse_paths)
+        },
+        catalog_key_only,
+    );
+    let descending: Vec<bool> = sort.keys.iter().map(|key| key.descending).collect();
+    let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::new();
+    let mut seq = 0u64;
+    let mut matched = 0u64;
+    while let Some((doc_key, doc)) = scanner.next_matching()? {
+        matched = matched.saturating_add(1);
+        let mut keys = Vec::with_capacity(sort.keys.len());
+        for key in &sort.keys {
+            keys.push(eval_expr(&key.expr, &doc)?.unwrap_or(Bson::Null));
+        }
+        let entry = TopKEntry {
+            keys,
+            seq,
+            descending: descending.clone(),
+            doc_key,
+        };
+        seq += 1;
+        if heap.len() < k {
+            heap.push(entry);
+        } else if let Some(worst) = heap.peek() {
+            if entry.cmp(worst) == Ordering::Less {
+                heap.pop();
+                heap.push(entry);
+            }
+        }
+    }
+    let mut entries = heap.into_vec();
+    entries.sort();
+    let mut rows = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries
+        .into_iter()
+        .skip(skip as usize)
+        .take(row_limit as usize)
+    {
+        let Some(raw) = cat
+            .get(container_id, &entry.doc_key)
+            .map_err(|e| ExecError::Msg(format!("catalog:{e}")))?
+        else {
+            return Err(ExecError::Msg(format!(
+                "document_scan:missing:{}",
+                entry.doc_key
+            )));
+        };
+        let doc = Document::from_reader(raw)
+            .map_err(|_| ExecError::Msg(format!("document_scan:decode:{}", entry.doc_key)))?;
+        let identity = identity_projection(&spec.project_items, &spec.project_exclude);
+        let projected = project_one(
+            doc,
+            &spec.project_items,
+            &spec.project_exclude,
+            spec.project_keep_all,
+        )?;
+        total_bytes = total_bytes.saturating_add(if identity {
+            raw.len() as u64
+        } else {
+            projected
+                .to_vec()
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0)
+        });
+        rows.push(projected);
+    }
+    Ok((rows, total_bytes, matched))
+}
+
+/// Continue a lazy find cursor: return the next batch and whether more rows
+/// remain. Bounded by the requested batch; an unsorted scan resumes strictly
+/// after the last key handed out.
+pub fn continue_find_page(
+    continuation: &mut FindContinuation,
+    catalog: &SharedCatalog,
+    batch_size: usize,
+) -> Result<(Vec<Document>, bool), ExecError> {
+    let batch_size = batch_size.max(1);
+    if continuation.resort {
+        let Some(sort) = continuation.sort.clone() else {
+            return Err(ExecError::Msg("cursor_state".into()));
+        };
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        let container = cat
+            .describe(&continuation.spec.namespace, &continuation.spec.table)
+            .map_err(|e| ExecError::Msg(format!("catalog:{e}")))?;
+        if container.model != L3Model::DocumentStore {
+            return Err(ExecError::NotSupported(format!(
+                "document_scan:model:{}",
+                container.model.machine_name()
+            )));
+        }
+        let (rows, _, matched) = sorted_find_page(
+            &cat,
+            container.id,
+            &continuation.spec,
+            &sort,
+            continuation.skip,
+            batch_size as u64,
+            batch_size,
+        )?;
+        continuation.skip = continuation.skip.saturating_add(rows.len() as u64);
+        continuation.remaining_rows = matched.saturating_sub(continuation.skip);
+        let has_more = continuation.remaining_rows > 0;
+        return Ok((rows, has_more));
+    }
+    let FindContinuation {
+        spec,
+        after_key,
+        remaining_rows,
+        buffered,
+        buffered_pos,
+        ..
+    } = continuation;
+    if let Some(buffered) = buffered.as_mut() {
+        let start = *buffered_pos;
+        let end = (start.saturating_add(batch_size)).min(buffered.len());
+        let rows = buffered[start..end].to_vec();
+        *buffered_pos = end;
+        let has_more = end < buffered.len();
+        if !has_more {
+            *remaining_rows = 0;
+        }
+        return Ok((rows, has_more));
+    }
+    if *remaining_rows == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+    let container = cat
+        .describe(&spec.namespace, &spec.table)
+        .map_err(|e| ExecError::Msg(format!("catalog:{e}")))?;
+    if container.model != L3Model::DocumentStore {
+        return Err(ExecError::NotSupported(format!(
+            "document_scan:model:{}",
+            container.model.machine_name()
+        )));
+    }
+    let target = (batch_size as u64).min(*remaining_rows) as usize;
+    let mut scanner = DocumentScanner::new(
+        &cat,
+        container.id,
+        &spec.namespace,
+        &spec.table,
+        spec.filter.as_ref(),
+        after_key.clone(),
+        None,
+        false,
+    );
+    let mut rows = Vec::with_capacity(target);
+    let mut last_key = after_key.clone();
+    let mut exhausted = false;
+    while rows.len() < target {
+        match scanner.next_matching()? {
+            Some((key, doc)) => {
+                last_key = Some(key);
+                rows.push(project_one(
+                    doc,
+                    &spec.project_items,
+                    &spec.project_exclude,
+                    spec.project_keep_all,
+                )?);
+            }
+            None => {
+                exhausted = true;
+                break;
+            }
+        }
+    }
+    *after_key = last_key;
+    *remaining_rows = (*remaining_rows).saturating_sub(rows.len() as u64);
+    let has_more = !exhausted && *remaining_rows > 0;
+    if !has_more {
+        *remaining_rows = 0;
+    }
+    Ok((rows, has_more))
+}
+
 fn eval_node(
     node: &RelationalNode,
     catalog: &SharedCatalog,
@@ -1435,46 +2313,59 @@ fn project_rows(
     let input = eval_node(&project.input, catalog, settings)?;
     // Exclusion projection carries the dropped paths in the plan settings; an
     // empty item list means "copy the row, then drop those paths".
-    let excluded: Vec<&str> = settings
+    let excluded: Vec<String> = settings
         .get("mdb.projection.exclude")
-        .map(|s| s.split(',').filter(|p| !p.is_empty()).collect())
+        .map(|s| {
+            s.split(',')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
-    let mut out = Vec::with_capacity(input.len());
     let keep_all = settings
         .get("mdb.projection.keep_all")
         .map(|value| value == "1" || value == "true")
         .unwrap_or(false);
+    let mut out = Vec::with_capacity(input.len());
     for row in input {
-        if project.items.is_empty() {
-            let mut copy = row.clone();
-            for path in &excluded {
-                remove_path(&mut copy, path);
-            }
-            out.push(copy);
-            continue;
-        }
-        // `$addFields`: keep the input row and set the computed paths on it.
-        let mut projected = if keep_all {
-            row.clone()
-        } else {
-            Document::new()
-        };
-        for item in &project.items {
-            let value = eval_expr(&item.expr, &row)?;
-            let name = match &item.alias {
-                Some(alias) => alias.clone(),
-                None => match &item.expr {
-                    Expr::Column(column) => column.name.clone(),
-                    _ => continue,
-                },
-            };
-            if let Some(value) = value {
-                insert_path(&mut projected, &name, value);
-            }
-        }
-        out.push(projected);
+        out.push(project_one(row, &project.items, &excluded, keep_all)?);
     }
     Ok(out)
+}
+
+fn identity_projection(items: &[Projection], excluded: &[String]) -> bool {
+    items.is_empty() && excluded.is_empty()
+}
+
+/// Project one document with the plan's projection items and settings.
+fn project_one(
+    mut row: Document,
+    items: &[Projection],
+    excluded: &[String],
+    keep_all: bool,
+) -> Result<Document, ExecError> {
+    if items.is_empty() {
+        for path in excluded {
+            remove_path(&mut row, path);
+        }
+        return Ok(row);
+    }
+    // `$addFields`: keep the input row and set the computed paths on it.
+    let mut projected = if keep_all { row.clone() } else { Document::new() };
+    for item in items {
+        let value = eval_expr(&item.expr, &row)?;
+        let name = match &item.alias {
+            Some(alias) => alias.clone(),
+            None => match &item.expr {
+                Expr::Column(column) => column.name.clone(),
+                _ => continue,
+            },
+        };
+        if let Some(value) = value {
+            insert_path(&mut projected, &name, value);
+        }
+    }
+    Ok(projected)
 }
 
 fn sort_rows(
@@ -2096,6 +2987,39 @@ mod tests {
     }
 
     #[test]
+    fn sorted_skip_unbounded_find_page_accepts_bounded_top_k_window() {
+        let catalog = catalog_with(&[
+            bson::doc! {"_id": "a", "n": 0},
+            bson::doc! {"_id": "b", "n": 1},
+            bson::doc! {"_id": "c", "n": 2},
+            bson::doc! {"_id": "d", "n": 3},
+            bson::doc! {"_id": "e", "n": 4},
+        ]);
+        let mut plan = scan_plan("app", "docs");
+        plan.root = RelationalNode::Limit(LimitNode {
+            input: Box::new(RelationalNode::Sort(SortNode {
+                input: Box::new(plan.root),
+                keys: vec![SortKey {
+                    expr: column("n"),
+                    descending: false,
+                }],
+                limit: None,
+                offset: 0,
+                with_ties: false,
+            })),
+            limit: u64::MAX,
+            offset: 2,
+        });
+        const BATCH: usize = 2;
+        assert!(can_execute_find_page(&plan, BATCH));
+        let page = execute_find_first_page(&plan, &catalog, BATCH, u64::MAX).unwrap();
+        assert_eq!(page.rows.len(), BATCH);
+        assert_eq!(page.rows[0].get_i32("n").unwrap(), 2);
+        assert_eq!(page.rows[1].get_i32("n").unwrap(), 3);
+        assert!(page.continuation.is_some(), "more sorted rows remain after skip");
+    }
+
+    #[test]
     fn filter_projects_sorts_and_limits() {
         let catalog = catalog_with(&[
             bson::doc! {"_id": "a", "n": 3, "tag": "x"},
@@ -2176,6 +3100,22 @@ mod tests {
         };
         // Anything object-valued matches nothing here; a document array does.
         assert!(!eval_predicate(&elem, &doc).unwrap());
+    }
+
+    #[test]
+    fn sparse_document_from_raw_omits_unreferenced_payload() {
+        let raw = bson::doc! {
+            "_id": "row",
+            "value": bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![0u8; 256 * 1024],
+            },
+        };
+        let mut paths = BTreeSet::new();
+        paths.insert("_id".into());
+        let sparse = sparse_document_from_raw(&raw.to_vec().unwrap(), &paths).unwrap();
+        assert_eq!(sparse.get_str("_id").unwrap(), "row");
+        assert!(sparse.get("value").is_none());
     }
 
     #[test]

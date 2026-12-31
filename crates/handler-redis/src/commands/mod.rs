@@ -129,6 +129,10 @@ pub struct SessionState {
     pub tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     pub connection_quota: Option<spacestorage_tenancy::ConnectionQuotaHold>,
     pub principal: Option<String>,
+    /// Principal id captured at AUTH (`014` FR-016). Rechecks key on this id.
+    pub principal_id: Option<uuid::Uuid>,
+    /// Credential generation captured at AUTH. A password change bumps it.
+    pub credential_generation: Option<u64>,
     /// Active dialect profile (`017` T012). The complete-product table is
     /// consulted only when this is `CompleteProduct`.
     pub profile: DialectProfile,
@@ -160,6 +164,9 @@ pub struct SessionState {
     /// Persistent GET consistency: `one` (product default) or `quorum`.
     /// Surfaced by `CONFIG GET|SET read_quorum`.
     pub read_quorum: String,
+    /// Persistent write consistency for commit-backed `SET`/`DEL`.
+    /// Surfaced by `CONFIG GET|SET write_quorum`.
+    pub write_quorum: String,
     /// This connection's `CLIENT SETNAME` label (`017` US4), if any.
     pub client_name: Option<String>,
     /// Wired vector capability (020 US5). `None` before the complete-product
@@ -169,6 +176,9 @@ pub struct SessionState {
     /// The node's one `030` commit service. `None` on the first-binary profile
     /// and in unit tests without a wired commit.
     pub commit: Option<Arc<dyn CommitService>>,
+    pub production_profile: bool,
+    pub principals: Option<Arc<spacestorage_authz::PrincipalStore>>,
+    pub namespace_id: Option<uuid::Uuid>,
     /// Per-command expected-version compare set by the dispatcher for `SET NX`/
     /// `XX` and consumed by `store_entry`'s commit request.
     pub expected_version: Mutex<Option<ExpectedVersion>>,
@@ -178,6 +188,60 @@ pub struct SessionState {
     pub last_commit_report: Mutex<Option<String>>,
     /// Cluster membership id for key-lease presentation on mutable writes.
     pub key_lease_holder: Arc<std::sync::RwLock<Option<ContainerId>>>,
+}
+
+fn lab_login_refused_in_production(user: &str) -> bool {
+    user.eq_ignore_ascii_case("demo") || user.eq_ignore_ascii_case("cassandra")
+}
+
+fn resolved_namespace_id(session: &SessionState) -> Option<uuid::Uuid> {
+    if let Some(id) = session.namespace_id {
+        return Some(id);
+    }
+    let tenancy = session.tenancy.as_ref()?;
+    tenancy
+        .registry
+        .lock()
+        .get_by_name(session.namespace.as_str())
+        .map(|record| record.id)
+}
+
+/// `014` FR-016: later commands re-check enablement, credential generation,
+/// and the namespace grant captured against the principal id.
+pub(crate) fn production_session_still_valid(session: &SessionState) -> bool {
+    let (Some(store), Some(id), Some(generation)) = (
+        session.principals.as_ref(),
+        session.principal_id,
+        session.credential_generation,
+    ) else {
+        return false;
+    };
+    let Some(record) = spacestorage_authz::session_still_valid(store, id, generation) else {
+        return false;
+    };
+    if record.cluster_admin {
+        return false;
+    }
+    record.namespace_binding == resolved_namespace_id(session)
+}
+
+fn production_namespace_provisioned(session: &SessionState) -> bool {
+    let (Some(store), Some(ns_id)) = (session.principals.as_ref(), resolved_namespace_id(session))
+    else {
+        return false;
+    };
+    store.enabled_tenant_count_for_namespace(ns_id) > 0
+}
+
+pub(crate) fn quorum_level_from_config(level: &str) -> Option<spacestorage_commit::QuorumLevel> {
+    use spacestorage_commit::QuorumLevel;
+    match level.to_ascii_lowercase().as_str() {
+        "one" | "local_one" => Some(QuorumLevel::One),
+        "two" => Some(QuorumLevel::Two),
+        "quorum" => Some(QuorumLevel::Quorum),
+        "all" => Some(QuorumLevel::All),
+        _ => None,
+    }
 }
 
 impl SessionState {
@@ -196,6 +260,8 @@ impl SessionState {
             tenancy: None,
             connection_quota: None,
             principal: None,
+            principal_id: None,
+            credential_generation: None,
             profile: DialectProfile::FirstBinary,
             block_registry: Arc::new(BlockRegistry::new()),
             stream_leases: Arc::new(crate::lease::StreamLeaseAuthority::single_node()),
@@ -207,6 +273,7 @@ impl SessionState {
             node_info: Arc::new(spacestorage_protocol_core::StandaloneNodeInfo::new()),
             max_block: None,
             read_quorum: "one".into(),
+            write_quorum: "two".into(),
             client_name: None,
             vector: None,
             commit: None,
@@ -214,6 +281,9 @@ impl SessionState {
             idempotency_token: Mutex::new(None),
             last_commit_report: Mutex::new(None),
             key_lease_holder: Arc::new(std::sync::RwLock::new(None)),
+            production_profile: false,
+            principals: None,
+            namespace_id: None,
         }
     }
 
@@ -434,7 +504,7 @@ impl SessionState {
                 container: self.container.clone(),
                 key: stored.key.to_vec(),
                 mutation: Mutation::Put(blob.clone()),
-                level: None,
+                level: quorum_level_from_config(&self.write_quorum),
                 idempotency,
                 expected,
                 leadership: self.leadership_for_entry(&blob),
@@ -488,7 +558,7 @@ impl SessionState {
                 container: self.container.clone(),
                 key: key.as_bytes().to_vec(),
                 mutation: Mutation::Delete,
-                level: None,
+                level: quorum_level_from_config(&self.write_quorum),
                 idempotency,
                 expected: None,
                 leadership: None,
@@ -649,6 +719,25 @@ async fn dispatch_inner(session: &mut SessionState, cmd: &str, args: &[&str]) ->
         }
     }
 
+    if session.production_profile
+        && session.authenticated
+        && upper != "AUTH"
+        && !production_session_still_valid(session)
+    {
+        session.authenticated = false;
+        return RedisReply::Error("NOAUTH Authentication required.".into());
+    }
+
+    if session.production_profile
+        && session.authenticated
+        && upper != "AUTH"
+        && !production_namespace_provisioned(session)
+    {
+        return RedisReply::Error(
+            "ERR namespace has no provisioned tenant principal".into(),
+        );
+    }
+
     // `017` US3: while subscribed, only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE /
     // PING / QUIT / RESET are allowed. PING answers with the array form.
     if session.subscribe_mode() {
@@ -673,9 +762,66 @@ async fn dispatch_inner(session: &mut SessionState, cmd: &str, args: &[&str]) ->
                 [u, p] => (*u, *p),
                 _ => return RedisReply::Error("ERR wrong number of arguments for 'auth'".into()),
             };
+            if session.production_profile {
+                if lab_login_refused_in_production(user) {
+                    return RedisReply::Error(
+                        "WRONGPASS invalid username-password pair".into(),
+                    );
+                }
+                let Some(store) = session.principals.as_ref() else {
+                    return RedisReply::Error(
+                        "ERR production auth not configured".into(),
+                    );
+                };
+                let Some(record) = store.authenticate(user, pass) else {
+                    return RedisReply::Error(
+                        "WRONGPASS invalid username-password pair".into(),
+                    );
+                };
+                if record.cluster_admin {
+                    return RedisReply::Error(
+                        "ERR cluster admin credentials cannot use Redis AUTH".into(),
+                    );
+                }
+                let Some(binding) = record.namespace_binding else {
+                    return RedisReply::Error("ERR principal has no namespace binding".into());
+                };
+                let Some(listener_ns) = resolved_namespace_id(session) else {
+                    return RedisReply::Error("ERR namespace not ready".into());
+                };
+                if listener_ns != binding {
+                    return RedisReply::Error("ERR principal namespace mismatch".into());
+                }
+                if session.connection_quota.is_none() {
+                    match spacestorage_tenancy::bind_namespace_session_with_admin(
+                        false,
+                        session.tenancy.as_ref(),
+                        user,
+                        session.namespace.as_str(),
+                    ) {
+                        Ok(hold) => session.connection_quota = hold,
+                        Err(err) => return RedisReply::Error(format!("ERR {err}")),
+                    }
+                }
+                if session.principal_hold.is_none() {
+                    match session.limit_services.try_hold_principal(user) {
+                        Ok(hold) => session.principal_hold = Some(hold),
+                        Err(e) => {
+                            return RedisReply::Error(format!("ERR max connections {e}"));
+                        }
+                    }
+                }
+                session.principal = Some(user.to_string());
+                session.principal_id = Some(record.id);
+                session.credential_generation = Some(record.credential_generation);
+                session.authenticated = true;
+                session.password_ok = true;
+                return RedisReply::Ok;
+            }
             if user == session.expected_user && pass == session.expected_secret {
                 if session.connection_quota.is_none() {
-                    match spacestorage_tenancy::bind_namespace_session(
+                    match spacestorage_tenancy::bind_namespace_session_with_admin(
+                        false,
                         session.tenancy.as_ref(),
                         user,
                         session.namespace.as_str(),
@@ -1030,6 +1176,32 @@ async fn first_binary_dispatch(session: &mut SessionState, upper: &str, args: &[
             }
         }
         _ => RedisReply::Error(format!("ERR unknown command '{upper}'")),
+    }
+}
+
+#[cfg(test)]
+mod production_auth_tests {
+    use super::{lab_login_refused_in_production, production_namespace_provisioned, SessionState};
+    use spacestorage_authz::PrincipalStore;
+    use spacestorage_compat::LimitServices;
+    use spacestorage_types::ContainerCatalog;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn lab_logins_refused_when_production_profile_armed() {
+        assert!(lab_login_refused_in_production("demo"));
+        assert!(lab_login_refused_in_production("cassandra"));
+        assert!(!lab_login_refused_in_production("tenant"));
+    }
+
+    #[test]
+    fn unprovisioned_namespace_has_no_tenant_principal() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut session = SessionState::demo(cat);
+        session.production_profile = true;
+        session.principals = Some(Arc::new(PrincipalStore::new()));
+        session.namespace_id = Some(uuid::Uuid::from_u128(9));
+        assert!(!production_namespace_provisioned(&session));
     }
 }
 

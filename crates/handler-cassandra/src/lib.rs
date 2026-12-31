@@ -28,7 +28,7 @@ mod vector;
 pub use error::{CassandraError, Result as CassandraResult};
 
 pub use dispatch::{CassandraReply, SessionState, dispatch, dispatch_async, dispatch_cql};
-pub use handler::CassandraHandler;
+pub use handler::{CassandraHandler, IdentityRefresh};
 pub use timeseries::emit_timeseries_type_op;
 pub use vector::emit_vector_type_op;
 

@@ -85,9 +85,11 @@ async fn http_get(port: u16, host: &str, cookie: &str, path: &str) -> (u16, serd
     (st, body_json(&body))
 }
 
-fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
+async fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
+    let principal_id = Uuid::new_v4();
+    spacestorage_conformance::seed_session_principal(node, principal_id, "ns_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
-    let (hex, rec) = store.issue(Uuid::new_v4(), "ns-admin", false, 0, Duration::from_secs(3600));
+    let (hex, rec) = store.issue(principal_id, "ns_admin", false, 0, Duration::from_secs(3600));
     store.set_namespace_scopes(&rec.token_hash, scopes);
     format!("ss_session={hex}")
 }
@@ -133,7 +135,7 @@ async fn namespace_admin_drain_forbidden() {
     let (host, admin_cookie, _) = login_session(port).await;
     let (_, nodes) = http_get(port, &host, &admin_cookie, "/v1/ui/nodes").await;
     let node_id = nodes["nodes"][0]["node_id"].as_str().unwrap();
-    let ns_cookie = mint_namespace_session(&lab.node, vec!["acme".into()]);
+    let ns_cookie = mint_namespace_session(&lab.node, vec!["acme".into()]).await;
     let sess = format!(
         "GET /v1/auth/session HTTP/1.1\r\nHost: {host}\r\nCookie: {ns_cookie}\r\nConnection: close\r\n\r\n"
     );

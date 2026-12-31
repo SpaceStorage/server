@@ -32,6 +32,7 @@ spacestorage-observability = { path = "../observability" }
 spacestorage-placement = { path = "../placement" }
 spacestorage-storage = { path = "../storage" }
 spacestorage-tenancy = { path = "../tenancy" }
+spacestorage-authz = { path = "../authz" }
 spacestorage-query = { path = "../query" }
 spacestorage-types = { path = "../types" }
 spacestorage-compat = { path = "../compat" }

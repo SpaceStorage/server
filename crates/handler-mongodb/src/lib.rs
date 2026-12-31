@@ -15,6 +15,7 @@
 pub mod auth;
 pub mod commit_path;
 pub mod command;
+pub mod rename;
 pub mod cursor;
 pub mod error;
 pub mod handler;
@@ -28,7 +29,7 @@ pub use bson;
 
 pub use auth::{DatabaseScope, MongoDbAuth, SCRAM_SHA_256};
 pub use error::MongoError;
-pub use handler::{MongoDbHandler, Session};
+pub use handler::{IdentityRefresh, MongoDbHandler, Session};
 pub use wire::{HEADER_LEN, MAX_WRITE_BATCH_SIZE, OP_MSG, OpMsg};
 
 /// Handler name used by `node` / `release-profile` inventories.

@@ -103,7 +103,7 @@ impl Reply {
 async fn request(addr: std::net::SocketAddr, sql: &str) -> Reply {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let http = format!(
-        "POST /?database=demo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
+        "POST /?database=demo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
         sql.len()
     );
     stream.write_all(http.as_bytes()).await.unwrap();

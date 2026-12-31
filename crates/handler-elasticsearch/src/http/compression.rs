@@ -40,10 +40,12 @@ pub fn gzip_encode(body: &[u8]) -> std::io::Result<Vec<u8>> {
 /// Decode a request body according to `Content-Encoding`.
 ///
 /// `Ok(None)` means the body is not encoded. An unsupported coding is `415`
-/// naming the coding; a body that does not decompress is a `400`.
+/// naming the coding; a body that does not decompress is a `400`. Decompressed
+/// output larger than `max_body_bytes` is `413` `content_too_long`.
 pub fn decode_request(
     headers: &HashMap<String, String>,
     body: &[u8],
+    max_body_bytes: usize,
 ) -> Result<Option<Vec<u8>>, HttpError> {
     let Some(raw) = headers.get("content-encoding") else {
         return Ok(None);
@@ -64,31 +66,59 @@ pub fn decode_request(
         return Ok(None);
     }
     let decoded = if coding.eq_ignore_ascii_case("gzip") {
-        read_all(GzDecoder::new(body))
+        read_bounded(GzDecoder::new(body), max_body_bytes)
     } else if coding.eq_ignore_ascii_case("deflate") {
         // RFC 9110 names `zlib`-wrapped deflate; some clients send the raw
         // stream, so the fallback is explicit rather than a silent guess.
-        match read_all(ZlibDecoder::new(body)) {
+        match read_bounded(ZlibDecoder::new(body), max_body_bytes) {
             Ok(bytes) => Ok(bytes),
-            Err(_) => read_all(DeflateDecoder::new(body)),
+            Err(BoundedReadError::Io(_)) => read_bounded(DeflateDecoder::new(body), max_body_bytes),
+            Err(BoundedReadError::TooLarge { requested, max }) => {
+                Err(BoundedReadError::TooLarge { requested, max })
+            }
         }
     } else {
         return Err(HttpError::unsupported_encoding(coding));
     };
-    decoded
-        .map(Some)
-        .map_err(|detail| HttpError::bad_request(format!("Content-Encoding [{coding}] body does not decompress: {detail}")))
+    match decoded {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(BoundedReadError::TooLarge { requested, max }) => {
+            Err(HttpError::content_too_long(requested, max))
+        }
+        Err(BoundedReadError::Io(detail)) => Err(HttpError::bad_request(format!(
+            "Content-Encoding [{coding}] body does not decompress: {detail}"
+        ))),
+    }
 }
 
-fn read_all<R: Read>(mut reader: R) -> std::io::Result<Vec<u8>> {
+enum BoundedReadError {
+    TooLarge { requested: usize, max: usize },
+    Io(std::io::Error),
+}
+
+fn read_bounded<R: Read>(mut reader: R, max_body_bytes: usize) -> Result<Vec<u8>, BoundedReadError> {
     let mut out = Vec::new();
-    reader.read_to_end(&mut out)?;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).map_err(BoundedReadError::Io)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > max_body_bytes {
+            return Err(BoundedReadError::TooLarge {
+                requested: out.len() + n,
+                max: max_body_bytes,
+            });
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::request::DEFAULT_BODY_LIMIT;
 
     #[test]
     fn gzip_round_trips_and_negotiates_from_accept_encoding() {
@@ -101,14 +131,17 @@ mod tests {
         let encoded = gzip_encode(&body).expect("gzip");
         let mut request = HashMap::new();
         request.insert("content-encoding".into(), "gzip".into());
-        assert_eq!(decode_request(&request, &encoded).unwrap(), Some(body));
+        assert_eq!(
+            decode_request(&request, &encoded, DEFAULT_BODY_LIMIT).unwrap(),
+            Some(body)
+        );
     }
 
     #[test]
     fn an_unknown_encoding_is_415_naming_the_coding() {
         let mut headers = HashMap::new();
         headers.insert("content-encoding".into(), "br".into());
-        let error = decode_request(&headers, &[]).expect_err("refused");
+        let error = decode_request(&headers, &[], DEFAULT_BODY_LIMIT).expect_err("refused");
         assert_eq!(error.status, 415);
         assert!(error.reason.contains("br"));
     }
@@ -121,8 +154,21 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert("content-encoding".into(), "deflate".into());
         assert_eq!(
-            decode_request(&headers, &zlib).unwrap(),
+            decode_request(&headers, &zlib, DEFAULT_BODY_LIMIT).unwrap(),
             Some(b"hello".to_vec())
         );
+    }
+
+    #[test]
+    fn gzip_expansion_beyond_body_cap_is_content_too_long() {
+        let cap = 4096;
+        let payload = vec![b'a'; cap + 1];
+        let encoded = gzip_encode(&payload).expect("gzip");
+        assert!(encoded.len() < cap, "test needs compressed size under cap");
+        let mut headers = HashMap::new();
+        headers.insert("content-encoding".into(), "gzip".into());
+        let error = decode_request(&headers, &encoded, cap).expect_err("refused");
+        assert_eq!(error.status, 413);
+        assert_eq!(error.resolved_type, "content_too_long");
     }
 }

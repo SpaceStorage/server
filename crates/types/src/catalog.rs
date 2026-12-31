@@ -8,7 +8,7 @@ use crate::schema::ContainerSchema;
 use crate::validate::{validate_definition, validate_schema_alter};
 use crate::{Container, L3Model};
 use spacestorage_compat::refuse_type_too_new;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -196,13 +196,13 @@ pub struct ContainerCatalog {
     pub types: TypeCatalog,
     /// Local cluster product version for rolling-upgrade refuse (015).
     product_version: ProductVersion,
-    containers: HashMap<(String, String), Container>,
+    containers: BTreeMap<(String, String), Container>,
     /// In-memory row store for CRUD smoke (canonical blob path readiness).
     ///
     /// From `030` phase 1 this is a **projection**: a production row write is
     /// committed through `CommitService` and installed with
     /// [`Self::put_committed`], never acknowledged from inside the lock.
-    rows: HashMap<ContainerId, HashMap<String, Vec<u8>>>,
+    rows: HashMap<ContainerId, BTreeMap<String, Vec<u8>>>,
     /// A production process (`030` FR-003): every synchronous row mutation is
     /// refused with [`TypeError::CommitRequiresAsync`]. `false` in
     /// [`Self::new`] so unit tests keep the synchronous path; the daemon sets
@@ -274,7 +274,7 @@ impl ContainerCatalog {
         Self {
             types: TypeCatalog::first_binary(),
             product_version: ProductVersion::FIRST_BINARY,
-            containers: HashMap::new(),
+            containers: BTreeMap::new(),
             rows: HashMap::new(),
             production: false,
             uncommitted_puts: AtomicU64::new(0),
@@ -587,7 +587,7 @@ impl ContainerCatalog {
     ///
     /// ```compile_fail
     /// # use spacestorage_types::{ContainerCatalog, container_id_for};
-    /// # use std::collections::HashMap;
+    /// # use std::collections::{BTreeMap, HashMap};
     /// let mut cat = ContainerCatalog::new();
     /// let id = container_id_for("ns", "kv");
     /// // Refused at compile time: no `RowMaterialization` marker.
@@ -608,7 +608,7 @@ impl ContainerCatalog {
         if !self.rows.contains_key(&id) {
             return Err(TypeError::NotFound);
         }
-        self.rows.insert(id, rows);
+        self.rows.insert(id, rows.into_iter().collect());
         Ok(())
     }
 
@@ -832,6 +832,21 @@ impl ContainerCatalog {
         true
     }
 
+    /// Boot-time projection of a version-log or WAL row into the local catalog.
+    pub fn project_hydrated_row(
+        &mut self,
+        id: ContainerId,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), TypeError> {
+        if !self.containers.values().any(|c| c.id == id) {
+            return Err(TypeError::NotFound);
+        }
+        let key = String::from_utf8_lossy(key).into_owned();
+        self.rows.entry(id).or_default().insert(key, value.to_vec());
+        Ok(())
+    }
+
     /// Remove a row after a replicated tombstone has been fsynced.
     ///
     /// **Replica-apply only**, same contract as [`Self::put_applied`].
@@ -884,9 +899,81 @@ impl ContainerCatalog {
     /// Sorted key listing for SCAN/EXISTS helpers.
     pub fn keys(&self, id: ContainerId) -> Result<Vec<String>, TypeError> {
         let map = self.rows.get(&id).ok_or(TypeError::NotFound)?;
-        let mut keys: Vec<String> = map.keys().cloned().collect();
-        keys.sort();
-        Ok(keys)
+        Ok(map.keys().cloned().collect())
+    }
+
+    /// Return up to `limit` keys strictly after `after` in sorted order, without
+    /// cloning the full key set (`INV-006`).
+    ///
+    /// The returned marker is the **last returned key** when more matching keys
+    /// exist (pass it as the next `after`), and `None` when the range is
+    /// exhausted. It is a continuation cursor, never the first unreturned key.
+    pub fn keys_page(
+        &self,
+        id: ContainerId,
+        after: Option<&str>,
+        limit: usize,
+        match_pat: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), TypeError> {
+        let map = self.rows.get(&id).ok_or(TypeError::NotFound)?;
+        let limit = limit.max(1);
+        let mut out = Vec::new();
+        let mut last: Option<String> = None;
+        let mut iter: Box<dyn Iterator<Item = (&String, &Vec<u8>)> + '_> = match after {
+            Some(marker) => Box::new(map.range::<str, _>((
+                std::ops::Bound::Excluded(marker),
+                std::ops::Bound::Unbounded,
+            ))),
+            None => Box::new(map.iter()),
+        };
+        for (key, _) in iter.by_ref() {
+            if match_pat.is_some_and(|pat| !glob_match(pat, key)) {
+                continue;
+            }
+            if out.len() == limit {
+                return Ok((out, last));
+            }
+            last = Some(key.clone());
+            out.push(key.clone());
+        }
+        Ok((out, None))
+    }
+
+    /// Return up to `limit` keys strictly before `before` in descending sorted
+    /// order (`INV-006`), mirroring [`Self::keys_page`].
+    pub fn keys_page_desc(
+        &self,
+        id: ContainerId,
+        before: Option<&str>,
+        limit: usize,
+        match_pat: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), TypeError> {
+        let map = self.rows.get(&id).ok_or(TypeError::NotFound)?;
+        let limit = limit.max(1);
+        let mut out = Vec::new();
+        let mut last: Option<String> = None;
+        let mut iter: Box<dyn Iterator<Item = &String>> = match before {
+            Some(marker) => Box::new(
+                map.range::<str, _>((
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Excluded(marker),
+                ))
+                .rev()
+                .map(|(key, _)| key),
+            ),
+            None => Box::new(map.keys().rev()),
+        };
+        for key in iter.by_ref() {
+            if match_pat.is_some_and(|pat| !glob_match(pat, key)) {
+                continue;
+            }
+            if out.len() == limit {
+                return Ok((out, last));
+            }
+            last = Some(key.clone());
+            out.push(key.clone());
+        }
+        Ok((out, None))
     }
 
     /// Cursor-based SCAN over container keys. `match_pat` supports `*` wildcards.
@@ -897,23 +984,64 @@ impl ContainerCatalog {
         count: usize,
         match_pat: Option<&str>,
     ) -> Result<(u64, Vec<String>), TypeError> {
-        let keys = self.keys(id)?;
-        let start = cursor as usize;
-        if start >= keys.len() {
-            return Ok((0, Vec::new()));
-        }
+        let map = self.rows.get(&id).ok_or(TypeError::NotFound)?;
         let count = count.max(1);
+        let mut matched_index = 0u64;
+        let start = cursor;
         let mut out = Vec::new();
-        let mut i = start;
-        while i < keys.len() && out.len() < count {
-            let k = &keys[i];
-            if match_pat.map(|p| glob_match(p, k)).unwrap_or(true) {
-                out.push(k.clone());
+        let mut next = 0u64;
+        for key in map.keys() {
+            if !match_pat.map(|p| glob_match(p, key)).unwrap_or(true) {
+                continue;
             }
-            i += 1;
+            if matched_index >= start && out.len() < count {
+                out.push(key.clone());
+            }
+            matched_index += 1;
+            if matched_index > start + count as u64 {
+                next = matched_index.saturating_sub(1);
+                break;
+            }
         }
-        let next = if i >= keys.len() { 0 } else { i as u64 };
+        if out.len() < count {
+            next = 0;
+        }
         Ok((next, out))
+    }
+
+    /// Page container descriptors in one namespace (`INV-005`).
+    pub fn containers_in_namespace_page(
+        &self,
+        namespace: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> (Vec<Container>, Option<String>, bool) {
+        let limit = limit.max(1);
+        let start = match after {
+            Some(marker) => std::ops::Bound::Excluded((namespace.to_string(), marker.to_string())),
+            None => std::ops::Bound::Included((namespace.to_string(), String::new())),
+        };
+        let mut page = Vec::new();
+        let mut has_more = false;
+        for ((ns, _), c) in self
+            .containers
+            .range((start, std::ops::Bound::Unbounded))
+        {
+            if ns != namespace {
+                break;
+            }
+            if page.len() == limit {
+                has_more = true;
+                break;
+            }
+            page.push(c.clone());
+        }
+        let next = if has_more {
+            page.last().map(|c| c.name.as_str().to_string())
+        } else {
+            None
+        };
+        (page, next, has_more)
     }
 
     /// Logical byte/object counts for quota seeding (RF does not multiply).
@@ -1083,7 +1211,7 @@ mod tests {
         let mut c = ContainerCatalog {
             types: TypeCatalog::empty(),
             product_version: ProductVersion::FIRST_BINARY,
-            containers: HashMap::new(),
+            containers: BTreeMap::new(),
             rows: HashMap::new(),
             production: false,
             uncommitted_puts: AtomicU64::new(0),
@@ -1314,7 +1442,7 @@ mod tests {
         let mut c = ContainerCatalog {
             types: TypeCatalog::complete_product(),
             product_version: ProductVersion::FIRST_BINARY,
-            containers: HashMap::new(),
+            containers: BTreeMap::new(),
             rows: HashMap::new(),
             production: false,
             uncommitted_puts: AtomicU64::new(0),
@@ -1607,4 +1735,100 @@ mod tests {
         let _ = c.delete_row(id, "k");
         assert_eq!(c.uncommitted_put_count(), 2);
     }
+    /// `031` FR-024 / INV-006: ordered page iteration returns a bounded slice,
+    /// an exact continuation cursor, and honors wildcard matching without
+    /// scanning/materializing the full key set.
+    #[test]
+    fn keys_page_is_ordered_bounded_and_continuation_exact() {
+        let mut c = ContainerCatalog::new();
+        let id = c
+            .create(
+                "ns",
+                "s3",
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        for key in ["p/03", "p/01", "p/02", "p/05", "p/04", "q/01"] {
+            c.put(id, key, b"x".to_vec()).unwrap();
+        }
+        let (page1, cursor1) = c.keys_page(id, None, 2, Some("p/*")).unwrap();
+        assert_eq!(page1, vec!["p/01", "p/02"]);
+        assert_eq!(cursor1.as_deref(), Some("p/02"));
+        let (page2, cursor2) = c
+            .keys_page(id, cursor1.as_deref(), 2, Some("p/*"))
+            .unwrap();
+        assert_eq!(page2, vec!["p/03", "p/04"]);
+        assert_eq!(cursor2.as_deref(), Some("p/04"));
+        let (page3, cursor3) = c
+            .keys_page(id, cursor2.as_deref(), 2, Some("p/*"))
+            .unwrap();
+        assert_eq!(page3, vec!["p/05"]);
+        assert_eq!(cursor3, None, "exhausted page must not advertise a token");
+        // A page larger than the remaining matches is exhausted, not truncated.
+        let (all, cursor) = c.keys_page(id, None, 100, Some("q/*")).unwrap();
+        assert_eq!(all, vec!["q/01"]);
+        assert_eq!(cursor, None);
+        // `scan` keeps its cursor-index semantics over the ordered map.
+        let (next, first) = c.scan(id, 0, 2, Some("p/*")).unwrap();
+        assert_eq!(first, vec!["p/01", "p/02"]);
+        assert_eq!(next, 2);
+        let (next, second) = c.scan(id, next, 2, Some("p/*")).unwrap();
+        assert_eq!(second, vec!["p/03", "p/04"]);
+        assert_eq!(next, 4);
+        let (next, third) = c.scan(id, next, 2, Some("p/*")).unwrap();
+        assert_eq!(third, vec!["p/05"]);
+        assert_eq!(next, 0, "final scan page terminates the cursor");
+    }
+
+    /// `031` INV-005: namespace page iteration is ordered by name and does not
+    /// duplicate or omit containers around the cursor.
+    #[test]
+    fn containers_in_namespace_page_is_ordered_and_cursor_exact() {
+        let mut c = ContainerCatalog::new();
+        for name in ["zeta", "alpha", "gamma", "beta"] {
+            c.create(
+                "ns",
+                name,
+                L3Model::KvStore,
+                false,
+                None,
+                StorageModeChoice::Persistent,
+            )
+            .unwrap();
+        }
+        c.create(
+            "other",
+            "a",
+            L3Model::KvStore,
+            false,
+            None,
+            StorageModeChoice::Persistent,
+        )
+        .unwrap();
+        let (page1, next1, more1) = c.containers_in_namespace_page("ns", None, 2);
+        assert_eq!(
+            page1.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(next1.as_deref(), Some("beta"));
+        assert!(more1);
+        let (page2, next2, more2) =
+            c.containers_in_namespace_page("ns", next1.as_deref(), 2);
+        assert_eq!(
+            page2.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(),
+            vec!["gamma", "zeta"]
+        );
+        assert_eq!(next2, None);
+        assert!(!more2);
+        assert!(
+            c.containers_in_namespace_page("other", None, 10)
+                .0
+                .iter()
+                .all(|x| x.namespace.as_str() == "other")
+        );
+    }
+
 }

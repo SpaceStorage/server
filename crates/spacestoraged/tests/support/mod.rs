@@ -8,5 +8,6 @@ pub mod cluster;
 pub mod postgresql;
 pub mod redis;
 pub mod s3;
+pub mod tls;
 pub mod webdav;
 pub mod mongodb;

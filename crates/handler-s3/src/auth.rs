@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use spacestorage_authz::{AccessKeyRecord, AccessKeyStore, Verb};
+use subtle::ConstantTimeEq;
 
 use crate::sigv4::{DEMO_ACCESS_KEY, DEMO_SECRET_KEY};
 
@@ -80,7 +81,16 @@ pub fn check_session_token(
     match (&cred.session_token, presented) {
         (None, None) => Ok(()),
         (None, Some(_)) => Err(("AccessDenied", "InvalidToken")),
-        (Some(expected), Some(got)) if got == expected.as_str() => Ok(()),
+        (Some(expected), Some(got))
+            if expected.len() == got.len()
+                && expected
+                    .as_bytes()
+                    .ct_eq(got.as_bytes())
+                    .unwrap_u8()
+                    == 1 =>
+        {
+            Ok(())
+        }
         (Some(_), Some(_)) => Err(("AccessDenied", "InvalidToken")),
         (Some(_), None) => Err(("AccessDenied", "MissingToken")),
     }

@@ -14,6 +14,7 @@ use crate::handler::{ClientStream, Handler};
 
 pub struct S3PortHandler {
     inner: S3Handler,
+    node: std::sync::Weak<crate::Node>,
 }
 
 impl S3PortHandler {
@@ -67,6 +68,44 @@ impl S3PortHandler {
         self
     }
 
+    pub fn with_production_tenants(
+        mut self,
+        principals: Arc<spacestorage_authz::PrincipalStore>,
+        access_keys: Arc<spacestorage_authz::AccessKeyStore>,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .with_production_tenants(principals, access_keys);
+        self
+    }
+
+    /// `031` T104: refresh the projected principal and access-key stores before
+    /// serving production S3 so rotation/revocation is visible immediately.
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
+    }
+
+    pub fn with_request_limits(
+        mut self,
+        max_request_bytes: u64,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .with_request_limits(max_request_bytes, idle_timeout);
+        self
+    }
+
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
         self.inner.timeseries.as_ref()
     }
@@ -74,7 +113,10 @@ impl S3PortHandler {
 
 fn speak(mut inner: S3Handler) -> S3PortHandler {
     inner.profile = super::client_dialect();
-    S3PortHandler { inner }
+    S3PortHandler {
+        inner,
+        node: std::sync::Weak::new(),
+    }
 }
 
 #[async_trait]
@@ -92,6 +134,14 @@ impl Handler for S3PortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
         self.inner.serve(stream, cancel).await;
     }
 

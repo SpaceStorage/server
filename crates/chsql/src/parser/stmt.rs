@@ -2104,7 +2104,102 @@ fn select_body(parser: &mut Parser) -> Result<Select, ClickHouseError> {
         if let Some(err) = refuse_clause(parser, &parser.peek().text) {
             return Err(err);
         }
-        return Err(parser.expected("FROM"));
+        if parser.at_kw(Keyword::Where)
+            || parser.at_kw(Keyword::Prewhere)
+            || parser.at_kw(Keyword::Group)
+            || parser.at_kw(Keyword::Having)
+            || parser.at_kw(Keyword::Union)
+        {
+            return Err(parser.expected("FROM"));
+        }
+        let order_by = if parser.eat_kw(Keyword::Order) {
+            parser.expect_kw(Keyword::By)?;
+            parse_order_items(parser)?
+        } else {
+            Vec::new()
+        };
+
+        let (limit, offset, with_ties) = if parser.eat_kw(Keyword::Limit) {
+            let limit = parse_u64_literal(parser, "LIMIT")?;
+            let offset = if parser.eat_kw(Keyword::Offset) {
+                Some(parse_u64_literal(parser, "OFFSET")?)
+            } else {
+                None
+            };
+            let ties = if parser.eat_kw(Keyword::With) {
+                if parser.eat_kw(Keyword::Ties) {
+                    true
+                } else {
+                    return Err(parser.expected("TIES after WITH"));
+                }
+            } else {
+                false
+            };
+            (Some(limit), offset, ties)
+        } else {
+            if parser.at_kw(Keyword::Offset) {
+                return Err(ClickHouseError::at(
+                    BAD_ARGUMENTS,
+                    "OFFSET is not implemented without LIMIT",
+                    parser.peek().span,
+                ));
+            }
+            (None, None, false)
+        };
+
+        let settings = if parser.eat_kw(Keyword::Settings) {
+            parse_settings(parser, SELECT_SETTINGS)?
+        } else {
+            Vec::new()
+        };
+
+        let format = if parser.eat_kw(Keyword::Format) {
+            let token = parser.peek().clone();
+            if !matches!(
+                token.kind,
+                TokenKind::Ident | TokenKind::QuotedIdent | TokenKind::Keyword(_)
+            ) {
+                return Err(parser.expected("a FORMAT name"));
+            }
+            parser.bump();
+            match Format::parse(&token.text) {
+                Some(format) => Some(format),
+                None => {
+                    return Err(ClickHouseError::at(
+                        NOT_IMPLEMENTED,
+                        format!("format {} is not implemented", token.text),
+                        token.span,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let span = start.join(parser.peek().span);
+        return Ok(Select {
+            projection,
+            distinct,
+            ctes: Vec::new(),
+            from: FromSource::None,
+            joins: Vec::new(),
+            array_join: None,
+            set_ops: Vec::new(),
+            prewhere: None,
+            filter: None,
+            group_by: Vec::new(),
+            group_all: false,
+            group_sets: GroupSet::None,
+            with_totals: false,
+            having: None,
+            order_by,
+            limit,
+            offset,
+            with_ties,
+            settings,
+            format,
+            span,
+        });
     }
     parser.expect_kw(Keyword::From)?;
     let from = parse_from_source(parser)?;

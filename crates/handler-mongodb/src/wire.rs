@@ -7,6 +7,7 @@
 use std::io;
 
 use bson::Document;
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// OP_MSG opcode.
@@ -95,6 +96,58 @@ impl OpMsg {
     pub fn command_value(&self) -> Option<&bson::Bson> {
         self.body.iter().next().map(|(_, v)| v)
     }
+}
+
+/// Try to peel one complete OP_MSG from a growable buffer. `Ok(None)` when the
+/// buffer ends mid-frame so the serve loop can wait for more bytes or idle out.
+pub fn try_decode_buffered_op_msg(
+    buf: &mut BytesMut,
+    max_message: u64,
+) -> Result<Option<Result<OpMsg, FrameError>>, FrameError> {
+    if buf.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    let header = Header::parse(buf[..HEADER_LEN].try_into().unwrap());
+    if let Some(name) = legacy_opcode_name(header.op_code) {
+        let declared = header.message_length.max(0) as usize;
+        if declared < HEADER_LEN {
+            return Ok(Some(Err(FrameError::Short {
+                declared,
+                read: HEADER_LEN,
+            })));
+        }
+        if declared as u64 > max_message {
+            return Ok(Some(Err(FrameError::Oversize {
+                declared: declared as u64,
+                max: max_message,
+            })));
+        }
+        if buf.len() < declared {
+            return Ok(None);
+        }
+        buf.advance(declared);
+        return Ok(Some(Err(FrameError::RefusedOpcode(name))));
+    }
+    if header.message_length < HEADER_LEN as i32 {
+        return Ok(Some(Err(FrameError::Short {
+            declared: header.message_length.max(0) as usize,
+            read: HEADER_LEN,
+        })));
+    }
+    let declared = header.message_length as usize;
+    if declared as u64 > max_message {
+        return Ok(Some(Err(FrameError::Oversize {
+            declared: declared as u64,
+            max: max_message,
+        })));
+    }
+    if buf.len() < declared {
+        return Ok(None);
+    }
+    let body = &buf[HEADER_LEN..declared];
+    let decoded = decode_op_msg(header, body);
+    buf.advance(declared);
+    Ok(Some(decoded))
 }
 
 /// Read one message: header + body. `Ok(None)` on a clean EOF before any byte.
@@ -472,5 +525,53 @@ mod tests {
             matches!(err, FrameError::Bson(ref message) if message.contains("unknown section kind 2")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn buffered_op_msg_oversize_refuses_after_header_only() {
+        let max_message = 8192u64;
+        let declared = 9000i32;
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&declared.to_le_bytes());
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&OP_MSG.to_le_bytes());
+        assert_eq!(buf.len(), HEADER_LEN);
+
+        let decoded = try_decode_buffered_op_msg(&mut buf, max_message)
+            .unwrap()
+            .expect("should not wait for body");
+        match decoded {
+            Err(FrameError::Oversize { declared: d, max }) => {
+                assert_eq!(d, declared as u64);
+                assert_eq!(max, max_message);
+            }
+            other => panic!("expected Oversize, got {other:?}"),
+        }
+        assert_eq!(buf.len(), HEADER_LEN, "header-only refusal must not consume body");
+    }
+
+    #[test]
+    fn buffered_legacy_oversize_refuses_after_header_only() {
+        let max_message = 8192u64;
+        let declared = 9000i32;
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&declared.to_le_bytes());
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&2004i32.to_le_bytes()); // OP_QUERY
+        assert_eq!(buf.len(), HEADER_LEN);
+
+        let decoded = try_decode_buffered_op_msg(&mut buf, max_message)
+            .unwrap()
+            .expect("should not wait for body");
+        match decoded {
+            Err(FrameError::Oversize { declared: d, max }) => {
+                assert_eq!(d, declared as u64);
+                assert_eq!(max, max_message);
+            }
+            other => panic!("expected Oversize, got {other:?}"),
+        }
+        assert_eq!(buf.len(), HEADER_LEN);
     }
 }

@@ -1,6 +1,9 @@
 //! Authenticated session bind: tenant login + namespace connection quota (007).
 
-use crate::{ConnectionQuotaHold, Result, Tenancy, TenancyError, admit_tenant_login};
+use crate::{
+    ConnectionQuotaHold, Result, Tenancy, TenancyError, admit_tenant_login,
+    admit_tenant_login_with_admin,
+};
 use std::sync::Arc;
 
 /// After credential verification: `admit_tenant_login` then optional `connections` quota.
@@ -9,21 +12,45 @@ pub fn bind_namespace_session(
     login: &str,
     namespace: &str,
 ) -> Result<Option<ConnectionQuotaHold>> {
-    admit_tenant_login(login, Some(namespace))?;
+    bind_namespace_session_with_admin(login == "admin", tenancy, login, namespace)
+}
+
+/// Same as [`bind_namespace_session`] but uses the caller's explicit
+/// authenticated `cluster_admin` grant instead of the login string.
+pub fn bind_namespace_session_with_admin(
+    admin_granted: bool,
+    tenancy: Option<&Arc<Tenancy>>,
+    login: &str,
+    namespace: &str,
+) -> Result<Option<ConnectionQuotaHold>> {
+    admit_tenant_login_with_admin(admin_granted, login, Some(namespace))?;
     match tenancy {
         Some(t) => t.admit_connection(namespace),
         None => Ok(None),
     }
 }
 
-/// Cassandra `USE`: bound principals stay in their namespace; cluster `admin` may switch.
+/// Cassandra `USE`: bound principals stay in their namespace; a session
+/// carrying the cluster-admin grant may switch.
 pub fn refuse_keyspace_open(
     login: &str,
     bound_namespace: &str,
     requested_keyspace: &str,
 ) -> Result<()> {
-    admit_tenant_login(login, Some(bound_namespace))?;
-    if login == "admin" || bound_namespace == requested_keyspace {
+    refuse_keyspace_open_with_admin(login == "admin", login, bound_namespace, requested_keyspace)
+}
+
+/// Same as [`refuse_keyspace_open`] but uses the caller's authenticated
+/// `cluster_admin` grant instead of the login string. A tenant that happens to
+/// be named `admin` is not privileged.
+pub fn refuse_keyspace_open_with_admin(
+    admin_granted: bool,
+    login: &str,
+    bound_namespace: &str,
+    requested_keyspace: &str,
+) -> Result<()> {
+    admit_tenant_login_with_admin(admin_granted, login, Some(bound_namespace))?;
+    if admin_granted || bound_namespace == requested_keyspace {
         Ok(())
     } else {
         Err(TenancyError::AccessDenied {

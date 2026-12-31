@@ -371,7 +371,7 @@ async fn spawn_handler(
         .expect("bind webdav harness");
     let port = listener.local_addr().unwrap().port();
     let cancel = CancellationToken::new();
-    let handler = Arc::new(handler);
+    let handler = Arc::new(handler.with_suite_a_demo_auth());
 
     let c = cancel.clone();
     tokio::spawn(async move {

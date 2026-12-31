@@ -14,6 +14,7 @@ use crate::handler::{ClientStream, Handler};
 
 pub struct WebDavPortHandler {
     inner: WebDavHandler,
+    node: std::sync::Weak<crate::Node>,
 }
 
 impl WebDavPortHandler {
@@ -47,13 +48,16 @@ impl WebDavPortHandler {
         speak(
             WebDavHandler::with_limits(catalog, limit_services)
                 .with_tenancy(tenancy)
-                .with_protocol(WebDavProtocol::new(
-                    proto.realm,
-                    proto.lock_timeout_default,
-                    proto.lock_timeout_max,
-                    proto.propfind_cap,
-                    proto.locks_container,
-                )),
+                .with_protocol(
+                    WebDavProtocol::new(
+                        proto.realm,
+                        proto.lock_timeout_default,
+                        proto.lock_timeout_max,
+                        proto.propfind_cap,
+                        proto.locks_container,
+                    )
+                    .with_request_limits(proto.max_request_bytes, proto.idle_timeout),
+                ),
         )
     }
 
@@ -78,6 +82,14 @@ impl WebDavPortHandler {
         self
     }
 
+    pub fn with_production_tenants(
+        mut self,
+        principals: Arc<spacestorage_authz::PrincipalStore>,
+    ) -> Self {
+        self.inner = self.inner.with_production_tenants(principals);
+        self
+    }
+
     pub(crate) fn wired_timeseries(&self) -> Option<&SharedTimeseriesOps> {
         self.inner.timeseries.as_ref()
     }
@@ -85,7 +97,26 @@ impl WebDavPortHandler {
 
 fn speak(mut inner: WebDavHandler) -> WebDavPortHandler {
     inner.profile = super::client_dialect();
-    WebDavPortHandler { inner }
+    WebDavPortHandler {
+        inner,
+        node: std::sync::Weak::new(),
+    }
+}
+
+impl WebDavPortHandler {
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
+    }
 }
 
 #[async_trait]
@@ -103,6 +134,14 @@ impl Handler for WebDavPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
         self.inner.serve(stream, cancel).await;
     }
 

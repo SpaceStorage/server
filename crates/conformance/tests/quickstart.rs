@@ -240,6 +240,7 @@ async fn quickstart_full_v1_three_node_raft_and_l0() {
         String,
         spacestorage_controlplane::ControlRaft,
         tokio::task::JoinHandle<()>,
+        tokio_util::sync::CancellationToken,
     ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -260,9 +261,14 @@ async fn quickstart_full_v1_three_node_raft_and_l0() {
             local_id: id,
         });
         let secret_accept = Arc::clone(&secret);
+        let accept_cancel = tokio_util::sync::CancellationToken::new();
+        let accept_loop_cancel = accept_cancel.clone();
         let accept = tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
+                tokio::select! {
+                    _ = accept_loop_cancel.cancelled() => break,
+                    acc = listener.accept() => {
+                let Ok((mut stream, _)) = acc else {
                     break;
                 };
                 let h = Arc::clone(&handler);
@@ -299,9 +305,11 @@ async fn quickstart_full_v1_three_node_raft_and_l0() {
                         }
                     }
                 });
+                    }
+                }
             }
         });
-        (id, dial, raft, accept)
+        (id, dial, raft, accept, accept_cancel)
     }
 
     let n1 = spawn_tcp(Arc::clone(&registry), Arc::clone(&secret)).await;
@@ -316,7 +324,7 @@ async fn quickstart_full_v1_three_node_raft_and_l0() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut leader = None;
     while tokio::time::Instant::now() < deadline {
-        for (id, _, raft, _) in [&n1, &n2, &n3] {
+        for (id, _, raft, _, _) in [&n1, &n2, &n3] {
             if raft.is_leader() {
                 leader = Some(*id);
                 break;
@@ -329,9 +337,12 @@ async fn quickstart_full_v1_three_node_raft_and_l0() {
     }
     assert!(leader.is_some(), "full v1 raft elected a leader over TCP");
 
-    n1.3.abort();
-    n2.3.abort();
-    n3.3.abort();
+    n1.4.cancel();
+    n2.4.cancel();
+    n3.4.cancel();
+    for accept in [n1.3, n2.3, n3.3] {
+        let _ = tokio::time::timeout(Duration::from_secs(2), accept).await;
+    }
     a.shutdown().await;
     b.shutdown().await;
     c.shutdown().await;

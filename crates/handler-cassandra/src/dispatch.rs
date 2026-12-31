@@ -42,6 +42,9 @@ pub struct SessionState {
     pub namespace_control: Option<Arc<dyn NamespaceControl>>,
     pub connection_quota: Option<spacestorage_tenancy::ConnectionQuotaHold>,
     pub principal: Option<String>,
+    /// Principal id and credential generation captured at SASL (`014` FR-016).
+    pub principal_id: Option<uuid::Uuid>,
+    pub credential_generation: Option<u64>,
     /// Set once when bind/`USE` passes registry check; data CQL does not re-query the registry.
     pub registry_accepted: bool,
     /// The **one** engine handle every dialect shares (`021` T180; FR-116).
@@ -70,6 +73,8 @@ impl SessionState {
             namespace_control: None,
             connection_quota: None,
             principal: None,
+            principal_id: None,
+            credential_generation: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
@@ -134,6 +139,7 @@ impl SessionState {
         let mut options = QueryOptions::default();
         if let Some(login) = self.principal.as_deref() {
             options.principal = Some(login.to_string());
+            options.cluster_admin = self.admin_granted;
         }
         options
     }
@@ -234,8 +240,7 @@ async fn create_keyspace_via_control(session: &mut SessionState, args: &[&str]) 
             message: "missing keyspace name".into(),
         };
     }
-    let login = session.principal.as_deref().unwrap_or("");
-    if login != "admin" {
+    if !session.admin_granted {
         return tenancy_error_reply(&spacestorage_tenancy::TenancyError::NotClusterAdmin);
     }
     let Some(control) = session.namespace_control.as_ref() else {
@@ -460,7 +465,8 @@ async fn dispatch_inner(session: &mut SessionState, verb: &str, args: &[&str]) -
             if !ks.is_empty() {
                 if let Some(t) = &session.tenancy {
                     let login = session.principal.as_deref().unwrap_or("");
-                    if let Err(err) = spacestorage_tenancy::session::refuse_keyspace_open(
+                    if let Err(err) = spacestorage_tenancy::session::refuse_keyspace_open_with_admin(
+                        session.admin_granted,
                         login,
                         &session.bound_namespace,
                         &ks,
@@ -816,6 +822,8 @@ mod tests {
             namespace_control: Some(Arc::clone(&control)),
             connection_quota: None,
             principal: Some("demo".into()),
+            principal_id: None,
+            credential_generation: None,
             registry_accepted: true,
             timeseries: None,
             admin_granted: false,
@@ -828,15 +836,15 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // A tenant whose login is literally `admin` is not privileged: only
+        // the authenticated `cluster_admin` grant opens another keyspace.
         s.principal = Some("admin".into());
-        assert!(matches!(
-            dispatch(&mut s, "USE", &["other"]),
-            CassandraReply::Ok
-        ));
-        assert_eq!(s.namespace, "other");
-
-        s.principal = Some("demo".into());
-        s.namespace = "demo".into();
+        match dispatch(&mut s, "USE", &["other"]) {
+            CassandraReply::Error { message, .. } => {
+                assert!(message.contains("AccessDenied"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -847,6 +855,25 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+
+        s.principal = Some("admin".into());
+        s.admin_granted = true;
+        assert!(matches!(
+            dispatch(&mut s, "USE", &["other"]),
+            CassandraReply::Ok
+        ));
+        assert_eq!(s.namespace, "other");
+
+        s.admin_granted = false;
+        s.principal = Some("demo".into());
+        s.namespace = "demo".into();
+        match rt.block_on(dispatch_async(&mut s, "CREATE", &["KEYSPACE", "brandnew"])) {
+            CassandraReply::Error { message, .. } => {
+                assert!(message.contains("NotClusterAdmin"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        s.admin_granted = true;
         s.principal = Some("admin".into());
         assert!(matches!(
             rt.block_on(dispatch_async(&mut s, "CREATE", &["KEYSPACE", "brandnew"])),
@@ -881,6 +908,8 @@ mod tests {
             namespace_control: None,
             connection_quota: None,
             principal: Some("admin".into()),
+            principal_id: None,
+            credential_generation: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
@@ -922,6 +951,8 @@ mod tests {
             namespace_control: None,
             connection_quota: None,
             principal: Some("demo".into()),
+            principal_id: None,
+            credential_generation: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,
@@ -961,6 +992,8 @@ mod tests {
             namespace_control: None,
             connection_quota: None,
             principal: Some("admin".into()),
+            principal_id: None,
+            credential_generation: None,
             registry_accepted: false,
             timeseries: None,
             admin_granted: false,

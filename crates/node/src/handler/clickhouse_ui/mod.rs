@@ -412,7 +412,25 @@ impl ChUiService {
         session.columnar = Some(Arc::clone(&self.inner.columnar));
         session.tenancy = self.inner.tenancy.clone();
         session.namespace_control = self.inner.namespace_control.clone();
-        session.auth = self.inner.auth.clone();
+        // `031` FR-017: with no product identity store wired (the in-process
+        // demo console), construct the explicit lab bootstrap identity for the
+        // already-authenticated console principal and its target namespace.
+        // The anonymous/auth-`None` fallback is gone, so every panel session
+        // carries a real principal/auth pair. A product console always wires
+        // `ClickHouseAuth` and uses that store unchanged.
+        let auth = match &self.inner.auth {
+            Some(auth) => Arc::clone(auth),
+            None => Arc::new(ClickHouseAuth::bootstrap(
+                if principal.cluster_admin {
+                    CLUSTER_ADMIN_LOGIN.to_string()
+                } else {
+                    login.clone()
+                },
+                "demo",
+                &target,
+            )),
+        };
+        session.auth = Some(auth);
         session.admin_granted = principal.cluster_admin;
         // The same bind a client performs: a foreign presented database is
         // `497` before any descriptor lookup, never a silent switch.

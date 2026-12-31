@@ -697,10 +697,37 @@ fn run(
             let keys: Vec<u16> = (0..schema.len() as u16).collect();
             Ok((data, schema, keys, true))
         }
-        RelationalNode::Values(_) => Err(ColumnarError::not_implemented(
-            "relational:values",
-            "VALUES is an insert source, not a SELECT",
-        )),
+        RelationalNode::Values(values) => {
+            let row_count = values.rows.len();
+            let mut data = DataSet::default();
+            data.rows = row_count;
+            let mut schema = Vec::with_capacity(values.width);
+            let mut keys = Vec::with_capacity(values.width);
+            for column in 0..values.width {
+                let ordinal = u16::try_from(column)
+                    .map_err(|_| ColumnarError::bad_argument("values", "too many columns"))?;
+                let mut column_values = Vec::with_capacity(row_count);
+                for row in &values.rows {
+                    let expr = row.get(column).ok_or_else(|| {
+                        ColumnarError::bad_argument("values", "row is too narrow")
+                    })?;
+                    column_values.push(crate::exec::insert::constant_value(expr)?);
+                }
+                let domain = column_values
+                    .first()
+                    .map(LiteralValue::domain)
+                    .unwrap_or(ValueDomain::Uint8);
+                data.columns.insert(ordinal, column_values.clone());
+                data.domains.insert(column, domain.clone());
+                schema.push(ColumnMeta {
+                    name: format!("column{}", column + 1),
+                    domain,
+                    nullable: false,
+                });
+                keys.push(ordinal);
+            }
+            Ok((data, schema, keys, false))
+        }
         RelationalNode::Ddl(_) => Err(ColumnarError::not_implemented(
             "relational:ddl",
             "DDL goes through the DDL path",

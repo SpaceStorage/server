@@ -117,7 +117,11 @@ pub async fn build_overview_input(
     if let Some(cp) = node.controlplane.read().await.as_ref() {
         input.source = "controller";
         input.controller_available = true;
-        input.raft = "leader";
+        input.raft = if cp_is_cluster_leader(cp).await {
+            "leader"
+        } else {
+            "follower"
+        };
         let namespaces = cp.tenancy_namespaces();
         input.namespace_count = namespaces
             .iter()
@@ -305,6 +309,7 @@ pub async fn build_namespace_list_rows(
 pub async fn build_namespace_detail(
     node: &Arc<Node>,
     name: &str,
+    params: &spacestorage_admin_ui::shell::PageParams,
 ) -> Option<(
     NamespaceListRow,
     serde_json::Value,
@@ -320,20 +325,23 @@ pub async fn build_namespace_detail(
     };
     let describe = placement_describe_snapshot(node).await;
     let cat = node.catalog.read().unwrap();
-    let mut budget = DescriptorScanBudget::new();
-    let mut container_count = 0u32;
-    let mut complete = true;
+    let container_count = cat
+        .list()
+        .filter(|c| c.namespace.as_str() == name)
+        .count() as u32;
+    let after = params
+        .cursor
+        .as_ref()
+        .and_then(|c| spacestorage_admin_ui::shell::decode_cursor(c));
+    let (page, _, has_more) = cat.containers_in_namespace_page(
+        name,
+        after.as_deref(),
+        params.limit as usize + 1,
+    );
+    let complete = !has_more;
     let mut health = "unknown";
     let mut containers = Vec::new();
-    for c in cat.list() {
-        if c.namespace.as_str() != name {
-            continue;
-        }
-        if budget.take(1) == 0 {
-            complete = false;
-            break;
-        }
-        container_count += 1;
+    for c in page {
         let replica_rows = describe.describe_container(name, c.name.as_str());
         let replicas_degraded = if replica_rows.is_empty() {
             None
@@ -374,7 +382,7 @@ pub async fn build_namespace_detail(
     let summary = NamespaceListRow {
         name: name.to_string(),
         container_count,
-        container_count_complete: complete && !budget.at_cap(),
+        container_count_complete: complete,
         quota: quota_json(&rec.quotas),
         health: health.into(),
     };
@@ -669,4 +677,9 @@ pub fn find_job_row(node: &Node, id: &str, namespace_filter: Option<&[String]>) 
     } else {
         None
     }
+}
+
+async fn cp_is_cluster_leader(cp: &spacestorage_controlplane::ControlPlane) -> bool {
+    let group = cp.cluster_group.lock().await;
+    group.as_ref().is_some_and(|cg| cg.is_leader())
 }

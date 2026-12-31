@@ -267,10 +267,12 @@ async fn cassandra_admin_rejects_unauthenticated_and_scoped_sessions() {
     assert_eq!(status, 401);
 
     // A namespace-scoped session cannot read cluster-wide Cassandra state.
+    let principal_id = uuid::Uuid::new_v4();
+    spacestorage_conformance::seed_session_principal(&lab.node, principal_id, "ns_admin", 0).await;
     let mut store = lab.node.sessions.write().unwrap();
     let (hex, record) = store.issue(
-        uuid::Uuid::new_v4(),
-        "ns-admin",
+        principal_id,
+        "ns_admin",
         false,
         0,
         std::time::Duration::from_secs(3600),

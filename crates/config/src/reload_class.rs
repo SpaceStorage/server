@@ -127,6 +127,7 @@ mod tests {
             namespaces: Vec::new(),
             protocols: crate::model::ProtocolsDecl::default(),
             clickhouse: crate::model::ClickhouseDecl::default(),
+            mongodb: crate::model::MongoDecl::default(),
         }
     }
 

@@ -460,6 +460,29 @@ pub fn decode_forward_write_index(payload: &[u8]) -> Result<u64> {
     Ok(parsed.index)
 }
 
+/// Map an openraft `client_write` failure to the control-plane error surface.
+///
+/// `RaftGroup::is_leader` reads the metrics state, which can briefly still say
+/// `Leader` while `as_leader()` inside openraft already rejects with
+/// `ForwardToLeader` (for example during a vote/leader transition). Surface
+/// that as `NotLeader` so HTTP admin callers get 409 `not_leader` and retry
+/// against the current leader instead of a generic 400 `controlplane_error`.
+pub fn map_client_write_error(
+    group: GroupId,
+    error: openraft::error::RaftError<TypeConfig, openraft::error::ClientWriteError<TypeConfig>>,
+) -> ControlPlaneError {
+    use openraft::error::{ClientWriteError, RaftError};
+    match error {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => {
+            ControlPlaneError::NotLeader {
+                group,
+                leader: forward.leader_id,
+            }
+        }
+        other => ControlPlaneError::Msg(format!("client_write: {other}")),
+    }
+}
+
 /// `client_write` a cluster app request on a specific registered Raft (in-proc harness).
 pub async fn client_write_registered(
     registry: &PeerRaftRegistry,
@@ -469,10 +492,11 @@ pub async fn client_write_registered(
     let raft = registry
         .get(leader_id)
         .ok_or_else(|| ControlPlaneError::Msg(format!("no raft for {leader_id}")))?;
+    let group = req.group;
     let resp = raft
         .client_write(req)
         .await
-        .map_err(|e| ControlPlaneError::Msg(format!("client_write: {e}")))?;
+        .map_err(|e| map_client_write_error(group, e))?;
     Ok(resp.log_id.index())
 }
 
@@ -1238,4 +1262,73 @@ mod tests {
             }
         }
     }
+    /// `031` INV-002 / FR-004: `RaftGroup::is_leader` and `read_index` follow
+    /// the live openraft role after a higher-term leadership-transfer vote
+    /// steps the leader down; a stale cached `role` must not keep authorizing
+    /// metadata writes.
+    #[tokio::test]
+    async fn raft_group_leadership_tracks_step_down_after_higher_term_vote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = Uuid::now_v7();
+        let challenger = Uuid::now_v7();
+        let registry = Arc::new(PeerRaftRegistry::new());
+        let mut group = crate::RaftGroup::open(
+            dir.path(),
+            GroupId::Cluster,
+            id,
+            crate::membership::VoterSet::singleton(GroupId::Cluster, id).expect("voter set"),
+            registry,
+            Arc::new(Vec::new()),
+            "inproc://local".into(),
+            None,
+        )
+        .await
+        .expect("open group");
+        group.become_leader().await.expect("become leader");
+        assert!(group.is_leader(), "freshly bootstrapped leader");
+        assert_eq!(group.live_role(), crate::RaftRole::Leader);
+        assert!(group.read_index().is_leader);
+
+        // The leader's noop entry is committed before `become_leader` returns but
+        // `last_applied` can lag by a scheduler tick; the challenger's log must
+        // be at least as up-to-date as the leader's last log for the vote to be
+        // granted (`handle_vote_req` rejects a shorter last_log_id first).
+        group
+            .raft
+            .wait(Some(Duration::from_secs(5)))
+            .metrics(|m| m.last_applied.is_some(), "leader applied noop")
+            .await
+            .expect("leader applies noop");
+        let m = group.raft.metrics().borrow_watched().clone();
+        let req = VoteRequest::<TypeConfig> {
+            vote: openraft::Vote::new(m.current_term + 1, challenger),
+            last_log_id: m.last_applied,
+            leadership_transfer: true,
+        };
+        // Disable automatic re-election so the singleton does not immediately
+        // campaign again after stepping down; we are testing the live role
+        // cache, not the election timer.
+        group.raft.runtime_config().elect(false);
+        let resp = group.raft.vote(req).await.expect("higher-term vote");
+        assert!(
+            resp.vote_granted,
+            "higher-term leadership-transfer vote must be granted: {resp:?}"
+        );
+        group
+            .raft
+            .wait(Some(Duration::from_secs(5)))
+            .metrics(|m| m.state != ServerState::Leader, "step down")
+            .await
+            .expect("leader steps down");
+        assert!(
+            !group.is_leader(),
+            "live role must reject the stepped-down leader"
+        );
+        assert_ne!(group.live_role(), crate::RaftRole::Leader);
+        assert!(
+            !group.read_index().is_leader,
+            "read_index leadership must follow live role"
+        );
+    }
+
 }

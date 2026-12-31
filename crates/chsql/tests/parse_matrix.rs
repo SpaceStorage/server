@@ -31,6 +31,8 @@ fn w1_clause_matrix() {
         "INSERT INTO t VALUES ('2026-01-01', 1)",
         "INSERT INTO t SELECT * FROM t2",
         "SELECT * FROM t",
+        "SELECT 1",
+        "SELECT 1 AS one",
         "SELECT a, b AS c FROM db.t WHERE a >= 1 AND b IN (1, 2, 3) ORDER BY a DESC NULLS LAST LIMIT 10 OFFSET 5 FORMAT TSV",
         "SELECT * FROM t WHERE a BETWEEN 1 AND 5",
         "SELECT * FROM t WHERE a NOT BETWEEN 1 AND 5",

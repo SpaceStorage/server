@@ -22,7 +22,7 @@ pub use checksum::{
 pub use dispatch::{
     S3Reply, SessionState, apply_query_headers, dispatch, dispatch_async, put_object_bytes,
 };
-pub use handler::S3Handler;
+pub use handler::{IdentityRefresh, S3Handler};
 pub use sigv4::{
     DEMO_ACCESS_KEY, DEMO_SECRET_KEY, SigV4Request, amz_from_unix, amz_now, chunk_string_to_sign,
     sign_chunk, sign_presigned_query, sign_request,

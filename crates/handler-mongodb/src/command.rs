@@ -16,7 +16,7 @@ use spacestorage_commit::CommitService;
 
 use crate::auth::DatabaseScope;
 use crate::commit_path::{self, single_node_view};
-use crate::cursor::CursorMap;
+use crate::cursor::{CursorMap, FallbackKvContinuation};
 use crate::error::{BSON_OBJECT_TOO_LARGE, MongoError};
 use crate::lower;
 use crate::update;
@@ -600,6 +600,99 @@ fn fallback_refusal(name: &str, model: L3Model) -> MongoError {
     MongoError::not_supported(&format!("{name}:{}", model.machine_name()))
 }
 
+fn fallback_kv_keys_page(
+    cat: &ContainerCatalog,
+    container: ContainerId,
+    descending: bool,
+    marker: Option<&str>,
+    limit: usize,
+) -> (Vec<String>, Option<String>) {
+    if descending {
+        cat.keys_page_desc(container, marker, limit, None)
+            .unwrap_or_default()
+    } else {
+        cat.keys_page(container, marker, limit, None)
+            .unwrap_or_default()
+    }
+}
+
+fn fallback_kv_has_more(state: &FallbackKvContinuation) -> bool {
+    state.limit_remaining != Some(0)
+        && (state.marker.is_some() || state.pending_pos < state.pending_keys.len())
+}
+
+fn fallback_kv_take_batch(
+    cat: &ContainerCatalog,
+    state: &mut FallbackKvContinuation,
+    batch_size: usize,
+) -> Vec<Document> {
+    let batch_size = batch_size.max(1);
+    let mut out = Vec::new();
+    while out.len() < batch_size {
+        if state.limit_remaining == Some(0) {
+            break;
+        }
+        if state.pending_pos < state.pending_keys.len() {
+            let key = state.pending_keys[state.pending_pos].clone();
+            state.pending_pos += 1;
+            if let Ok(Some(bytes)) = cat.get(state.container, &key) {
+                out.push(fallback_wrapper(&key, bytes));
+                if let Some(rem) = state.limit_remaining.as_mut() {
+                    *rem = rem.saturating_sub(1);
+                }
+            }
+            continue;
+        }
+        if state.pending_pos > 0 {
+            state.pending_keys.drain(0..state.pending_pos);
+            state.pending_pos = 0;
+        }
+        if state.pending_keys.is_empty() && state.marker.is_none() && !out.is_empty() {
+            break;
+        }
+        let fetch = batch_size.max(1);
+        let (mut keys, marker) =
+            fallback_kv_keys_page(cat, state.container, state.descending, state.marker.as_deref(), fetch);
+        state.marker = marker;
+        if state.skip_remaining > 0 {
+            if keys.len() <= state.skip_remaining {
+                state.skip_remaining -= keys.len();
+                keys.clear();
+            } else {
+                keys.drain(0..state.skip_remaining);
+                state.skip_remaining = 0;
+            }
+        }
+        state.pending_keys = keys;
+        state.pending_pos = 0;
+        if state.pending_keys.is_empty() && state.marker.is_none() {
+            break;
+        }
+    }
+    if state.pending_pos > 0 {
+        state.pending_keys.drain(0..state.pending_pos);
+        state.pending_pos = 0;
+    }
+    out
+}
+
+fn fallback_kv_cursor_reply(
+    database: &str,
+    name: &str,
+    rows: Vec<Document>,
+    cursor_id: i64,
+) -> Document {
+    let namespace = format!("{database}.{name}");
+    doc! {
+        "ok": 1.0f64,
+        "cursor": {
+            "id": cursor_id,
+            "ns": namespace,
+            "firstBatch": Bson::Array(rows.into_iter().map(Bson::Document).collect::<Vec<_>>()),
+        },
+    }
+}
+
 /// `find` over a non-document container: one `{_id, value}` per catalog key,
 /// with `_id` filter/sort, `skip`, `limit` and `_id`/`value` projection only.
 fn fallback_find(
@@ -641,29 +734,47 @@ fn fallback_find(
     let skip = number_i64(body.get("skip")).unwrap_or(0).max(0) as usize;
     let limit = number_i64(body.get("limit")).unwrap_or(0).max(0) as usize;
     let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
-    let mut keys: Vec<String> = match id {
+    let mut documents = Vec::new();
+    match id {
         Some(key) => {
             if cat.exists(container, &key).unwrap_or(false) {
-                vec![key]
-            } else {
-                Vec::new()
+                if skip == 0 {
+                    if let Ok(Some(bytes)) = cat.get(container, &key) {
+                        documents.push(fallback_wrapper(&key, bytes));
+                    }
+                }
             }
         }
-        None => cat.keys(container).unwrap_or_default(),
-    };
-    keys.sort();
-    if descending {
-        keys.reverse();
-    }
-    let mut documents = Vec::new();
-    for key in keys.into_iter().skip(skip) {
-        if limit > 0 && documents.len() >= limit {
-            break;
+        None => {
+            let limit_remaining = if limit > 0 { Some(limit) } else { None };
+            let mut state = FallbackKvContinuation {
+                container,
+                descending,
+                skip_remaining: skip,
+                limit_remaining,
+                marker: None,
+                pending_keys: Vec::new(),
+                pending_pos: 0,
+            };
+            documents = fallback_kv_take_batch(&cat, &mut state, batch_size);
+            let total: u64 = documents
+                .iter()
+                .map(|document| {
+                    document
+                        .to_vec()
+                        .map(|bytes| bytes.len() as u64)
+                        .unwrap_or(0)
+                })
+                .sum();
+            if limits.limits().check_result(total).is_err() {
+                return MongoError::limit_exceeded("result").into_document();
+            }
+            if fallback_kv_has_more(&state) {
+                let id = cursors.insert_fallback_kv(database, name, state);
+                return fallback_kv_cursor_reply(database, name, documents, id);
+            }
+            return cursor_reply(database, name, documents, batch_size, cursors);
         }
-        let Ok(Some(bytes)) = cat.get(container, &key) else {
-            continue;
-        };
-        documents.push(fallback_wrapper(&key, bytes));
     }
     let total: u64 = documents
         .iter()
@@ -1456,27 +1567,54 @@ pub async fn find(
         Err(error) => return error.into_document(),
     };
     let engine = PlannerEngine::new(Arc::clone(catalog));
-    let rows = match engine.execute_document_plan(
+    match engine.execute_document_find_page(
         database,
         "",
         "mongodb",
-        plan,
-        options,
+        plan.clone(),
+        options.clone(),
         CancelToken::new(),
+        batch_size,
+        limits.limits().max_result,
     ) {
-        Ok(rows) => rows,
+        Ok(Some(page)) => {
+            // `Limits::check_result` never truncates: an oversize result is a
+            // named refusal even when only the first batch was requested.
+            if limits.limits().check_result(page.total_bytes).is_err() {
+                return MongoError::limit_exceeded("result").into_document();
+            }
+            return lazy_cursor_reply(database, name, page, cursors);
+        }
+        Ok(None) => {
+            // INV-006: a live find that cannot page must not fall back to
+            // materializing the full matching set.
+            return MongoError::not_supported("find_page_shape").into_document();
+        }
         Err(error) => return exec_error(error).into_document(),
-    };
-    // `Limits::check_result` never truncates: an oversize result is a named
-    // refusal (data-model §6).
-    let total: u64 = rows
-        .iter()
-        .map(|row| row.to_vec().map(|b| b.len() as u64).unwrap_or(0))
-        .sum();
-    if limits.limits().check_result(total).is_err() {
-        return MongoError::limit_exceeded("result").into_document();
     }
-    cursor_reply(database, name, rows, batch_size, cursors)
+}
+
+fn lazy_cursor_reply(
+    database: &str,
+    name: &str,
+    page: document_scan::FindFirstPage,
+    cursors: &mut CursorMap,
+) -> Document {
+    let namespace = format!("{database}.{name}");
+    let id = match page.continuation {
+        Some(continuation) => cursors.insert_lazy(database, name, continuation),
+        None => 0i64,
+    };
+    doc! {
+        "ok": 1.0f64,
+        "cursor": {
+            "id": id,
+            "ns": namespace,
+            "firstBatch": Bson::Array(
+                page.rows.into_iter().map(Bson::Document).collect::<Vec<_>>()
+            ),
+        },
+    }
 }
 
 /// `update` command. Returns `(matched, modified, upserted)` counters plus
@@ -1843,9 +1981,17 @@ async fn delete_spec(
     Ok(deleted)
 }
 
+fn documents_result_bytes(rows: &[Document]) -> u64 {
+    rows.iter()
+        .map(|row| row.to_vec().map(|bytes| bytes.len() as u64).unwrap_or(0))
+        .sum()
+}
+
 /// `getMore`: the next batch of a live connection-local cursor. A cursor that
 /// belongs to another namespace is an authorization failure (data-model §6).
 pub fn get_more(
+    catalog: &SharedCatalog,
+    limits: &LimitServices,
     database: &str,
     name: &str,
     body: &Document,
@@ -1858,6 +2004,91 @@ pub fn get_more(
     };
     if cursor.namespace != database || cursor.collection != name {
         return MongoError::unauthorized(database).into_document();
+    }
+    if cursor.fallback_kv.is_some() {
+        let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = cursors
+            .get_mut(id)
+            .and_then(|cursor| cursor.fallback_kv.as_mut())
+        else {
+            return MongoError::cursor_not_found(id).into_document();
+        };
+        let mut trial = state.clone();
+        let rows = fallback_kv_take_batch(&cat, &mut trial, batch as usize);
+        if limits
+            .limits()
+            .check_result(documents_result_bytes(&rows))
+            .is_err()
+        {
+            return MongoError::limit_exceeded("result").into_document();
+        }
+        *state = trial;
+        let has_more = fallback_kv_has_more(state);
+        if !has_more {
+            cursors.remove(id);
+        }
+        return doc! {
+            "ok": 1.0f64,
+            "cursor": {
+                "id": if has_more { id } else { 0i64 },
+                "ns": format!("{database}.{name}"),
+                "nextBatch": Bson::Array(
+                    rows.into_iter().map(Bson::Document).collect::<Vec<_>>()
+                ),
+            },
+        };
+    }
+    let is_lazy = cursor.lazy.is_some();
+    if is_lazy {
+        let result = match cursors.get_mut(id).and_then(|cursor| cursor.lazy.as_mut()) {
+            Some(continuation) => {
+                let mut trial = continuation.clone();
+                document_scan::continue_find_page(&mut trial, catalog, batch as usize)
+                    .map(|(rows, has_more)| (rows, has_more, trial))
+            }
+            None => Err(spacestorage_query::ExecError::Msg("cursor_state".into())),
+        };
+        return match result {
+            Ok((rows, has_more, trial)) => {
+                if limits
+                    .limits()
+                    .check_result(documents_result_bytes(&rows))
+                    .is_err()
+                {
+                    return MongoError::limit_exceeded("result").into_document();
+                }
+                if let Some(continuation) = cursors.get_mut(id).and_then(|c| c.lazy.as_mut()) {
+                    *continuation = trial;
+                }
+                if !has_more {
+                    cursors.remove(id);
+                }
+                doc! {
+                    "ok": 1.0f64,
+                    "cursor": {
+                        "id": if has_more { id } else { 0i64 },
+                        "ns": format!("{database}.{name}"),
+                        "nextBatch": Bson::Array(
+                            rows.into_iter().map(Bson::Document).collect::<Vec<_>>()
+                        ),
+                    },
+                }
+            }
+            Err(error) => {
+                cursors.remove(id);
+                exec_error(error).into_document()
+            }
+        };
+    }
+    if let Some(cursor) = cursors.get(id) {
+        let end = (cursor.pos + batch as usize).min(cursor.rows.len());
+        if limits
+            .limits()
+            .check_result(documents_result_bytes(&cursor.rows[cursor.pos..end]))
+            .is_err()
+        {
+            return MongoError::limit_exceeded("result").into_document();
+        }
     }
     match cursors.take(id, batch as usize) {
         Ok((rows, exhausted)) => doc! {
@@ -2841,12 +3072,26 @@ pub async fn drop_database(
 pub async fn rename_collection(
     catalog: &SharedCatalog,
     commit: Option<Arc<dyn CommitService>>,
+    policy: crate::rename::RenamePolicy,
     source_namespace: &str,
     source: &str,
     target_namespace: &str,
     target: &str,
     drop_target: bool,
 ) -> Document {
+    let use_committed = match policy.use_committed_inventory() {
+        Ok(v) => v,
+        Err(code) => return MongoError::new(2, code).into_document(),
+    };
+    let commit = if use_committed {
+        let Some(service) = commit else {
+            return MongoError::new(2, "committed_rename_requires_commit_service")
+                .into_document();
+        };
+        Some(service)
+    } else {
+        None
+    };
     if source_namespace != target_namespace {
         return MongoError::not_supported("renameCollection").into_document();
     }
@@ -2867,39 +3112,36 @@ pub async fn rename_collection(
     if let Some(ref service) = commit {
         let old_sidecar = document_scan::index_sidecar_name(source);
         let new_sidecar = document_scan::index_sidecar_name(target);
-        let had_sidecar = catalog
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .describe(source_namespace, &old_sidecar)
-            .is_ok();
+        let allow_local_fallback = policy.allow_local_catalog_fallback();
         let main_rows = match commit_path::inventory_committed_rows(
             service,
             catalog,
             source_namespace,
             source,
+            allow_local_fallback,
         )
         .await
         {
             Ok(rows) => rows,
             Err(error) => return error.into_document(),
         };
-        let sidecar_rows = if had_sidecar {
-            Some(
-                match commit_path::inventory_committed_rows(
-                    service,
-                    catalog,
-                    source_namespace,
-                    &old_sidecar,
-                )
-                .await
-                {
-                    Ok(rows) => rows,
-                    Err(error) => return error.into_document(),
-                },
-            )
-        } else {
-            None
+        // INV-004: sidecar presence comes from replica-visible inventory, not
+        // the coordinator's local catalog. A missing local sidecar row must
+        // not skip acknowledged index entries that replicas still hold.
+        let sidecar_rows = match commit_path::inventory_committed_rows(
+            service,
+            catalog,
+            source_namespace,
+            &old_sidecar,
+            allow_local_fallback,
+        )
+        .await
+        {
+            Ok(rows) => Some(rows),
+            Err(error) if error.code == crate::error::NAMESPACE_NOT_FOUND => None,
+            Err(error) => return error.into_document(),
         };
+        let had_sidecar = sidecar_rows.is_some();
         if drop_target {
             if catalog
                 .read()
@@ -3243,6 +3485,98 @@ pub fn explain(catalog: &SharedCatalog, database: &str, inner: &Document) -> Doc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn fallback_kv_pages_without_loading_every_key() {
+        let mut cat = ContainerCatalog::complete_product();
+        let id = cat
+            .create("demo", "kv", L3Model::KvStore, false, None, StorageModeChoice::Memory)
+            .unwrap();
+        for index in 0..12 {
+            let key = format!("k{index:04}");
+            cat.put(id, &key, vec![b'v'; 3]).unwrap();
+        }
+        let mut state = FallbackKvContinuation {
+            container: id,
+            descending: false,
+            skip_remaining: 0,
+            limit_remaining: None,
+            marker: None,
+            pending_keys: Vec::new(),
+            pending_pos: 0,
+        };
+        let mut all_keys = Vec::new();
+        for _ in 0..20 {
+            let batch = fallback_kv_take_batch(&cat, &mut state, 5);
+            if batch.is_empty() {
+                break;
+            }
+            all_keys.extend(
+                batch
+                    .iter()
+                    .map(|document| document.get_str("_id").unwrap().to_string()),
+            );
+            if !fallback_kv_has_more(&state) {
+                break;
+            }
+        }
+        assert_eq!(all_keys.len(), 12, "keys: {all_keys:?}");
+        let expected: Vec<String> = (0..12).map(|i| format!("k{i:04}")).collect();
+        assert_eq!(all_keys, expected);
+    }
+
+    #[tokio::test]
+    async fn fallback_find_pages_on_kv_container() {
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::complete_product()));
+        let id = {
+            let mut cat = catalog.write().unwrap();
+            cat.create("demo", "kv", L3Model::KvStore, false, None, StorageModeChoice::Memory)
+                .unwrap()
+        };
+        for index in 0..12 {
+            let key = format!("k{index:04}");
+            catalog
+                .write()
+                .unwrap()
+                .put(id, &key, vec![b'v'])
+                .unwrap();
+        }
+        let mut cursors = CursorMap::new();
+        let body = doc! { "find": "kv", "filter": {}, "batchSize": 5i32 };
+        let first = find(
+            &catalog,
+            &LimitServices::built_in(),
+            None,
+            "demo",
+            "kv",
+            &body,
+            &mut cursors,
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(first.get_f64("ok").unwrap(), 1.0);
+        let cursor = first.get_document("cursor").unwrap();
+        assert_eq!(cursor.get_array("firstBatch").unwrap().len(), 5);
+        let mut id = cursor.get_i64("id").unwrap();
+        assert_ne!(id, 0);
+        let mut total = 5usize;
+        while id != 0 {
+            let more = get_more(
+                &catalog,
+                &LimitServices::built_in(),
+                "demo",
+                "kv",
+                &doc! { "getMore": id, "collection": "kv", "batchSize": 5i32 },
+                &mut cursors,
+            );
+            assert_eq!(more.get_f64("ok").unwrap(), 1.0);
+            let cursor = more.get_document("cursor").unwrap();
+            total += cursor.get_array("nextBatch").unwrap().len();
+            id = cursor.get_i64("id").unwrap();
+        }
+        assert_eq!(total, 12);
+    }
 
     #[test]
     fn hello_is_a_standalone_with_live_limits() {

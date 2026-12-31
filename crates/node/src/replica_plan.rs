@@ -203,7 +203,7 @@ async fn run_drain_worker(node: &Arc<Node>, container_id: Uuid) {
                     keys_copied: rows.len() as u64,
                 },
             };
-            let _ = cp.append_cluster_forward(op).await;
+            let _ = cp.append_cluster(op).await;
             return;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -265,7 +265,7 @@ async fn run_rebalance_copy_worker(node: &Arc<Node>, container_id: Uuid) {
                     keys_copied: rows.len() as u64,
                 },
             };
-            match cp.append_cluster_forward(op).await {
+            match cp.append_cluster(op).await {
                 Ok(_) => return,
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -314,7 +314,13 @@ async fn run_rebalance_joined_worker(node: &Arc<Node>, container_id: Uuid) {
         let keys_worked =
             match rebalance_retire_pass(node, &snapshot, &placement, leaver, &target).await {
                 Ok(n) => n,
-                Err(_) => {
+                Err(error) => {
+                    tracing::debug!(
+                        %container_id,
+                        %leaver,
+                        %error,
+                        "rebalance retire pass failed; retrying"
+                    );
                     clean_passes = 0;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
@@ -339,17 +345,29 @@ async fn run_rebalance_joined_worker(node: &Arc<Node>, container_id: Uuid) {
                 proposed: target.clone(),
                 rebalance_retire: true,
             };
-            match cp.append_cluster_forward(op).await {
-                Ok(_) => {
+            match cp.append_cluster(op).await {
+                Ok(index) => {
                     let applied = cp.cluster_snapshot().plans.get(&container_id).is_none();
                     if applied {
                         scrub_container_if_retired(node, container_id).await;
                         return;
                     }
+                    tracing::warn!(
+                        %container_id,
+                        %leaver,
+                        index,
+                        "rebalance retire commit applied without clearing plan"
+                    );
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
-                Err(_) => {
+                Err(error) => {
+                    tracing::debug!(
+                        %container_id,
+                        %leaver,
+                        %error,
+                        "rebalance retire commit failed; retrying"
+                    );
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
@@ -403,7 +421,7 @@ async fn rebalance_copy_pass(
         )
         .await?
         {
-            Some(f) => f,
+            Some(f) => stamp_generation(f, placement.generation),
             None => continue,
         };
         let mut key_fully_durable = true;
@@ -491,11 +509,17 @@ async fn quorum_read_frame(
     let local_name = local_name.to_string();
     let local_addr = local_addr.to_string();
     let domain = placement.quorum_domain.clone();
+    let pinned_in_domain = targets
+        .iter()
+        .filter(|t| t.pinned && t.domain == domain)
+        .count() as u32;
+    let required = QuorumLevel::Quorum.required_acks(pinned_in_domain);
     let report = coordinate_read_pinned(
         timeout,
         &frame,
         targets,
         QuorumLevel::Quorum,
+        required,
         &domain,
         generation,
         read_gen,
@@ -553,12 +577,20 @@ fn applied_generation(weak: &std::sync::Weak<Node>, container_id: Uuid) -> u64 {
     let Some(node) = weak.upgrade() else {
         return 0;
     };
-    node.controlplane
-        .try_read()
-        .ok()
-        .and_then(|cp| cp.as_ref().map(|c| c.cluster_snapshot()))
+    let read = || {
+        node.controlplane
+            .blocking_read()
+            .as_ref()
+            .map(|c| c.cluster_snapshot())
+    };
+    let snapshot = if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(read)
+    } else {
+        read()
+    };
+    snapshot
         .and_then(|s| s.placements.get(&container_id).map(|p| p.generation))
-        .unwrap_or(0)
+        .unwrap_or(u64::MAX)
 }
 
 async fn drain_copy_pass(
@@ -593,7 +625,7 @@ async fn copy_rows_to_remainder(
     let local_id = node_id(node).await;
     let mut keys_needing_work = 0u32;
     for row in rows {
-        let frame = match row_to_frame(placement.container_id, row) {
+        let frame = match row_to_frame(placement.container_id, placement.generation, row) {
             Ok(f) => f,
             Err(_) => continue,
         };
@@ -666,7 +698,16 @@ async fn forward_local(
     let ack: spacestorage_replication::ReplicaAck =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     record_ack(node, copy_op, &ack.outcome);
-    Ok(durable_copy_ack(&ack.outcome))
+    let durable = durable_copy_ack(&ack.outcome);
+    if !durable {
+        tracing::debug!(
+            op = copy_op.unwrap_or("copy"),
+            outcome = %ack.outcome,
+            error = ?ack.error,
+            "local copy ack not durable; retrying"
+        );
+    }
+    Ok(durable)
 }
 
 async fn forward_remote(
@@ -681,7 +722,17 @@ async fn forward_remote(
         .await
         .map_err(|e| e.to_string())?;
     record_ack(node, copy_op, &ack.outcome);
-    Ok(durable_copy_ack(&ack.outcome))
+    let durable = durable_copy_ack(&ack.outcome);
+    if !durable {
+        tracing::debug!(
+            op = copy_op.unwrap_or("copy"),
+            addr = %addr,
+            outcome = %ack.outcome,
+            error = ?ack.error,
+            "remote copy ack not durable; retrying"
+        );
+    }
+    Ok(durable)
 }
 
 pub(crate) async fn fetch_member_inventory(
@@ -714,7 +765,11 @@ pub(crate) async fn fetch_member_inventory(
     Ok(resp.rows)
 }
 
-fn row_to_frame(container_id: Uuid, row: &InventoryRow) -> Result<ReplicationFrame, String> {
+fn row_to_frame(
+    container_id: Uuid,
+    generation: u64,
+    row: &InventoryRow,
+) -> Result<ReplicationFrame, String> {
     if row.tombstone {
         Ok(ReplicationFrame::Delete {
             op_id: row.op_id,
@@ -723,7 +778,7 @@ fn row_to_frame(container_id: Uuid, row: &InventoryRow) -> Result<ReplicationFra
             hlc: row.hlc.clone(),
             storage_mode: row.storage_mode,
             domain: row.domain.clone(),
-            placement_generation: row.placement_generation,
+            placement_generation: generation,
             idempotency: None,
             expected: None,
         })
@@ -736,10 +791,63 @@ fn row_to_frame(container_id: Uuid, row: &InventoryRow) -> Result<ReplicationFra
             hlc: row.hlc.clone(),
             storage_mode: row.storage_mode,
             domain: row.domain.clone(),
-            placement_generation: row.placement_generation,
+            placement_generation: generation,
             idempotency: None,
             expected: None,
         })
+    }
+}
+
+/// Re-stamp a row copied by a drain/rebalance plan under the plan's current
+/// placement generation. The copy is authorized by the live plan; a stale
+/// client frame must still be refused by `apply_on_node` (INV-001).
+fn stamp_generation(frame: ReplicationFrame, generation: u64) -> ReplicationFrame {
+    match frame {
+        ReplicationFrame::Put {
+            op_id,
+            container_id,
+            key,
+            value,
+            hlc,
+            storage_mode,
+            domain,
+            idempotency,
+            expected,
+            ..
+        } => ReplicationFrame::Put {
+            op_id,
+            container_id,
+            key,
+            value,
+            hlc,
+            storage_mode,
+            domain,
+            placement_generation: generation,
+            idempotency,
+            expected,
+        },
+        ReplicationFrame::Delete {
+            op_id,
+            container_id,
+            key,
+            hlc,
+            storage_mode,
+            domain,
+            idempotency,
+            expected,
+            ..
+        } => ReplicationFrame::Delete {
+            op_id,
+            container_id,
+            key,
+            hlc,
+            storage_mode,
+            domain,
+            placement_generation: generation,
+            idempotency,
+            expected,
+        },
+        other => other,
     }
 }
 

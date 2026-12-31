@@ -79,7 +79,10 @@ fn client_hello() -> Vec<u8> {
     varint(&mut out, 8);
     varint(&mut out, REVISION);
     varint(&mut out, 1);
-    wire_string(&mut out, "default");
+    wire_string(&mut out, "demo");
+    // `031` FR-017: every Hello carries explicit credentials.
+    wire_string(&mut out, "demo");
+    wire_string(&mut out, "demo");
     out
 }
 

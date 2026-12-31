@@ -1,5 +1,9 @@
 # Three-node Docker Compose lab
 
+This Compose stack is a **lab smoke** deployment. `docker/three-node/*.conf` leave `production_profile` unset and declare `plaintext;` on every entrypoint, including internode and replication. Lab listeners still seed `demo`/`demo`. Do not treat `docker compose up` as a production cluster.
+
+A production deployment must set `cluster { production_profile on; }`, declare `tls { certificate; key; }` on internode, replication, and tenant listeners, and provision principals through admin HTTP. Production profile refuses plaintext internode/replication startup unless `allow_plaintext_internode_lab_override` is explicitly enabled. The lab override stays off in production packaging.
+
 Builds `spacestoraged` / `spacestorage` when the stack starts and runs a three-node cluster (`db-a` bootstrap, `db-b` / `db-c` join with one-time tokens).
 
 ```bash

@@ -162,7 +162,7 @@ async fn create_replicated(engine: &Arc<ColumnarEngine>, sql: &str) {
     )))
     .with_columnar(ops);
     session.namespace = "default".into();
-    session.principal = Some("alice".into());
+    session.principal = Some("admin".into());
     match execute_sql_async(&mut session, sql).await {
         ClickHouseReply::Ok => {}
         other => panic!("{sql}: {other:?}"),

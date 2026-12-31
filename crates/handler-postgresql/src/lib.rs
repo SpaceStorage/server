@@ -10,7 +10,10 @@ mod sql;
 mod vector;
 mod wire;
 
-pub use auth::{UserStore, refuse_database_open};
+pub use auth::{
+    UserStore, refuse_database_open, refuse_database_open_with_admin,
+    refuse_tenant_login_with_admin,
+};
 pub use serve::{exec_sql_sync, serve};
 pub use sql::{
     ExecError, ExecResult, SharedCatalog, SqlSessionSettings, execute_sql,
@@ -22,6 +25,7 @@ pub const WIRE_VERSION: &str = "3.0";
 
 use spacestorage_compat::{DialectProfile, LimitServices};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
@@ -42,7 +46,20 @@ pub struct PostgresqlHandler {
     pub vector: Option<spacestorage_query::capability::SharedVectorCapability>,
     /// Wired `030` commit service for committed PostgreSQL document rows.
     pub commit: Option<Arc<dyn spacestorage_commit::CommitService>>,
+    /// `031` FR-021 cumulative frontend message cap.
+    pub max_message_bytes: u64,
+    /// `031` FR-022 idle close after authentication completes.
+    pub idle_timeout: Duration,
+    /// Awaited before each frontend message (`031` FR-009).
+    pub identity_refresh: Option<IdentityRefresh>,
 }
+
+/// Awaited cluster-identity refresh installed by the node adapter.
+pub type IdentityRefresh = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl PostgresqlHandler {
     pub fn new(catalog: SharedCatalog, users: Arc<UserStore>) -> Self {
@@ -72,7 +89,25 @@ impl PostgresqlHandler {
             tenancy: None,
             vector: None,
             commit: None,
+            max_message_bytes: 64 * 1024 * 1024,
+            idle_timeout: Duration::from_secs(5 * 60),
+            identity_refresh: None,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_protocol_limits(
+        mut self,
+        max_message_bytes: u64,
+        idle_timeout: Duration,
+    ) -> Self {
+        self.max_message_bytes = max_message_bytes;
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     /// Wire a shared vector capability into the session (020 T108; FR-131). The
@@ -139,6 +174,9 @@ impl PostgresqlHandler {
             self.tenancy.clone(),
             self.vector.clone(),
             self.commit.clone(),
+            self.max_message_bytes,
+            self.idle_timeout,
+            self.identity_refresh.clone(),
         )
         .await;
     }

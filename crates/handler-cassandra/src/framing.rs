@@ -115,6 +115,7 @@ pub struct WireCodec {
     /// Bytes of an envelope whose body has not fully arrived (v5 frames may end
     /// mid-envelope).
     pending_envelopes: Vec<u8>,
+    max_body_len: usize,
 }
 
 impl Default for WireCodec {
@@ -130,6 +131,7 @@ impl WireCodec {
             major: 4,
             compression: None,
             pending_envelopes: Vec::new(),
+            max_body_len: MAX_BODY_LEN,
         }
     }
 
@@ -138,7 +140,13 @@ impl WireCodec {
             major,
             compression,
             pending_envelopes: Vec::new(),
+            max_body_len: MAX_BODY_LEN,
         }
+    }
+
+    pub fn with_max_body_len(mut self, max_body_len: usize) -> Self {
+        self.max_body_len = max_body_len.min(MAX_BODY_LEN);
+        self
     }
 
     pub fn major(&self) -> u8 {
@@ -157,7 +165,7 @@ impl WireCodec {
             self.decode_v4_compressed(buf)
         } else {
             let mut frames = Vec::new();
-            while let Some(frame) = try_decode_frame(buf)? {
+            while let Some(frame) = try_decode_frame_limited(buf, self.max_body_len)? {
                 frames.push(frame);
             }
             Ok(frames)
@@ -202,7 +210,7 @@ impl WireCodec {
 
     fn decode_v4_compressed(&mut self, buf: &mut BytesMut) -> Result<Vec<Frame>, FrameError> {
         let mut frames = Vec::new();
-        while let Some(mut frame) = try_decode_frame(buf)? {
+        while let Some(mut frame) = try_decode_frame_limited(buf, self.max_body_len)? {
             if frame.flags & 0x01 != 0 {
                 let compression = self.compression.expect("compressed frame without negotiation");
                 if frame.body.len() < 4 {
@@ -219,7 +227,7 @@ impl WireCodec {
                 }
                 // Refuse an oversized declaration before `lz4_flex` allocates:
                 // the prefix is attacker-controlled and pre-auth.
-                if expected as usize > MAX_BODY_LEN {
+                if expected as usize > self.max_body_len {
                     return Err(FrameError::Protocol(format!(
                         "compressed body declares {expected} bytes, over MAX_BODY_LEN"
                     )));
@@ -337,21 +345,24 @@ impl WireCodec {
                 }
             }
             self.pending_envelopes.extend_from_slice(&payload);
-            frames.extend(split_envelopes(&mut self.pending_envelopes)?);
+            frames.extend(split_envelopes(
+                &mut self.pending_envelopes,
+                self.max_body_len,
+            )?);
         }
         Ok(frames)
     }
 }
 
 /// Parse every complete envelope out of a byte stream, keeping any partial one.
-fn split_envelopes(bytes: &mut Vec<u8>) -> Result<Vec<Frame>, FrameError> {
+fn split_envelopes(bytes: &mut Vec<u8>, max_body_len: usize) -> Result<Vec<Frame>, FrameError> {
     let mut frames = Vec::new();
     let mut offset = 0;
     while bytes.len() >= offset + HEADER_LEN {
         let header = &bytes[offset..offset + HEADER_LEN];
         let body_len =
             u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
-        if body_len > MAX_BODY_LEN {
+        if body_len > max_body_len.min(MAX_BODY_LEN) {
             return Err(FrameError::Protocol("body too large".into()));
         }
         if bytes.len() < offset + HEADER_LEN + body_len {
@@ -372,11 +383,18 @@ fn split_envelopes(bytes: &mut Vec<u8>) -> Result<Vec<Frame>, FrameError> {
 }
 
 fn try_decode_frame(buf: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
+    try_decode_frame_limited(buf, MAX_BODY_LEN)
+}
+
+fn try_decode_frame_limited(
+    buf: &mut BytesMut,
+    max_body_len: usize,
+) -> Result<Option<Frame>, FrameError> {
     if buf.len() < HEADER_LEN {
         return Ok(None);
     }
     let body_len = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) as usize;
-    if body_len > MAX_BODY_LEN {
+    if body_len > max_body_len.min(MAX_BODY_LEN) {
         return Err(FrameError::Protocol("body too large".into()));
     }
     let total = HEADER_LEN + body_len;
@@ -607,7 +625,7 @@ mod tests {
         // must never be handed to the dispatcher.
         let env = encode_frame(VERSION_V5, 3, OP_QUERY, 0, b"unfinished");
         let mut bytes = env[..env.len() - 3].to_vec();
-        let frames = split_envelopes(&mut bytes).unwrap();
+        let frames = split_envelopes(&mut bytes, MAX_BODY_LEN).unwrap();
         assert!(frames.is_empty(), "a partial envelope must not be executed");
         assert_eq!(
             bytes.as_slice(),
@@ -621,7 +639,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&complete);
         bytes.extend_from_slice(&env[..env.len() - 3]);
-        let frames = split_envelopes(&mut bytes).unwrap();
+        let frames = split_envelopes(&mut bytes, MAX_BODY_LEN).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].body, b"done");
         assert_eq!(
@@ -634,7 +652,7 @@ mod tests {
         let mut header = vec![VERSION_V5, 0, 0, 1, OP_QUERY];
         header.extend_from_slice(&((MAX_BODY_LEN as u32) + 1).to_be_bytes());
         let mut bytes = header;
-        let err = split_envelopes(&mut bytes).unwrap_err();
+        let err = split_envelopes(&mut bytes, MAX_BODY_LEN).unwrap_err();
         assert!(matches!(err, FrameError::Protocol(_)), "{err:?}");
 
         // The codec keeps the partial envelope in `pending_envelopes` between

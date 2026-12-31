@@ -56,6 +56,8 @@ pub fn redis_session(lab: &LabNode, container: &str) -> SessionState {
     session.limit_services = LimitServices::built_in();
     session.container = container.into();
     session.commit = Some(commit_service(lab));
+    session.write_quorum = "one".into();
+    session.read_quorum = "one".into();
     session
 }
 
@@ -66,6 +68,7 @@ pub fn one_node_pg_settings() -> SqlSessionSettings {
         read_consistency: Some(QuorumLevel::One),
         write_consistency: Some(QuorumLevel::One),
         idempotency_key: None,
+        cluster_admin: false,
     }
 }
 

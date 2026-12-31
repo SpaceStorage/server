@@ -122,13 +122,30 @@ impl MultipartRegistry {
     }
 
     pub fn list_for_bucket(&self, bucket: &str, namespace: &str) -> Vec<(String, String, String)> {
-        self.uploads
-            .iter()
-            .filter(|(_, u)| {
-                u.bucket == bucket && (namespace.is_empty() || u.namespace == namespace)
-            })
-            .map(|(id, u)| (u.key.clone(), id.clone(), String::new()))
-            .collect()
+        let mut out = Vec::new();
+        self.for_each_for_bucket(bucket, namespace, |row| out.push(row));
+        out
+    }
+
+    /// Invoke `visit` for each in-memory upload in `bucket` without collecting them.
+    pub fn for_each_for_bucket(
+        &self,
+        bucket: &str,
+        namespace: &str,
+        mut visit: impl FnMut((String, String, String)),
+    ) {
+        for (id, u) in &self.uploads {
+            if u.bucket == bucket && (namespace.is_empty() || u.namespace == namespace) {
+                visit((u.key.clone(), id.clone(), String::new()));
+            }
+        }
+    }
+
+    /// Whether any in-memory upload targets `bucket` without collecting them all.
+    pub fn bucket_has_upload(&self, bucket: &str, namespace: &str) -> bool {
+        self.uploads.values().any(|u| {
+            u.bucket == bucket && (namespace.is_empty() || u.namespace == namespace)
+        })
     }
 
     pub fn contains(&self, upload_id: &str) -> bool {

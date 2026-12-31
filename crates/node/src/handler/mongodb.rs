@@ -5,11 +5,15 @@
 //! binary refuses `handler mongodb` at validation time (`entrypoint_unknown_handler`);
 //! the crate is still linked so `built_handler_names()` reports it.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use spacestorage_compat::LimitServices;
-use spacestorage_handler_mongodb::{MongoDbAuth, MongoDbHandler};
+use spacestorage_handler_mongodb::{
+    MongoDbAuth, MongoDbHandler,
+    rename::RenamePolicy,
+};
 use spacestorage_types::ContainerCatalog;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +21,7 @@ use crate::handler::{ClientStream, Handler};
 
 pub struct MongoDbPortHandler {
     inner: MongoDbHandler,
+    node: std::sync::Weak<crate::Node>,
 }
 
 impl MongoDbPortHandler {
@@ -29,7 +34,33 @@ impl MongoDbPortHandler {
         auth: Arc<MongoDbAuth>,
         limit_services: LimitServices,
     ) -> Self {
-        speak(MongoDbHandler::with_limits(catalog, auth, limit_services))
+        Self {
+            inner: {
+                let mut h = MongoDbHandler::with_limits(catalog, auth, limit_services);
+                h.profile = super::client_dialect();
+                h
+            },
+            node: std::sync::Weak::new(),
+        }
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.with_idle_timeout(idle_timeout);
+        self
+    }
+
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
     }
 
     /// `030` phase 8: wire the node's commit service for durable document rows.
@@ -38,14 +69,14 @@ impl MongoDbPortHandler {
         self
     }
 
+    pub fn with_rename_policy(mut self, policy: RenamePolicy) -> Self {
+        self.inner = self.inner.with_rename_policy(policy);
+        self
+    }
+
     pub(crate) fn auth(&self) -> &Arc<MongoDbAuth> {
         &self.inner.auth
     }
-}
-
-fn speak(mut inner: MongoDbHandler) -> MongoDbPortHandler {
-    inner.profile = super::client_dialect();
-    MongoDbPortHandler { inner }
 }
 
 #[async_trait]
@@ -63,6 +94,14 @@ impl Handler for MongoDbPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
         self.inner.serve(stream, cancel).await;
     }
 
@@ -79,6 +118,17 @@ pub fn bootstrap_mongodb_auth() -> Arc<MongoDbAuth> {
         BOOTSTRAP_LOGIN,
         BOOTSTRAP_PASSWORD,
         &[BOOTSTRAP_NAMESPACE],
+    ))
+}
+
+/// Fail-closed MongoDB auth: shared projection store, no lab bootstrap login (`031`).
+pub fn production_mongodb_auth(
+    principals: Arc<spacestorage_authz::PrincipalStore>,
+    projected_bindings: Arc<RwLock<HashMap<String, Vec<String>>>>,
+) -> Arc<MongoDbAuth> {
+    Arc::new(MongoDbAuth::with_projected_bindings(
+        principals,
+        Some(projected_bindings),
     ))
 }
 

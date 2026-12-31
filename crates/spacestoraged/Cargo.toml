@@ -20,7 +20,7 @@ ch-failpoints = ["spacestorage-node/ch-failpoints"]
 
 [dependencies]
 spacestorage-config = { path = "../config" }
-spacestorage-node = { path = "../node", features = ["tenancy-quotas", "suite-a-demo-auth"] }
+spacestorage-node = { path = "../node", features = ["tenancy-quotas"] }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -42,7 +42,13 @@ hmac = { workspace = true }
 sha2 = { workspace = true }
 pbkdf2 = { workspace = true }
 spacestorage-handler-cassandra = { path = "../handler-cassandra" }
+spacestorage-handler-s3 = { path = "../handler-s3" }
 bytes = { workspace = true }
 spacestorage-handler-mongodb = { path = "../handler-mongodb" }
+spacestorage-storage = { path = "../storage" }
 bson = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+flate2 = { workspace = true }
+md-5 = "0.10"
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }

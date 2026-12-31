@@ -81,7 +81,11 @@ pub struct SeedEndpoint {
 
 impl SeedEndpoint {
     pub fn host_port(&self) -> String {
-        format!("{}:{}", self.address, self.port)
+        if let Some(host) = self.address.strip_prefix("tls://") {
+            format!("tls://{}:{}", host, self.port)
+        } else {
+            format!("{}:{}", self.address, self.port)
+        }
     }
 }
 

@@ -184,17 +184,29 @@ pub async fn create_committed_container(
 }
 
 /// Replica-visible row set at quorum (used by `renameCollection`, `030` T137).
+///
+/// INV-004: production (`allow_local_catalog_fallback == false`) refuses to
+/// substitute the node-local catalog when the commit service reports the
+/// container is not committed/not found. Only lab callers may opt into the
+/// local snapshot compatibility path.
 pub(crate) async fn inventory_committed_rows(
     commit: &Arc<dyn CommitService>,
     catalog: &SharedCatalog,
     namespace: &str,
     name: &str,
+    allow_local_catalog_fallback: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MongoError> {
     match commit.inventory_rows(namespace, name).await {
         Ok(rows) => Ok(rows),
-        Err(CommitError::ContainerNotCommitted) | Err(CommitError::ContainerNotFound) => Ok(
-            snapshot_catalog_rows(catalog, namespace, name).unwrap_or_default(),
-        ),
+        Err(error @ (CommitError::ContainerNotCommitted | CommitError::ContainerNotFound)) => {
+            if allow_local_catalog_fallback {
+                snapshot_catalog_rows(catalog, namespace, name).ok_or_else(|| {
+                    MongoError::namespace_not_found(&format!("{namespace}.{name}"))
+                })
+            } else {
+                Err(map_commit_error(error))
+            }
+        }
         Err(error) => Err(map_commit_error(error)),
     }
 }

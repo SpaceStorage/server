@@ -103,6 +103,9 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
         bootstrap: true,
         seed: None,
         join_token: None,
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+    limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
     };
     let a = cluster.spawn(&bootstrap);
     cluster.wait_ready(a);
@@ -115,6 +118,9 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
             bootstrap: false,
             seed: Some("db-a".into()),
             join_token: Some(admin_a.mint_join_token("db-b")),
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
         NodePlan {
             name: "db-c".into(),
@@ -122,6 +128,9 @@ fn boot_three(root: &tempfile::TempDir) -> Cluster {
             bootstrap: false,
             seed: Some("db-a".into()),
             join_token: Some(admin_a.mint_join_token("db-c")),
+        production_profile: false,
+            transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         },
     ];
     for index in cluster.spawn_all(&joiners) {

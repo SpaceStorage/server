@@ -162,9 +162,20 @@ fn plan(
             | spacestorage_chsql::ast::StatementKind::RenameTable { .. }
             | spacestorage_chsql::ast::StatementKind::ExchangeTables { .. }
     );
-    session
-        .authorize_columnar(addressed, write)
-        .map_err(PlanFailure::Wire)?;
+    let constant_select = matches!(
+        &parsed.node,
+        spacestorage_chsql::ast::StatementKind::Select(select)
+            if matches!(select.from, spacestorage_chsql::ast::FromSource::None)
+    );
+    if constant_select {
+        session
+            .authorize_constant_select(addressed)
+            .map_err(PlanFailure::Wire)?;
+    } else {
+        session
+            .authorize_columnar(addressed, write)
+            .map_err(PlanFailure::Wire)?;
+    }
     let produces_rows = match &parsed.node {
         spacestorage_chsql::ast::StatementKind::Select(_) => true,
         spacestorage_chsql::ast::StatementKind::Explain { statement, .. } => matches!(
@@ -417,7 +428,7 @@ impl sema::TableResolver for CatalogResolver<'_> {
             // trusts a declared definer.
             None => true,
             Some(auth) => {
-                principal == "admin"
+                auth.is_cluster_admin(principal)
                     || auth
                         .principals()
                         .get(principal)

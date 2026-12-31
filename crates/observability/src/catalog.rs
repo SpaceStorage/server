@@ -419,6 +419,13 @@ pub const COMPAT_FAMILIES: &[FamilyMeta] = &[fam!(
     "MUST NOT verb refused by the compatibility matrix."
 )];
 
+/// Redis pub/sub (`031` FR-023): slow subscriber disconnects.
+pub const REDIS_PUBSUB_FAMILIES: &[FamilyMeta] = &[fam!(
+    "spacestorage_redis_pubsub_slow_disconnect_total",
+    Counter,
+    "Redis pub/sub subscribers disconnected because the push queue was full."
+)];
+
 /// MongoDB entrypoint (`026` T098): additive series with `namespace` and `op`
 /// labels. Command text and document bodies are never labels.
 pub const MONGODB_FAMILIES: &[FamilyMeta] = &[
@@ -751,6 +758,7 @@ pub fn all_families() -> Vec<&'static FamilyMeta> {
         .chain(COMM_FAMILIES.iter())
         .chain(REPLICATION_FAMILIES.iter())
         .chain(COMPAT_FAMILIES.iter())
+        .chain(REDIS_PUBSUB_FAMILIES.iter())
         .chain(MONGODB_FAMILIES.iter())
         .chain(API_FAMILIES.iter())
         .chain(JOB_FAMILIES.iter())

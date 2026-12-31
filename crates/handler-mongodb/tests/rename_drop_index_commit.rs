@@ -146,6 +146,78 @@ impl CommitService for CatalogRowsCommit {
     }
 }
 
+
+/// Wraps `CatalogRowsCommit` but makes `inventory_rows` fail for one or all
+/// containers, so production/local-catalog fallback behavior can be tested
+/// independently of the local projection.
+struct FailingInventoryCommit {
+    inner: Arc<CatalogRowsCommit>,
+    container: Option<String>,
+    kind: &'static str,
+}
+
+#[async_trait]
+impl CommitService for FailingInventoryCommit {
+    async fn commit(&self, req: CommitRequest) -> Result<Committed, CommitError> {
+        self.inner.commit(req).await
+    }
+
+    async fn read_point(
+        &self,
+        req: spacestorage_commit::ReadRequest,
+    ) -> Result<spacestorage_commit::ReadResult, CommitError> {
+        self.inner.read_point(req).await
+    }
+
+    async fn replica_view(
+        &self,
+        namespace: &str,
+        container: &str,
+    ) -> Result<ReplicaView, CommitError> {
+        self.inner.replica_view(namespace, container).await
+    }
+
+    async fn create_container(
+        &self,
+        def: ContainerDefinitionRecord,
+    ) -> Result<ContainerId, CommitError> {
+        self.inner.create_container(def).await
+    }
+
+    async fn drop_container(&self, namespace: &str, container: &str) -> Result<(), CommitError> {
+        self.inner.drop_container(namespace, container).await
+    }
+
+    async fn inventory_rows(
+        &self,
+        namespace: &str,
+        container: &str,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommitError> {
+        if self
+            .container
+            .as_deref()
+            .is_none_or(|failed| failed == container)
+        {
+            return Err(match self.kind {
+                "not_committed" => CommitError::ContainerNotCommitted,
+                "not_found" => CommitError::ContainerNotFound,
+                other => panic!("unknown inventory failure kind {other}"),
+            });
+        }
+        self.inner.inventory_rows(namespace, container).await
+    }
+}
+
+fn seed_doc_row(catalog: &SharedCatalog, id: ContainerId, key: &str) -> Vec<u8> {
+    let bytes = doc! { "_id": key, "v": 1i32 }.to_vec().expect("encode");
+    catalog
+        .write()
+        .unwrap()
+        .put_committed(id, key.as_bytes(), &bytes, false)
+        .expect("seed row");
+    bytes
+}
+
 fn committed_version_stub(tombstone: bool) -> CommittedVersion {
     CommittedVersion {
         op_id: Uuid::from_u128(7),
@@ -267,6 +339,7 @@ async fn rename_recommit_failure_leaves_source_readable() {
     let renamed = command::rename_collection(
         &catalog,
         Some(commit),
+        spacestorage_handler_mongodb::rename::RenamePolicy::default(),
         "demo",
         "src",
         "demo",
@@ -556,4 +629,237 @@ async fn ttl_sweep_failure_keeps_expired_document() {
         "expired row stays projected when delete commit is refused"
     );
     assert_eq!(catalog.read().unwrap().uncommitted_put_count(), 0);
+}
+
+/// `031` INV-004 / FR-012: in production, a rename whose replica-visible
+/// inventory is unavailable (`ContainerNotCommitted` or `ContainerNotFound`)
+/// MUST fail with MongoDB `NamespaceNotFound` (26) and MUST NOT substitute the
+/// node-local catalog snapshot, even though the local projection still has the
+/// source rows.
+#[tokio::test]
+async fn rename_production_refuses_local_catalog_fallback_when_inventory_unavailable() {
+    for kind in ["not_committed", "not_found"] {
+        let (catalog, id) = docs_catalog();
+        seed_doc_row(&catalog, id, "row-a");
+        let inner = Arc::new(CatalogRowsCommit {
+            catalog: Arc::clone(&catalog),
+            fail_puts_to: None,
+            fail_drops: false,
+        });
+        let commit: Arc<dyn CommitService> = Arc::new(FailingInventoryCommit {
+            inner,
+            container: None,
+            kind,
+        });
+        let renamed = command::rename_collection(
+            &catalog,
+            Some(commit),
+            spacestorage_handler_mongodb::rename::RenamePolicy {
+                mode: spacestorage_handler_mongodb::rename::RenameInventoryMode::Committed,
+                production_profile: true,
+            },
+            "demo",
+            "src",
+            "demo",
+            "dst",
+            false,
+        )
+        .await;
+        assert_eq!(
+            renamed.get_f64("ok").unwrap_or(0.0),
+            0.0,
+            "{kind}: rename must fail: {renamed:?}"
+        );
+        assert_eq!(
+            renamed.get_i32("code").ok(),
+            Some(26),
+            "{kind}: expected NamespaceNotFound 26, got {renamed:?}"
+        );
+        let cat = catalog.read().unwrap();
+        assert!(
+            cat.describe("demo", "src").is_ok(),
+            "{kind}: source collection must remain after refused rename"
+        );
+        assert!(
+            cat.get(id, "row-a").unwrap().is_some(),
+            "{kind}: source row must remain readable"
+        );
+        assert!(
+            cat.describe("demo", "dst").is_err(),
+            "{kind}: target collection must not be created on refused rename"
+        );
+    }
+}
+
+/// `031` INV-004 / FR-012: a sidecar index container whose committed inventory
+/// is unavailable must also fail production rename without local fallback and
+/// leave both the source collection and its index sidecar intact.
+#[tokio::test]
+async fn rename_production_sidecar_inventory_failure_does_not_fall_back() {
+    let (catalog, id) = docs_catalog();
+    let inner = Arc::new(CatalogRowsCommit {
+        catalog: Arc::clone(&catalog),
+        fail_puts_to: None,
+        fail_drops: false,
+    });
+    let commit: Arc<dyn CommitService> = Arc::clone(&inner) as Arc<dyn CommitService>;
+    let index_reply = command::create_indexes(
+        &catalog,
+        Some(Arc::clone(&commit)),
+        "demo",
+        "src",
+        &doc! {
+            "createIndexes": "src",
+            "indexes": [ doc! { "key": { "tag": 1i32 }, "name": "tag_1" } ],
+        },
+        "ONE",
+    )
+    .await;
+    assert_eq!(index_reply.get_f64("ok").unwrap(), 1.0, "{index_reply:?}");
+    let limits = spacestorage_compat::LimitServices::built_in();
+    let insert = command::insert(
+        &catalog,
+        &limits,
+        Some(Arc::clone(&commit)),
+        "demo",
+        "src",
+        &[doc! { "_id": "x", "tag": "alpha" }],
+        true,
+        &doc! { "writeConcern": { "w": 1i32 } },
+    )
+    .await;
+    assert_eq!(insert.get_f64("ok").unwrap(), 1.0, "{insert:?}");
+    let sidecar_name = spacestorage_query::document_scan::index_sidecar_name("src");
+    assert!(
+        catalog.read().unwrap().describe("demo", &sidecar_name).is_ok(),
+        "sidecar container must exist locally before rename"
+    );
+
+    let failing: Arc<dyn CommitService> = Arc::new(FailingInventoryCommit {
+        inner: Arc::clone(&inner),
+        container: Some(sidecar_name.clone()),
+        kind: "not_committed",
+    });
+    let renamed = command::rename_collection(
+        &catalog,
+        Some(failing),
+        spacestorage_handler_mongodb::rename::RenamePolicy {
+            mode: spacestorage_handler_mongodb::rename::RenameInventoryMode::Committed,
+            production_profile: true,
+        },
+        "demo",
+        "src",
+        "demo",
+        "dst",
+        false,
+    )
+    .await;
+    assert_eq!(
+        renamed.get_f64("ok").unwrap_or(0.0),
+        0.0,
+        "sidecar inventory failure must fail rename: {renamed:?}"
+    );
+    assert_eq!(
+        renamed.get_i32("code").ok(),
+        Some(26),
+        "expected NamespaceNotFound 26, got {renamed:?}"
+    );
+    let cat = catalog.read().unwrap();
+    assert!(cat.describe("demo", "src").is_ok(), "source must remain");
+    assert!(
+        cat.describe("demo", &sidecar_name).is_ok(),
+        "source sidecar must remain"
+    );
+    assert!(cat.get(id, "x").unwrap().is_some(), "source row must remain");
+    assert!(
+        cat.describe("demo", "dst").is_err(),
+        "target collection must not be created"
+    );
+}
+
+/// `031` INV-004 / FR-012: the historical local-catalog fallback remains
+/// available only to non-production labs; lab rename succeeds from the local
+/// projection when the commit service reports no committed container record.
+#[tokio::test]
+async fn rename_lab_allows_local_catalog_fallback_when_inventory_unavailable() {
+    let (catalog, id) = docs_catalog();
+    let bytes = seed_doc_row(&catalog, id, "row-a");
+    let inner = Arc::new(CatalogRowsCommit {
+        catalog: Arc::clone(&catalog),
+        fail_puts_to: None,
+        fail_drops: false,
+    });
+    let commit: Arc<dyn CommitService> = Arc::new(FailingInventoryCommit {
+        inner,
+        container: None,
+        kind: "not_committed",
+    });
+    let renamed = command::rename_collection(
+        &catalog,
+        Some(commit),
+        spacestorage_handler_mongodb::rename::RenamePolicy {
+            mode: spacestorage_handler_mongodb::rename::RenameInventoryMode::Committed,
+            production_profile: false,
+        },
+        "demo",
+        "src",
+        "demo",
+        "dst",
+        false,
+    )
+    .await;
+    assert_eq!(
+        renamed.get_f64("ok").unwrap_or(0.0),
+        1.0,
+        "lab rename must keep local-catalog fallback: {renamed:?}"
+    );
+    let cat = catalog.read().unwrap();
+    assert!(cat.describe("demo", "src").is_err(), "source renamed away");
+    let target_id = cat
+        .describe("demo", "dst")
+        .expect("target collection")
+        .id;
+    assert_eq!(
+        cat.get(target_id, "row-a").unwrap(),
+        Some(bytes.as_slice()),
+        "target must carry the fallback row"
+    );
+}
+
+/// `031` INV-004 / FR-012: production configuration refuses the local-catalog
+/// inventory mode before any commit work, naming the configuration error.
+#[tokio::test]
+async fn rename_production_refuses_local_catalog_inventory_mode() {
+    let (catalog, id) = docs_catalog();
+    seed_doc_row(&catalog, id, "row-a");
+    let inner = Arc::new(CatalogRowsCommit {
+        catalog: Arc::clone(&catalog),
+        fail_puts_to: None,
+        fail_drops: false,
+    });
+    let renamed = command::rename_collection(
+        &catalog,
+        Some(Arc::clone(&inner) as Arc<dyn CommitService>),
+        spacestorage_handler_mongodb::rename::RenamePolicy {
+            mode: spacestorage_handler_mongodb::rename::RenameInventoryMode::LocalCatalog,
+            production_profile: true,
+        },
+        "demo",
+        "src",
+        "demo",
+        "dst",
+        false,
+    )
+    .await;
+    assert_eq!(renamed.get_f64("ok").unwrap_or(0.0), 0.0, "{renamed:?}");
+    assert!(
+        renamed
+            .get_str("errmsg")
+            .unwrap_or("")
+            .contains("rename_inventory_local_catalog_refused_in_production"),
+        "{renamed:?}"
+    );
+    let cat = catalog.read().unwrap();
+    assert!(cat.describe("demo", "src").is_ok(), "source must remain");
+    assert!(cat.describe("demo", "dst").is_err(), "target must not exist");
 }

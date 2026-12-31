@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use spacestorage_clocks::HlcStamp;
 use spacestorage_placement::{DescribeSnapshot, PlacementEvent, apply_placement_event};
 use spacestorage_query::distributed::{DdlTaskStatus, DistributedDdlTaskView, ReplicatedPart};
+use spacestorage_authz::{AccessKeyRecord, PrincipalRecord};
 use spacestorage_tenancy::roles::{Role, RoleBinding};
 use spacestorage_tenancy::{NamespaceRecord, TenancyOp};
 use spacestorage_types::ContainerDefinitionRecord;
@@ -212,6 +213,10 @@ pub struct ReplicationGroupRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterState {
+    /// Not part of the durable cluster document. `cluster_snapshot` stamps the
+    /// apply generation so a later identity projection can reject a stale copy.
+    #[serde(skip, default)]
+    pub projection_generation: u64,
     pub cluster_uuid: Uuid,
     pub cluster_name: String,
     pub members: BTreeMap<Uuid, MemberRecord>,
@@ -279,6 +284,15 @@ pub struct ClusterState {
     /// At most one active drain/rebalance plan per container (`029`).
     #[serde(default)]
     pub plans: BTreeMap<Uuid, ContainerPlan>,
+    /// Durable tenant and admin principals (`031` US5).
+    #[serde(default)]
+    pub principals: BTreeMap<Uuid, PrincipalRecord>,
+    /// Cluster-visible admin session revocations (`031` FR-014).
+    #[serde(default)]
+    pub session_revocations: BTreeMap<[u8; 32], u64>,
+    /// Durable protocol access keys projected into S3/OpenSearch (`031` FR-012).
+    #[serde(default)]
+    pub access_keys: BTreeMap<String, AccessKeyRecord>,
     pub voter_set: VoterSet,
     pub exclusive_data: bool,
     pub hlc: HlcStamp,
@@ -314,6 +328,7 @@ impl ClusterState {
         );
         let voter_set = VoterSet::singleton(GroupId::Cluster, self_id).expect("singleton odd");
         Self {
+            projection_generation: 0,
             cluster_uuid,
             cluster_name: cluster_name.into(),
             members,
@@ -340,6 +355,9 @@ impl ClusterState {
             plans: BTreeMap::new(),
             voter_set,
             exclusive_data: false,
+            principals: BTreeMap::new(),
+            session_revocations: BTreeMap::new(),
+            access_keys: BTreeMap::new(),
             hlc: HlcStamp {
                 domain_id: "cluster".into(),
                 physical_micros: spacestorage_clocks::stamp::wall_micros(),
@@ -612,6 +630,32 @@ pub enum ClusterOp {
         /// When true, rebalance in-plan retire (phase `joined`, scan finished).
         #[serde(default)]
         rebalance_retire: bool,
+    },
+    UpsertPrincipal {
+        record: PrincipalRecord,
+    },
+    DisablePrincipal {
+        id: Uuid,
+    },
+    RevokeSession {
+        token_hash: [u8; 32],
+        revoked_at_micros: u64,
+    },
+    /// Delete a principal and its protocol access keys (`031` FR-008).
+    DeletePrincipal {
+        id: Uuid,
+    },
+    /// Create or rotate a durable protocol access key (`031` FR-012).
+    UpsertAccessKey {
+        record: AccessKeyRecord,
+    },
+    /// Revoke one protocol access key; it disappears from the projection.
+    RevokeAccessKey {
+        access_key_id: String,
+    },
+    /// Delete one protocol access key (same durable removal as revoke).
+    DeleteAccessKey {
+        access_key_id: String,
     },
 }
 
@@ -1058,6 +1102,35 @@ impl ClusterState {
                 {
                     self.key_leases.remove(&(container_id, key));
                 }
+            }
+            ClusterOp::UpsertPrincipal { record } => {
+                self.principals.insert(record.id, record);
+            }
+            ClusterOp::DisablePrincipal { id } => {
+                if let Some(record) = self.principals.get_mut(&id) {
+                    record.enabled = false;
+                }
+            }
+            ClusterOp::RevokeSession {
+                token_hash,
+                revoked_at_micros,
+            } => {
+                self.session_revocations
+                    .insert(token_hash, revoked_at_micros);
+            }
+            ClusterOp::DeletePrincipal { id } => {
+                if let Some(removed) = self.principals.remove(&id) {
+                    let login = removed.login.as_str();
+                    self.access_keys.retain(|_, key| key.login != login);
+                }
+            }
+            ClusterOp::UpsertAccessKey { record } => {
+                self.access_keys
+                    .insert(record.access_key_id.clone(), record);
+            }
+            ClusterOp::RevokeAccessKey { access_key_id }
+            | ClusterOp::DeleteAccessKey { access_key_id } => {
+                self.access_keys.remove(&access_key_id);
             }
             ClusterOp::SetReplicaList { .. }
             | ClusterOp::UpsertPlan { .. }
@@ -1690,5 +1763,112 @@ mod tests {
         let decoded: ClusterState = serde_json::from_value(value).unwrap();
         assert!(decoded.containers.is_empty());
         assert!(decoded.key_leases.is_empty());
+    }
+
+    #[test]
+    fn old_cluster_state_without_principal_maps_decodes_into_empty_maps() {
+        let mut value =
+            serde_json::to_value(ClusterState::bootstrap(Uuid::nil(), "c", Uuid::nil(), "n1"))
+                .unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("principals");
+        obj.remove("session_revocations");
+        obj.remove("access_keys");
+        let decoded: ClusterState = serde_json::from_value(value).unwrap();
+        assert!(decoded.principals.is_empty());
+        assert!(decoded.session_revocations.is_empty());
+        assert!(decoded.access_keys.is_empty());
+    }
+
+    fn sample_principal(id: Uuid, login: &str, ns: Option<Uuid>) -> PrincipalRecord {
+        use spacestorage_authz::LoginName;
+        PrincipalRecord {
+            id,
+            login: LoginName::parse(login).unwrap(),
+            scram: spacestorage_authz::principal::ScramVerifier {
+                salt: vec![1],
+                iterations: 4096,
+                stored_key: vec![2; 32],
+                server_key: vec![3; 32],
+            },
+            basic: None,
+            digest_ha1: Default::default(),
+            credential_generation: 1,
+            enabled: true,
+            bootstrap: false,
+            namespace_binding: ns,
+            cluster_admin: false,
+        }
+    }
+
+    #[test]
+    fn principal_upsert_disable_revoke_ordering() {
+        let self_id = Uuid::nil();
+        let mut st = ClusterState::bootstrap(Uuid::nil(), "c", self_id, "n1");
+        let hlc = test_hlc(self_id);
+        let pid = Uuid::from_u128(42);
+        let ns = Uuid::from_u128(99);
+        let record = sample_principal(pid, "tenant1", Some(ns));
+        st.apply(ClusterOp::UpsertPrincipal { record: record.clone() }, hlc.clone());
+        assert_eq!(st.principals.get(&pid).unwrap().enabled, true);
+
+        st.apply(ClusterOp::DisablePrincipal { id: pid }, hlc.clone());
+        assert_eq!(st.principals.get(&pid).unwrap().enabled, false);
+
+        let mut rotated = record.clone();
+        rotated.credential_generation = 2;
+        rotated.enabled = true;
+        st.apply(ClusterOp::UpsertPrincipal { record: rotated }, hlc.clone());
+        assert_eq!(st.principals.get(&pid).unwrap().credential_generation, 2);
+
+        let hash = [7u8; 32];
+        st.apply(
+            ClusterOp::RevokeSession {
+                token_hash: hash,
+                revoked_at_micros: 123,
+            },
+            hlc.clone(),
+        );
+        assert_eq!(st.session_revocations.get(&hash), Some(&123));
+
+        let key = |secret: &str| spacestorage_authz::AccessKeyRecord {
+            access_key_id: "AKIA123".into(),
+            secret: secret.into(),
+            namespace: Some("demo".into()),
+            session_token: None,
+            grants: spacestorage_authz::Verb::READ,
+            login: "tenant1".into(),
+        };
+        st.apply(
+            ClusterOp::UpsertAccessKey { record: key("first-secret") },
+            hlc.clone(),
+        );
+        assert_eq!(st.access_keys.get("AKIA123").unwrap().secret, "first-secret");
+        st.apply(
+            ClusterOp::UpsertAccessKey { record: key("rotated-secret") },
+            hlc.clone(),
+        );
+        assert_eq!(st.access_keys.get("AKIA123").unwrap().secret, "rotated-secret");
+        st.apply(
+            ClusterOp::RevokeAccessKey { access_key_id: "AKIA123".into() },
+            hlc.clone(),
+        );
+        assert!(st.access_keys.is_empty());
+        st.apply(
+            ClusterOp::UpsertAccessKey { record: key("deletable") },
+            hlc.clone(),
+        );
+        st.apply(
+            ClusterOp::DeleteAccessKey { access_key_id: "AKIA123".into() },
+            hlc.clone(),
+        );
+        assert!(st.access_keys.is_empty());
+        st.apply(
+            ClusterOp::UpsertAccessKey { record: key("bound-to-principal") },
+            hlc.clone(),
+        );
+        st.apply(ClusterOp::DeletePrincipal { id: pid }, hlc);
+        assert!(!st.principals.contains_key(&pid));
+        assert!(st.access_keys.is_empty());
     }
 }

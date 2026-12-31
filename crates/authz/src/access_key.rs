@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 
 use crate::permission::Verb;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessKeyRecord {
     pub access_key_id: String,
     pub secret: String,
@@ -43,16 +44,34 @@ impl AccessKeyStore {
     /// Resolve a bearer token against the same key registry (`023` T187): the
     /// token is the record's `session_token`, never a second credential store.
     pub fn lookup_session(&self, session_token: &str) -> Option<AccessKeyRecord> {
-        self.by_id
-            .read()
-            .values()
-            .find(|record| record.session_token.as_deref() == Some(session_token))
-            .cloned()
+        use subtle::ConstantTimeEq;
+        let presented = session_token.as_bytes();
+        let mut matched = None;
+        for record in self.by_id.read().values() {
+            let Some(expected) = record.session_token.as_deref() else {
+                continue;
+            };
+            if expected.len() == presented.len()
+                && expected.as_bytes().ct_eq(presented).unwrap_u8() == 1
+            {
+                matched = Some(record.clone());
+            }
+        }
+        matched
     }
 
     /// Revoke one key (`023` FR-OS-1404); `false` when it was already absent.
     pub fn revoke(&self, access_key_id: &str) -> bool {
         self.by_id.write().remove(access_key_id).is_some()
+    }
+
+    /// Replace the projection from committed cluster metadata (`031` FR-013).
+    pub fn replace_all(&self, records: impl IntoIterator<Item = AccessKeyRecord>) {
+        let mut next = HashMap::new();
+        for record in records {
+            next.insert(record.access_key_id.clone(), record);
+        }
+        *self.by_id.write() = next;
     }
 
     pub fn issue(

@@ -7,6 +7,7 @@
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Digest, Sha256};
+use super::tls::{self, ClientIo};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,15 +41,55 @@ impl PgQueryResult {
 }
 
 pub struct PgClient {
-    stream: TcpStream,
+    stream: ClientIo,
     pending: Vec<u8>,
 }
 
 impl PgClient {
+    /// Hand the authenticated socket back so an idle-close test can hold it.
+    pub fn into_stream(self) -> TcpStream {
+        self.stream.into_plain()
+    }
+}
+
+impl PgClient {
     pub fn connect(addr: SocketAddr) -> Result<Self, String> {
+        Self::connect_as(addr, "demo", "demo", "demo")
+    }
+
+    pub fn connect_as(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        database: &str,
+    ) -> Result<Self, String> {
+        Self::connect_io(addr, user, password, database, None)
+    }
+
+    pub fn connect_tls_as(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        database: &str,
+        ca_pem: &str,
+    ) -> Result<Self, String> {
+        Self::connect_io(addr, user, password, database, Some(ca_pem))
+    }
+
+    fn connect_io(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        database: &str,
+        ca_pem: Option<&str>,
+    ) -> Result<Self, String> {
         let mut last = String::new();
         for _ in 0..30 {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            let opened = match ca_pem {
+                Some(ca) => tls::connect_tls(addr, ca),
+                None => tls::connect_plain(addr),
+            };
+            match opened {
                 Ok(stream) => {
                     let mut client = Self {
                         stream,
@@ -62,22 +103,22 @@ impl PgClient {
                         .stream
                         .set_write_timeout(Some(Duration::from_secs(5)))
                         .ok();
-                    match client.authenticate() {
+                    match client.authenticate(user, password, database) {
                         Ok(()) => return Ok(client),
                         Err(error) => return Err(error),
                     }
                 }
-                Err(error) => last = error.to_string(),
+                Err(error) => last = error,
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         Err(format!("postgresql connect {addr}: {last}"))
     }
 
-    fn authenticate(&mut self) -> Result<(), String> {
+    fn authenticate(&mut self, user: &str, password: &str, database: &str) -> Result<(), String> {
         let mut body = Vec::new();
         body.extend_from_slice(&196608i32.to_be_bytes());
-        body.extend_from_slice(b"user\0demo\0database\0demo\0\0");
+        body.extend_from_slice(format!("user\0{user}\0database\0{database}\0\0").as_bytes());
         let mut startup = Vec::new();
         startup.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
         startup.extend_from_slice(&body);
@@ -107,13 +148,14 @@ impl PgClient {
                                 NEXT_NONCE.fetch_add(1, Ordering::SeqCst)
                             );
                             nonce = raw_nonce;
-                            client_first = format!("n,,n=demo,r={nonce}");
+                            client_first = format!("n,,n={user},r={nonce}");
                             self.send_sasl_initial(&client_first)?;
                         }
                         11 => {
                             server_first = String::from_utf8(payload[4..].to_vec())
                                 .map_err(|_| "server-first not utf8".to_string())?;
-                            let final_message = scram_client_final(&nonce, &server_first, "demo")?;
+                            let final_message =
+                                scram_client_final(&nonce, &server_first, user, password)?;
                             self.send_password(&final_message)?;
                         }
                         12 => {}
@@ -220,9 +262,22 @@ pub fn query(addr: SocketAddr, sql: &str) -> Result<PgQueryResult, String> {
     client.query(sql)
 }
 
+/// Open a fresh authenticated connection as an explicit principal and run one statement.
+pub fn query_as(
+    addr: SocketAddr,
+    user: &str,
+    password: &str,
+    database: &str,
+    sql: &str,
+) -> Result<PgQueryResult, String> {
+    let mut client = PgClient::connect_as(addr, user, password, database)?;
+    client.query(sql)
+}
+
 fn scram_client_final(
     client_nonce: &str,
     server_first: &str,
+    user: &str,
     password: &str,
 ) -> Result<String, String> {
     let mut salt = Vec::new();
@@ -247,7 +302,7 @@ fn scram_client_final(
             "server nonce {server_nonce} does not extend client nonce {client_nonce}"
         ));
     }
-    let client_first_bare = format!("n=demo,r={client_nonce}");
+    let client_first_bare = format!("n={user},r={client_nonce}");
     let final_without_proof = format!("c=biws,r={server_nonce}");
     let auth_message = format!("{client_first_bare},{server_first},{final_without_proof}");
     let mut salted = [0u8; 32];

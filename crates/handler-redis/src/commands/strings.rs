@@ -304,10 +304,7 @@ async fn read_get_entry(
 ) -> Result<Option<RedisEntry>, RedisReply> {
     let level = match session.read_quorum.to_ascii_lowercase().as_str() {
         "one" | "local_one" => None,
-        "two" => Some(QuorumLevel::Two),
-        "quorum" => Some(QuorumLevel::Quorum),
-        "all" => Some(QuorumLevel::All),
-        _ => None,
+        other => crate::commands::quorum_level_from_config(other),
     };
     let (Some(commit), Some(level)) = (&session.commit, level) else {
         return session.load_entry(id, key).await;

@@ -13,6 +13,7 @@ use crate::handler::{ClientStream, Handler};
 
 pub struct PostgresqlPortHandler {
     inner: PostgresqlHandler,
+    node: std::sync::Weak<crate::Node>,
 }
 
 impl PostgresqlPortHandler {
@@ -36,6 +37,7 @@ impl PostgresqlPortHandler {
                 release,
                 limit_services,
             ),
+            node: std::sync::Weak::new(),
         }
     }
 
@@ -61,13 +63,40 @@ impl PostgresqlPortHandler {
                 catalog,
             }))
             .with_tenancy(tenancy),
+            node: std::sync::Weak::new(),
         }
     }
 
     pub fn with_users(catalog: Arc<RwLock<ContainerCatalog>>, users: Arc<UserStore>) -> Self {
         Self {
             inner: PostgresqlHandler::with_release(catalog, users, builtin_release()),
+            node: std::sync::Weak::new(),
         }
+    }
+
+    /// `031` T098: production listeners authenticate against the projected
+    /// cluster `PrincipalStore` SCRAM verifiers and namespace bindings.
+    pub fn with_production_auth(
+        mut self,
+        principals: Arc<spacestorage_authz::PrincipalStore>,
+        tenancy: Arc<spacestorage_tenancy::Tenancy>,
+    ) -> Self {
+        self.inner.users = Arc::new(UserStore::production(principals, tenancy));
+        self
+    }
+
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
     }
 
     /// 020 T108: wire the shared vector engine so the pgvector surface is
@@ -83,6 +112,17 @@ impl PostgresqlPortHandler {
     /// `030` T063: inject the node's shared commit service.
     pub fn with_commit(mut self, commit: Arc<dyn spacestorage_commit::CommitService>) -> Self {
         self.inner = self.inner.with_commit(commit);
+        self
+    }
+
+    pub fn with_protocol_limits(
+        mut self,
+        max_message_bytes: u64,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .with_protocol_limits(max_message_bytes, idle_timeout);
         self
     }
 
@@ -114,6 +154,14 @@ impl Handler for PostgresqlPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
         self.inner.serve(stream, cancel).await;
     }
 

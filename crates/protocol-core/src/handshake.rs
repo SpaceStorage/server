@@ -10,6 +10,11 @@ use crate::signature::{
     DEFAULT_HANDSHAKE_TIMEOUT, ProtocolFamily, SignatureError, SignatureMatch, detect_signature,
 };
 
+/// Handshake peek bound (`031` FR-027). Signature detection must decide
+/// within this window; a client that streams bytes without a recognizable
+/// handshake cannot grow the peek buffer without limit.
+pub const DEFAULT_HANDSHAKE_PEEK_BYTES: usize = 64 * 1024;
+
 /// Read until signature decides match/mismatch or `handshake_timeout` elapses.
 ///
 /// On success returns the peeked buffer (still owned by caller to re-parse).
@@ -18,6 +23,24 @@ pub async fn peek_signature<R: AsyncRead + Unpin>(
     reader: &mut R,
     expected: ProtocolFamily,
     handshake_timeout: Duration,
+) -> Result<Vec<u8>, (SignatureError, MismatchRefusal)> {
+    peek_signature_bounded(
+        reader,
+        expected,
+        handshake_timeout,
+        DEFAULT_HANDSHAKE_PEEK_BYTES,
+    )
+    .await
+}
+
+/// Same as [`peek_signature`], but refuse once more than `max_bytes` have been
+/// retained without a signature decision. S3 uses this so a request line with
+/// no CRLF cannot grow past the HTTP header bound (`031` FR-021).
+pub async fn peek_signature_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    expected: ProtocolFamily,
+    handshake_timeout: Duration,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, (SignatureError, MismatchRefusal)> {
     let deadline = Instant::now() + handshake_timeout;
     let mut buf = Vec::with_capacity(256);
@@ -64,7 +87,20 @@ pub async fn peek_signature<R: AsyncRead + Unpin>(
                     },
                 );
             }
-            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > max_bytes {
+                    return refuse(
+                        expected,
+                        "handshake_bytes",
+                        &buf,
+                        SignatureError::Mismatch {
+                            handler: expected.as_str(),
+                            reason: "handshake_bytes",
+                        },
+                    );
+                }
+            }
             Ok(Err(_)) => {
                 return refuse(
                     expected,
@@ -173,5 +209,26 @@ mod tests {
         .await
         .expect_err("http on postgresql must mismatch");
         assert!(matches!(err.0, SignatureError::Mismatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn peek_bounded_refuses_unterminated_http_line() {
+        let data = vec![b'A'; 70 * 1024];
+        let mut cursor = std::io::Cursor::new(data);
+        let err = peek_signature_bounded(
+            &mut cursor,
+            ProtocolFamily::S3,
+            Duration::from_secs(1),
+            64 * 1024,
+        )
+        .await
+        .expect_err("unterminated line must hit the byte bound");
+        assert!(matches!(
+            err.0,
+            SignatureError::Mismatch {
+                reason: "handshake_bytes",
+                ..
+            }
+        ));
     }
 }

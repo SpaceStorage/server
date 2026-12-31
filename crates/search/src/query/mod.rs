@@ -160,6 +160,90 @@ impl SearchResponse {
         }
         body
     }
+
+    /// Same envelope as [`Self::to_json`], consuming the response so the page's
+    /// `_source` values are moved into the response instead of cloned.
+    pub fn into_json(self) -> Value {
+        let SearchResponse {
+            took_ms,
+            timed_out,
+            terminated_early,
+            shards,
+            total,
+            max_score,
+            hits,
+            aggregations,
+            scroll_id,
+            pit_id,
+        } = self;
+        let hits: Vec<Value> = hits
+            .into_iter()
+            .map(|hit| {
+                let mut body = serde_json::json!({
+                    "_index": hit.index,
+                    "_id": hit.id,
+                    "_score": hit.score,
+                    "_version": hit.version,
+                    "_seq_no": hit.seq_no,
+                    "_primary_term": hit.primary_term,
+                });
+                if let Some(source) = hit.source {
+                    body.as_object_mut()
+                        .expect("object")
+                        .insert("_source".into(), source);
+                }
+                if !hit.sort.is_empty() {
+                    body.as_object_mut()
+                        .expect("object")
+                        .insert("sort".into(), Value::Array(hit.sort));
+                }
+                if let Some(explanation) = hit.explanation {
+                    body.as_object_mut().expect("object").insert(
+                        "_explanation".into(),
+                        explanation.to_json(),
+                    );
+                }
+                body
+            })
+            .collect();
+        let mut body = serde_json::json!({
+            "took": took_ms,
+            "timed_out": timed_out,
+            "terminated_early": terminated_early,
+            "_shards": {
+                "total": shards.total,
+                "successful": shards.successful,
+                "skipped": shards.skipped,
+                "failed": shards.failed,
+                "failures": shards.failures.into_iter().map(|failure| serde_json::json!({
+                    "index": failure.index,
+                    "shard": failure.shard,
+                    "reason": failure.reason,
+                })).collect::<Vec<_>>(),
+            },
+            "hits": {
+                "total": {"value": total.value, "relation": total.relation},
+                "max_score": max_score,
+                "hits": hits,
+            },
+        });
+        if let Some(aggregations) = aggregations {
+            body.as_object_mut()
+                .expect("object")
+                .insert("aggregations".into(), aggregations);
+        }
+        if let Some(scroll_id) = scroll_id {
+            body.as_object_mut()
+                .expect("object")
+                .insert("_scroll_id".into(), Value::String(scroll_id));
+        }
+        if let Some(pit_id) = pit_id {
+            body.as_object_mut()
+                .expect("object")
+                .insert("pit_id".into(), Value::String(pit_id));
+        }
+        body
+    }
 }
 
 /// Execute one `_search` request over a pinned generation.
@@ -292,27 +376,39 @@ fn search_inner(
     if let Some(resolutions) = knn {
         context = context.with_knn(resolutions);
     }
-    let (matched, terminated_early) =
-        context.execute_limited(&query, request.terminate_after)?;
+    let sort = sort_with_tie_breaker(request);
+    let window = request.from as usize + page_size as usize;
+    let mut page = collect::PageCollector::new(
+        set,
+        &sort,
+        request.search_after.as_deref(),
+        window,
+    );
+    // Aggregations still need every match. Ordinary hit pages keep only the
+    // result window (`031` INV-005).
+    let mut agg_matches = Vec::new();
+    let terminated_early = context.for_each_match(&query, request.terminate_after, |matched| {
+        page.observe(set, mapping, &matched)?;
+        if !request.aggs.is_empty() {
+            agg_matches.push(matched);
+        }
+        Ok(())
+    })?;
     let timed_out = request
         .timeout
         .is_some_and(|timeout| started.elapsed() >= timeout);
 
-    let sort = sort_with_tie_breaker(request);
-
-    let (hits, total, max_score) = collect::collect(
+    let (ordered, total, max_score) = page.finish();
+    let hits = collect::page(
         set,
-        mapping,
         index,
         &context,
         &query,
-        &matched,
-        &sort,
-        &request.source,
+        &ordered,
         request.from,
         page_size,
+        &request.source,
         request.explain,
-        request.search_after.as_deref(),
     )?;
     let (total_value, total_relation) =
         request
@@ -324,7 +420,7 @@ fn search_inner(
     } else {
         let planned = crate::aggs::validate::plan_buckets(&request.aggs);
         crate::aggs::validate::check_plan(planned, max_buckets)?;
-        let request_bytes = crate::aggs::validate::estimate_bytes(&request.aggs, matched.len());
+        let request_bytes = crate::aggs::validate::estimate_bytes(&request.aggs, agg_matches.len());
         let field_data_bytes = planned.saturating_mul(256);
         let _budget = breakers.reserve_search(
             request.body_bytes,
@@ -335,7 +431,7 @@ fn search_inner(
             set,
             mapping,
             registry,
-            &matched,
+            &agg_matches,
             &request.aggs,
             max_buckets,
         )?)

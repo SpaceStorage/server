@@ -27,12 +27,38 @@ pub async fn effective_grant_for_caller(
     }
 }
 
+/// Principal id sentinel for a session minted from the static admin token
+/// (`POST /v1/auth/login` with the file token). Static admin sessions have no
+/// cluster principal record and are resolved to the synthetic cluster-admin
+/// grant below; any other session must resolve a live, enabled, generation-
+/// matching principal record (`031` FR-013).
+pub const STATIC_ADMIN_PRINCIPAL_ID: uuid::Uuid = uuid::Uuid::nil();
+
+pub fn is_static_admin_session(rec: &SessionToken) -> bool {
+    rec.principal_id == STATIC_ADMIN_PRINCIPAL_ID && rec.cluster_admin && rec.login == "admin"
+}
+
 pub async fn load_session_grant(node: &Node, rec: &SessionToken) -> Option<EffectiveGrant> {
-    let (enabled, current_gen) = node
-        .principals
-        .get(&rec.login)
-        .map(|p| (p.enabled, p.credential_generation))
-        .unwrap_or((true, rec.generation));
+    if is_static_admin_session(rec) {
+        return Some(EffectiveGrant {
+            principal_id: uuid::Uuid::nil(),
+            login: "admin".into(),
+            cluster_admin: true,
+            namespace_id: None,
+            namespace_name: None,
+            verbs: spacestorage_authz::Verb::ALL.bits(),
+            generation: rec.generation,
+        });
+    }
+    // Fail closed: a session whose principal record is absent (deleted, not
+    // projected on a survivor), disabled, renamed, or past its credential
+    // generation is invalid. Missing principal is treated as disabled (FR-013).
+    let record = node.principals.get_by_id(rec.principal_id)?;
+    if record.login.as_str() != rec.login {
+        return None;
+    }
+    let enabled = record.enabled;
+    let current_gen = record.credential_generation;
     let session = Session {
         principal_id: rec.principal_id,
         namespace_id: None,
@@ -147,7 +173,7 @@ pub async fn ui_session_grant(
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    let caller = super::session_auth::auth_read(headers, &node.sessions, tok.trim())
+    let caller = super::session_auth::auth_read(headers, node, tok.trim())
         .await
         .ok()?;
     let grant = effective_grant_for_caller(node, &caller).await?;

@@ -23,6 +23,7 @@
 //!   path, the query string or a tenant header.
 
 pub mod admin;
+pub mod auth;
 pub mod errors;
 pub mod handler;
 pub mod query_api;
@@ -30,7 +31,7 @@ pub mod remote;
 pub mod routing;
 
 pub use errors::{ErrorType, PrometheusError, UnsupportedWireVersion};
-pub use handler::{EngineRegistry, HttpRequest, HttpResponse, PrometheusHandler};
+pub use handler::{EngineRegistry, HttpRequest, HttpResponse, IdentityRefresh, PrometheusHandler};
 pub use routing::{RoutingRule, RoutingTable};
 
 /// The handler's name in the inventory (`021` R22).

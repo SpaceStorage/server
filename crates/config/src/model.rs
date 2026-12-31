@@ -43,7 +43,54 @@ pub struct NodeConfig {
     /// `clickhouse { … }` (`025`); defaults per quickstart §8.
     #[serde(default)]
     pub clickhouse: ClickhouseDecl,
+    /// `mongodb { rename_inventory; }` (`031`).
+    #[serde(default)]
+    pub mongodb: MongoDecl,
 }
+
+/// `mongodb.rename_inventory` (`031` contracts/resource-limits.md).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RenameInventoryMode {
+    #[default]
+    Committed,
+    LocalCatalog,
+}
+
+/// `mongodb { … }` directives (`031`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MongoDecl {
+    #[serde(default)]
+    pub rename_inventory: RenameInventoryMode,
+}
+
+impl Default for MongoDecl {
+    fn default() -> Self {
+        Self {
+            rename_inventory: RenameInventoryMode::Committed,
+        }
+    }
+}
+
+/// Frame and idle limits shared by handlers (`031` contracts/resource-limits.md).
+pub const DEFAULT_REDIS_MAX_FRAME_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_REDIS_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_REDIS_PUBSUB_QUEUE_DEPTH: u32 = 1024;
+pub const DEFAULT_POSTGRESQL_MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_POSTGRESQL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_CLICKHOUSE_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_CLICKHOUSE_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const DEFAULT_S3_MAX_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_S3_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const DEFAULT_WEBDAV_MAX_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_WEBDAV_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const DEFAULT_CASSANDRA_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_CASSANDRA_MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_MONGODB_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_OPENSEARCH_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const DEFAULT_OPENSEARCH_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_PROMETHEUS_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const DEFAULT_PROMETHEUS_MAX_REQUEST_BYTES: u64 = 64 * 1024 * 1024;
 
 impl NodeConfig {
     /// Normative 014 path is `keys.master_key_file`; `cluster.master_key_file`
@@ -137,6 +184,13 @@ pub struct ClusterDecl {
     pub controller_exclusive_data: bool,
     /// Create-if-absent by name after the cluster group is ready.
     pub starter_namespace: Option<String>,
+    /// Fail-closed credentials, listeners, TLS (`031` production profile).
+    #[serde(default)]
+    pub production_profile: bool,
+    /// When `production_profile` and internode/replication are plaintext, allow
+    /// startup only if this is true (lab override; default false).
+    #[serde(default)]
+    pub allow_plaintext_internode_lab_override: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,6 +230,10 @@ pub struct ProtocolsDecl {
     pub s3: S3ProtocolDecl,
     #[serde(default)]
     pub redis: RedisProtocolConfig,
+    #[serde(default)]
+    pub postgresql: PostgresqlProtocolDecl,
+    #[serde(default)]
+    pub clickhouse: ClickHouseProtocolDecl,
     /// `protocols { webdav { … } }` knobs (022 contracts/config-directives.md).
     #[serde(default)]
     pub webdav: WebDavProtocolDecl,
@@ -186,6 +244,12 @@ pub struct ProtocolsDecl {
     /// (`023` FR-OS-009).
     #[serde(default, alias = "elasticsearch")]
     pub opensearch: OpenSearchProtocolDecl,
+    /// `protocols { cassandra { idle_timeout; } }` (`031` FR-027).
+    #[serde(default)]
+    pub cassandra: CassandraProtocolDecl,
+    /// `protocols { mongodb { idle_timeout; } }` (`031` FR-027).
+    #[serde(default)]
+    pub mongodb: MongodbProtocolDecl,
 }
 
 impl Default for ProtocolsDecl {
@@ -193,9 +257,13 @@ impl Default for ProtocolsDecl {
         Self {
             s3: S3ProtocolDecl::default(),
             redis: RedisProtocolConfig::default(),
+            postgresql: PostgresqlProtocolDecl::default(),
+            clickhouse: ClickHouseProtocolDecl::default(),
             webdav: WebDavProtocolDecl::default(),
             prometheus: PrometheusProtocolDecl::default(),
             opensearch: OpenSearchProtocolDecl::default(),
+            cassandra: CassandraProtocolDecl::default(),
+            mongodb: MongodbProtocolDecl::default(),
         }
     }
 }
@@ -208,12 +276,73 @@ pub struct OpenSearchProtocolDecl {
     /// `elasticsearch`: `opensearch` is an input alias, never a second handler.
     #[serde(default = "default_opensearch_handler")]
     pub handler: String,
+    /// Idle close after a completed HTTP request (`031` FR-027).
+    #[serde(default = "default_opensearch_idle_timeout")]
+    pub idle_timeout: Duration,
+    #[serde(default = "default_opensearch_max_body_bytes")]
+    pub max_body_bytes: u64,
+}
+
+fn default_opensearch_idle_timeout() -> Duration {
+    DEFAULT_OPENSEARCH_IDLE_TIMEOUT
+}
+
+fn default_opensearch_max_body_bytes() -> u64 {
+    DEFAULT_OPENSEARCH_MAX_BODY_BYTES
 }
 
 impl Default for OpenSearchProtocolDecl {
     fn default() -> Self {
         Self {
             handler: default_opensearch_handler(),
+            idle_timeout: DEFAULT_OPENSEARCH_IDLE_TIMEOUT,
+            max_body_bytes: DEFAULT_OPENSEARCH_MAX_BODY_BYTES,
+        }
+    }
+}
+
+/// `protocols.cassandra` directives (`031` FR-027).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CassandraProtocolDecl {
+    #[serde(default = "default_cassandra_idle_timeout")]
+    pub idle_timeout: Duration,
+    #[serde(default = "default_cassandra_max_frame_bytes")]
+    pub max_frame_bytes: u64,
+}
+
+fn default_cassandra_idle_timeout() -> Duration {
+    DEFAULT_CASSANDRA_IDLE_TIMEOUT
+}
+
+fn default_cassandra_max_frame_bytes() -> u64 {
+    DEFAULT_CASSANDRA_MAX_FRAME_BYTES
+}
+
+impl Default for CassandraProtocolDecl {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_CASSANDRA_IDLE_TIMEOUT,
+            max_frame_bytes: DEFAULT_CASSANDRA_MAX_FRAME_BYTES,
+        }
+    }
+}
+
+/// `protocols.mongodb` directives (`031` FR-027). Distinct from the top-level
+/// `mongodb { rename_inventory; }` block.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MongodbProtocolDecl {
+    #[serde(default = "default_mongodb_idle_timeout")]
+    pub idle_timeout: Duration,
+}
+
+fn default_mongodb_idle_timeout() -> Duration {
+    DEFAULT_MONGODB_IDLE_TIMEOUT
+}
+
+impl Default for MongodbProtocolDecl {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_MONGODB_IDLE_TIMEOUT,
         }
     }
 }
@@ -223,10 +352,32 @@ fn default_opensearch_handler() -> String {
 }
 
 /// `protocols.prometheus` directives (`021` contracts/prometheus-http §4).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrometheusProtocolDecl {
     #[serde(default)]
     pub routing: PrometheusRoutingDecl,
+    #[serde(default = "default_prometheus_idle_timeout")]
+    pub idle_timeout: Duration,
+    #[serde(default = "default_prometheus_max_request_bytes")]
+    pub max_request_bytes: u64,
+}
+
+fn default_prometheus_idle_timeout() -> Duration {
+    DEFAULT_PROMETHEUS_IDLE_TIMEOUT
+}
+
+fn default_prometheus_max_request_bytes() -> u64 {
+    DEFAULT_PROMETHEUS_MAX_REQUEST_BYTES
+}
+
+impl Default for PrometheusProtocolDecl {
+    fn default() -> Self {
+        Self {
+            routing: PrometheusRoutingDecl::default(),
+            idle_timeout: DEFAULT_PROMETHEUS_IDLE_TIMEOUT,
+            max_request_bytes: DEFAULT_PROMETHEUS_MAX_REQUEST_BYTES,
+        }
+    }
 }
 
 /// Namespace-scoped label-selector routing plus the declared default.
@@ -392,6 +543,18 @@ pub struct WebDavProtocolDecl {
     pub propfind_cap: u64,
     /// Hidden per-namespace system container for the lock store.
     pub locks_container: String,
+    #[serde(default = "default_webdav_max_request_bytes")]
+    pub max_request_bytes: u64,
+    #[serde(default = "default_webdav_idle_timeout")]
+    pub idle_timeout: Duration,
+}
+
+fn default_webdav_max_request_bytes() -> u64 {
+    DEFAULT_WEBDAV_MAX_REQUEST_BYTES
+}
+
+fn default_webdav_idle_timeout() -> Duration {
+    DEFAULT_WEBDAV_IDLE_TIMEOUT
 }
 
 impl Default for WebDavProtocolDecl {
@@ -402,19 +565,101 @@ impl Default for WebDavProtocolDecl {
             lock_timeout_max: Duration::from_secs(604800),
             propfind_cap: 10_000,
             locks_container: ".webdav_locks".into(),
+            max_request_bytes: DEFAULT_WEBDAV_MAX_REQUEST_BYTES,
+            idle_timeout: DEFAULT_WEBDAV_IDLE_TIMEOUT,
         }
     }
 }
 
 /// `protocols.redis` directives (`017`). The only knob is `max_block`:
 /// `None` = stock indefinite timeout 0; `Some(d)` caps every blocking command.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RedisProtocolConfig {
     pub max_block: Option<Duration>,
     /// Set when the config declared a negative `max_block`; `validate` emits the
     /// named error (`std::time::Duration` cannot hold a negative value).
     #[serde(default)]
     pub max_block_negative: bool,
+    #[serde(default = "default_redis_max_frame_bytes")]
+    pub max_frame_bytes: u64,
+    #[serde(default = "default_redis_idle_timeout")]
+    pub idle_timeout: Duration,
+    #[serde(default = "default_redis_pubsub_queue_depth")]
+    pub pubsub_queue_depth: u32,
+}
+
+fn default_redis_max_frame_bytes() -> u64 {
+    DEFAULT_REDIS_MAX_FRAME_BYTES
+}
+
+fn default_redis_idle_timeout() -> Duration {
+    DEFAULT_REDIS_IDLE_TIMEOUT
+}
+
+fn default_redis_pubsub_queue_depth() -> u32 {
+    DEFAULT_REDIS_PUBSUB_QUEUE_DEPTH
+}
+
+impl Default for RedisProtocolConfig {
+    fn default() -> Self {
+        Self {
+            max_block: None,
+            max_block_negative: false,
+            max_frame_bytes: DEFAULT_REDIS_MAX_FRAME_BYTES,
+            idle_timeout: DEFAULT_REDIS_IDLE_TIMEOUT,
+            pubsub_queue_depth: DEFAULT_REDIS_PUBSUB_QUEUE_DEPTH,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostgresqlProtocolDecl {
+    #[serde(default = "default_postgresql_max_message_bytes")]
+    pub max_message_bytes: u64,
+    #[serde(default = "default_postgresql_idle_timeout")]
+    pub idle_timeout: Duration,
+}
+
+fn default_postgresql_max_message_bytes() -> u64 {
+    DEFAULT_POSTGRESQL_MAX_MESSAGE_BYTES
+}
+
+fn default_postgresql_idle_timeout() -> Duration {
+    DEFAULT_POSTGRESQL_IDLE_TIMEOUT
+}
+
+impl Default for PostgresqlProtocolDecl {
+    fn default() -> Self {
+        Self {
+            max_message_bytes: DEFAULT_POSTGRESQL_MAX_MESSAGE_BYTES,
+            idle_timeout: DEFAULT_POSTGRESQL_IDLE_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClickHouseProtocolDecl {
+    #[serde(default = "default_clickhouse_max_body_bytes")]
+    pub max_body_bytes: u64,
+    #[serde(default = "default_clickhouse_idle_timeout")]
+    pub idle_timeout: Duration,
+}
+
+fn default_clickhouse_max_body_bytes() -> u64 {
+    DEFAULT_CLICKHOUSE_MAX_BODY_BYTES
+}
+
+fn default_clickhouse_idle_timeout() -> Duration {
+    DEFAULT_CLICKHOUSE_IDLE_TIMEOUT
+}
+
+impl Default for ClickHouseProtocolDecl {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: DEFAULT_CLICKHOUSE_MAX_BODY_BYTES,
+            idle_timeout: DEFAULT_CLICKHOUSE_IDLE_TIMEOUT,
+        }
+    }
 }
 
 /// `protocols.s3` directives (019 contracts/config-directives.md).
@@ -425,6 +670,18 @@ pub struct S3ProtocolDecl {
     pub multipart_idle: Duration,
     pub multipart_min_part: u64,
     pub multipart_max_parts: u32,
+    #[serde(default = "default_s3_max_request_bytes")]
+    pub max_request_bytes: u64,
+    #[serde(default = "default_s3_idle_timeout")]
+    pub idle_timeout: Duration,
+}
+
+fn default_s3_max_request_bytes() -> u64 {
+    DEFAULT_S3_MAX_REQUEST_BYTES
+}
+
+fn default_s3_idle_timeout() -> Duration {
+    DEFAULT_S3_IDLE_TIMEOUT
 }
 
 impl Default for S3ProtocolDecl {
@@ -435,6 +692,8 @@ impl Default for S3ProtocolDecl {
             multipart_idle: Duration::from_secs(24 * 3600),
             multipart_min_part: 5 * 1024 * 1024,
             multipart_max_parts: 10_000,
+            max_request_bytes: DEFAULT_S3_MAX_REQUEST_BYTES,
+            idle_timeout: DEFAULT_S3_IDLE_TIMEOUT,
         }
     }
 }

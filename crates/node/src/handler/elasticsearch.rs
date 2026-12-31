@@ -22,6 +22,7 @@ pub const SEARCH_NAMESPACE: &str = "demo";
 
 pub struct ElasticsearchPortHandler {
     inner: ElasticsearchHandler,
+    node: std::sync::Weak<crate::Node>,
 }
 
 impl ElasticsearchPortHandler {
@@ -42,6 +43,48 @@ impl ElasticsearchPortHandler {
         tenancy: Arc<spacestorage_tenancy::Tenancy>,
     ) -> Self {
         speak(ElasticsearchHandler::with_limits(catalog, limit_services).with_tenancy(tenancy))
+    }
+
+    /// `031` FR-009/FR-010/FR-027: refresh the projected stores from the
+    /// control-plane snapshot before serving a production connection.
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
+    }
+
+    /// `031` FR-027: idle close on the live OpenSearch/Elasticsearch listener.
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.with_idle_timeout(idle_timeout);
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.inner = self.inner.with_max_body_bytes(max_body_bytes);
+        self
+    }
+
+    /// Bind the listener to the resolved starter/declared namespace.
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.inner = self.inner.with_namespace(namespace);
+        self
+    }
+
+    /// `031` FR-009/FR-010/FR-027: wire the projected security model.
+    pub fn with_security(
+        mut self,
+        security: Arc<spacestorage_search::security::SecurityModel>,
+    ) -> Self {
+        self.inner = self.inner.with_security(security);
+        self
     }
 
     /// 023 T064: wire the node's one search engine into this handler.
@@ -89,7 +132,10 @@ impl ElasticsearchPortHandler {
 
 fn speak(mut inner: ElasticsearchHandler) -> ElasticsearchPortHandler {
     inner.profile = super::client_dialect();
-    ElasticsearchPortHandler { inner }
+    ElasticsearchPortHandler {
+        inner,
+        node: std::sync::Weak::new(),
+    }
 }
 
 #[async_trait]
@@ -107,6 +153,14 @@ impl Handler for ElasticsearchPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
         self.inner.serve(stream, cancel).await;
     }
 
@@ -171,10 +225,15 @@ pub(crate) fn decide_search_engine(
         version_band,
         ..SearchOptions::rooted_at(index_root(cfg, config_path))
     };
+    let search_namespace = crate::resolve_listener_namespace(
+        cfg.cluster.starter_namespace.as_deref(),
+        cfg.namespaces.iter().map(|declared| declared.name.as_str()),
+        SEARCH_NAMESPACE,
+    );
     SearchEngineDecision::Build(Arc::new(IndexEngine::new(
         options,
         catalog,
-        SEARCH_NAMESPACE,
+        search_namespace,
         cfg.node_name.clone(),
         sync,
     )))

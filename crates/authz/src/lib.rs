@@ -20,6 +20,7 @@ pub use grant::{BindingView, EffectiveGrant, GrantInputs, compute_effective_gran
 pub use permission::{Authorizer, CustomRole, Resource, Verb, role_put_custom};
 pub use principal::{
     BasicVerifier, DigestHa1ByRealm, LoginName, PrincipalId, PrincipalRecord, PrincipalStore,
+    session_still_valid,
 };
 pub use session::{
     Session, SessionToken, SessionTokenStore, csrf_tokens_equal, mint_hmac_session,

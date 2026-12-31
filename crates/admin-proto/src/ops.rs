@@ -90,6 +90,46 @@ pub enum AdminOp {
         #[serde(default)]
         namespace: Option<String>,
     },
+    /// `031` INV-005: one page of replication version-log lines from disk.
+    VersionLogPage {
+        #[serde(default)]
+        after_line: Option<u64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// `031` FR-008: delete a durable cluster principal and its access keys.
+    PrincipalDelete {
+        #[serde(default)]
+        id: Option<Uuid>,
+        #[serde(default)]
+        login: Option<String>,
+    },
+    /// `031` FR-012: create a durable protocol access key.
+    AccessKeyCreate {
+        login: String,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        grants: Option<u16>,
+        #[serde(default)]
+        access_key_id: Option<String>,
+        #[serde(default)]
+        secret: Option<String>,
+        #[serde(default)]
+        session_token: Option<String>,
+    },
+    /// `031` FR-012: rotate a durable protocol access key secret.
+    AccessKeyRotate {
+        access_key_id: String,
+        #[serde(default)]
+        secret: Option<String>,
+    },
+    /// `031` FR-012: revoke a durable protocol access key.
+    AccessKeyRevoke { access_key_id: String },
+    /// `031` FR-012: delete a durable protocol access key.
+    AccessKeyDelete { access_key_id: String },
+    /// `031` FR-012: list projected protocol access keys (secrets omitted).
+    AccessKeyList,
     /// 018: mark member draining (011).
     Drain { node_id: Uuid },
     /// 018: return member to ready (011).

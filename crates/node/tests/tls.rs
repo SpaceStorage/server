@@ -98,6 +98,7 @@ fn base_cfg(
         disable_admin_http: false,
         // `025` added the `clickhouse { }` block with defaults.
         clickhouse: Default::default(),
+        mongodb: Default::default(),
         entrypoints: vec![EntrypointDecl {
             name: "admin-http".into(),
             address: "127.0.0.1".into(),

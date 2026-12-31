@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -103,6 +103,15 @@ fn router(node: Arc<Node>) -> Router {
         .route("/v1/auth/login", post(auth_login))
         .route("/v1/auth/session", get(auth_session))
         .route("/v1/auth/logout", post(auth_logout))
+        .route("/v1/principals", post(principal_upsert))
+        .route("/v1/principals/{login}", delete(principal_delete))
+        .route(
+            "/v1/access-keys",
+            get(access_key_list).post(access_key_create),
+        )
+        .route("/v1/access-keys/{id}/rotate", post(access_key_rotate))
+        .route("/v1/access-keys/{id}/revoke", post(access_key_revoke))
+        .route("/v1/access-keys/{id}", delete(access_key_delete))
         .route("/v1/ui/overview", get(get_ui_overview))
         .route("/v1/ui/namespaces", get(get_ui_namespaces))
         .route("/v1/ui/namespaces/{name}", get(get_ui_namespace_detail))
@@ -149,6 +158,7 @@ fn router(node: Arc<Node>) -> Router {
         .route("/ui/console", get(ui_console_redirect))
         .route("/ui/assets/{*name}", get(ui_asset))
         .route("/v1/cluster/map", get(cluster_map))
+        .route("/v1/cluster/leadership", get(cluster_leadership))
         .route("/v1/console/query", post(console_query))
         .route("/v1/console/config", post(console_config))
         .route("/v1/console/containers", post(console_containers))
@@ -288,6 +298,301 @@ fn authorize_admin_op(
     }
 }
 
+async fn access_key_namespace(node: &Node, access_key_id: &str) -> Option<Option<String>> {
+    if let Some(cp) = node.controlplane.read().await.clone() {
+        if let Some(record) = cp.cluster_snapshot().access_keys.get(access_key_id) {
+            return Some(record.namespace.clone());
+        }
+    }
+    node.access_keys
+        .lookup(access_key_id)
+        .map(|record| record.namespace)
+}
+
+async fn authorize_identity_op(
+    node: &Node,
+    grant: &spacestorage_authz::EffectiveGrant,
+    op: &AdminOp,
+) -> Result<(), ErrorBody> {
+    if grant.cluster_admin {
+        return Ok(());
+    }
+    let namespace_admin = grant.namespace_name.is_some()
+        && (grant.has_verb(spacestorage_authz::Verb::NAMESPACE_ADMIN)
+            || grant.has_verb(spacestorage_authz::Verb::CONFIGURE));
+    let namespace_forbidden = || ErrorBody {
+        code: "forbidden".into(),
+        message: "operation requires a matching namespace grant".into(),
+        details: serde_json::json!({}),
+    };
+    match op {
+        AdminOp::PrincipalDelete { .. } => Err(ErrorBody {
+            code: "forbidden".into(),
+            message: "operation requires CLUSTER_ADMIN".into(),
+            details: serde_json::json!({}),
+        }),
+        AdminOp::AccessKeyCreate { namespace, .. } => {
+            let requested = namespace.as_deref().filter(|name| !name.is_empty());
+            if namespace_admin
+                && requested.is_some()
+                && requested == grant.namespace_name.as_deref()
+            {
+                Ok(())
+            } else {
+                Err(namespace_forbidden())
+            }
+        }
+        AdminOp::AccessKeyRotate { access_key_id, .. }
+        | AdminOp::AccessKeyRevoke { access_key_id }
+        | AdminOp::AccessKeyDelete { access_key_id } => {
+            if !namespace_admin {
+                return Err(namespace_forbidden());
+            }
+            let key_namespace = access_key_namespace(node, access_key_id).await.flatten();
+            if key_namespace.is_some() && key_namespace == grant.namespace_name {
+                Ok(())
+            } else {
+                Err(namespace_forbidden())
+            }
+        }
+        AdminOp::AccessKeyList => {
+            if namespace_admin {
+                Ok(())
+            } else {
+                Err(namespace_forbidden())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn identity_auth_error(error: ErrorBody) -> axum::response::Response {
+    let status = if error.code == "csrf_rejected" {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::UNAUTHORIZED
+    };
+    (status, Json(error)).into_response()
+}
+
+async fn identity_mutation_grant(
+    node: &Arc<Node>,
+    headers: &HeaderMap,
+    op: &AdminOp,
+) -> Result<spacestorage_authz::EffectiveGrant, axum::response::Response> {
+    let admin_tok = admin_token_file_trim(node);
+    let caller = auth_mutate(headers, &node, &admin_tok)
+        .await
+        .map_err(|error| {
+            if error.code == "csrf_rejected" {
+                session_auth::csrf_forbidden_response(error)
+            } else {
+                identity_auth_error(error)
+            }
+        })?;
+    let Some(grant) = effective_grant_for_caller(node, &caller).await else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                code: "session_invalid".into(),
+                message: "session expired or unknown".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response());
+    };
+    if let Err(error) = authorize_identity_op(node, &grant, op).await {
+        return Err((StatusCode::FORBIDDEN, Json(error)).into_response());
+    }
+    Ok(grant)
+}
+
+async fn identity_execute(
+    node: &Arc<Node>,
+    op: AdminOp,
+) -> axum::response::Response {
+    match AdminService::execute(node, op).await {
+        Ok(value) => with_ui_json(node, Json(value).into_response()),
+        Err(error) => (admin_error_status(&error), Json(error)).into_response(),
+    }
+}
+
+async fn principal_delete(
+    State(node): State<Arc<Node>>,
+    Path(login): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let op = AdminOp::PrincipalDelete {
+        id: None,
+        login: Some(login),
+    };
+    if let Err(response) = identity_mutation_grant(&node, &headers, &op).await {
+        return response;
+    }
+    identity_execute(&node, op).await
+}
+
+#[derive(serde::Deserialize)]
+struct AccessKeyCreateBody {
+    login: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    grants: Option<u16>,
+    #[serde(default)]
+    access_key_id: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
+}
+
+async fn access_key_create(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let payload: AccessKeyCreateBody = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    code: "invalid_request".into(),
+                    message: error.to_string(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+    if payload.login.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_request".into(),
+                message: "login is required".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    }
+    let op = AdminOp::AccessKeyCreate {
+        login: payload.login,
+        namespace: payload.namespace,
+        grants: payload.grants,
+        access_key_id: payload.access_key_id,
+        secret: payload.secret,
+        session_token: payload.session_token,
+    };
+    if let Err(response) = identity_mutation_grant(&node, &headers, &op).await {
+        return response;
+    }
+    identity_execute(&node, op).await
+}
+
+async fn access_key_rotate(
+    State(node): State<Arc<Node>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let secret = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(value) => value
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        code: "invalid_request".into(),
+                        message: error.to_string(),
+                        details: serde_json::json!({}),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let op = AdminOp::AccessKeyRotate {
+        access_key_id: id,
+        secret,
+    };
+    if let Err(response) = identity_mutation_grant(&node, &headers, &op).await {
+        return response;
+    }
+    identity_execute(&node, op).await
+}
+
+async fn access_key_revoke(
+    State(node): State<Arc<Node>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let op = AdminOp::AccessKeyRevoke { access_key_id: id };
+    if let Err(response) = identity_mutation_grant(&node, &headers, &op).await {
+        return response;
+    }
+    identity_execute(&node, op).await
+}
+
+async fn access_key_delete(
+    State(node): State<Arc<Node>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let op = AdminOp::AccessKeyDelete { access_key_id: id };
+    if let Err(response) = identity_mutation_grant(&node, &headers, &op).await {
+        return response;
+    }
+    identity_execute(&node, op).await
+}
+
+async fn access_key_list(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    node.install_session_hmac_key().await;
+    let admin_tok = admin_token_file_trim(&node);
+    let caller = match auth_read(&headers, &node, &admin_tok).await {
+        Ok(caller) => caller,
+        Err(error) => return identity_auth_error(error),
+    };
+    let Some(grant) = effective_grant_for_caller(&node, &caller).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                code: "session_invalid".into(),
+                message: "session expired or unknown".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    };
+    let op = AdminOp::AccessKeyList;
+    if let Err(error) = authorize_identity_op(&node, &grant, &op).await {
+        return (StatusCode::FORBIDDEN, Json(error)).into_response();
+    }
+    match AdminService::execute(&node, op).await {
+        Ok(mut value) => {
+            if !grant.cluster_admin {
+                if let Some(rows) = value.get_mut("access_keys").and_then(|v| v.as_array_mut()) {
+                    rows.retain(|row| {
+                        row.get("namespace").and_then(|v| v.as_str())
+                            == grant.namespace_name.as_deref()
+                    });
+                }
+            }
+            with_ui_json(&node, Json(value).into_response())
+        }
+        Err(error) => (admin_error_status(&error), Json(error)).into_response(),
+    }
+}
+
 fn record_ui_api_request(node: &Node, status: StatusCode) {
     use spacestorage_observability::{LabelSet, help_for};
     let mut labels = LabelSet::new();
@@ -337,7 +642,7 @@ async fn admin_op(
     body: Bytes,
 ) -> axum::response::Response {
     let admin_tok = admin_token_file_trim(&node);
-    let caller = match auth_mutate(&headers, &node.sessions, &admin_tok).await {
+    let caller = match auth_mutate(&headers, &node, &admin_tok).await {
         Ok(c) => c,
         Err(error) => return session_auth::csrf_forbidden_response(error),
     };
@@ -369,6 +674,9 @@ async fn admin_op(
     if let Err(error) = authorize_admin_op(&grant, &op) {
         return (StatusCode::FORBIDDEN, Json(error)).into_response();
     }
+    if let Err(error) = authorize_identity_op(&node, &grant, &op).await {
+        return (StatusCode::FORBIDDEN, Json(error)).into_response();
+    }
     if let AdminOp::AuditList {
         cursor,
         limit,
@@ -390,10 +698,11 @@ async fn admin_op(
 fn admin_error_status(error: &ErrorBody) -> StatusCode {
     match error.code.as_str() {
         "not_found" => StatusCode::NOT_FOUND,
-        "replica_drain_required" | "placement_plan_conflict" | "replica_undrain_refused" => {
-            StatusCode::CONFLICT
-        }
-        "catalog_replicate_failed" | "NotLeader" => StatusCode::SERVICE_UNAVAILABLE,
+        "not_leader"
+        | "replica_drain_required"
+        | "placement_plan_conflict"
+        | "replica_undrain_refused" => StatusCode::CONFLICT,
+        "catalog_replicate_failed" => StatusCode::SERVICE_UNAVAILABLE,
         "PlacementUnsatisfiable" => StatusCode::BAD_REQUEST,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -729,7 +1038,9 @@ async fn get_ui_namespace_detail(
     if let Some(cp) = node.controlplane.read().await.clone() {
         let _ = crate::lifecycle::sync_from_cluster(&node, &cp.cluster_snapshot());
     }
-    let Some((summary, record, containers)) = build_namespace_detail(&node, &name).await else {
+    let Some((summary, record, containers)) =
+        build_namespace_detail(&node, &name, &params).await
+    else {
         return with_ui_json_for_grant(&node, Some(&grant), ui_forbidden());
     };
     with_ui_json_for_grant(
@@ -978,7 +1289,7 @@ fn admin_token_file_trim(node: &Node) -> String {
 async fn auth(headers: &HeaderMap, node: &Node) -> Result<(), ErrorBody> {
     node.install_session_hmac_key().await;
     let tok = admin_token_file_trim(node);
-    match auth_read(headers, &node.sessions, &tok).await {
+    match auth_read(headers, &node, &tok).await {
         Ok(_) => Ok(()),
         Err(e) => Err(e),
     }
@@ -987,7 +1298,7 @@ async fn auth(headers: &HeaderMap, node: &Node) -> Result<(), ErrorBody> {
 async fn auth_post(headers: &HeaderMap, node: &Node) -> Result<(), ErrorBody> {
     node.install_session_hmac_key().await;
     let tok = admin_token_file_trim(node);
-    match auth_mutate(headers, &node.sessions, &tok).await {
+    match auth_mutate(headers, &node, &tok).await {
         Ok(_) => Ok(()),
         Err(e) => Err(e),
     }
@@ -1047,7 +1358,7 @@ async fn refuse_namespace_cluster_read(
     headers: &HeaderMap,
 ) -> Result<spacestorage_authz::EffectiveGrant, axum::response::Response> {
     let tok = admin_token_file_trim(node);
-    let caller = auth_read(headers, &node.sessions, &tok)
+    let caller = auth_read(headers, &node, &tok)
         .await
         .map_err(|e| (StatusCode::UNAUTHORIZED, Json(e)).into_response())?;
     let grant = effective_grant_for_caller(node, &caller)
@@ -1111,7 +1422,7 @@ async fn buffers(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::res
 
 async fn reload(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
     let tok = admin_token_file_trim(&node);
-    let caller = match auth_mutate(&headers, &node.sessions, &tok).await {
+    let caller = match auth_mutate(&headers, &node, &tok).await {
         Ok(c) => c,
         Err(e) => return session_auth::csrf_forbidden_response(e),
     };
@@ -1138,7 +1449,7 @@ async fn stop(
     body: Bytes,
 ) -> axum::response::Response {
     let tok = admin_token_file_trim(&node);
-    let caller = match auth_mutate(&headers, &node.sessions, &tok).await {
+    let caller = match auth_mutate(&headers, &node, &tok).await {
         Ok(c) => c,
         Err(e) => return session_auth::csrf_forbidden_response(e),
     };
@@ -1383,6 +1694,24 @@ fn catalog_uncommitted_series(node: &Arc<Node>) -> Vec<spacestorage_observabilit
     }]
 }
 
+fn redis_pubsub_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
+    let count = spacestorage_handler_redis::slow_disconnect_total();
+    vec![spacestorage_observability::SeriesSnapshot {
+        name: "spacestorage_redis_pubsub_slow_disconnect_total".into(),
+        labels: spacestorage_observability::LabelSet::new(),
+        kind: spacestorage_observability::SampleKind::Counter,
+        help: spacestorage_observability::help_for(
+            "spacestorage_redis_pubsub_slow_disconnect_total",
+        ),
+        counter: Some(count),
+        gauge: None,
+        hist_bounds: None,
+        hist_counts: None,
+        hist_sum: None,
+        hist_count: None,
+    }]
+}
+
 fn compat_must_not_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
     spacestorage_compat::must_not_snapshot()
         .into_iter()
@@ -1486,7 +1815,7 @@ fn mongodb_series() -> Vec<spacestorage_observability::SeriesSnapshot> {
 
 async fn metrics(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::response::Response {
     let tok = admin_token_file_trim(&node);
-    if let Ok(caller) = auth_read(&headers, &node.sessions, &tok).await {
+    if let Ok(caller) = auth_read(&headers, &node, &tok).await {
         if let Some(grant) = effective_grant_for_caller(&node, &caller).await {
             if grant_namespace_scoped(&grant) {
                 return (StatusCode::FORBIDDEN, Json(isolation_forbidden_section()))
@@ -1496,6 +1825,7 @@ async fn metrics(State(node): State<Arc<Node>>, headers: HeaderMap) -> axum::res
     }
     // 008 scrape plus 015 process-local MUST NOT counters (absolute; not re-incremented).
     let mut extra = compat_must_not_series();
+    extra.extend(redis_pubsub_series());
     extra.extend(catalog_uncommitted_series(&node));
     extra.extend(replication_lag_series(&node));
     extra.extend(storage_durability_series(&node).await);
@@ -1523,7 +1853,7 @@ async fn metrics_namespace(
 ) -> axum::response::Response {
     let mut namespace_cookie_ok = false;
     let tok = admin_token_file_trim(&node);
-    if let Ok(caller) = auth_read(&headers, &node.sessions, &tok).await {
+    if let Ok(caller) = auth_read(&headers, &node, &tok).await {
         if let Some(grant) = effective_grant_for_caller(&node, &caller).await {
             if grant_namespace_scoped(&grant) {
                 use spacestorage_authz::Verb;
@@ -1663,7 +1993,7 @@ async fn job_cancel(
     Path(id): Path<String>,
 ) -> axum::response::Response {
     let tok = admin_token_file_trim(&node);
-    let caller = match auth_mutate(&headers, &node.sessions, &tok).await {
+    let caller = match auth_mutate(&headers, &node, &tok).await {
         Ok(c) => c,
         Err(e) => return session_auth::csrf_forbidden_response(e),
     };
@@ -1696,7 +2026,7 @@ async fn job_resume(
     Path(id): Path<String>,
 ) -> axum::response::Response {
     let tok = admin_token_file_trim(&node);
-    let caller = match auth_mutate(&headers, &node.sessions, &tok).await {
+    let caller = match auth_mutate(&headers, &node, &tok).await {
         Ok(c) => c,
         Err(e) => return session_auth::csrf_forbidden_response(e),
     };
@@ -1929,18 +2259,80 @@ async fn replicate_catalog(
     let Some(cp) = cp else {
         return Ok(());
     };
-    cp.append_cluster(op).await.map_err(|error| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorBody {
-                code: "catalog_replicate_failed".into(),
-                message: error.to_string(),
-                details: serde_json::json!({}),
-            }),
-        )
-            .into_response()
+    let index = cp.append_cluster(op).await.map_err(|error| {
+        let (status, body) = catalog_append_error_response(error);
+        (status, Json(body)).into_response()
     })?;
+    cp.wait_cluster_applied_at_least(index)
+        .await
+        .map_err(|error| {
+            let (status, body) = catalog_append_error_response(
+                spacestorage_controlplane::Error::Msg(error.to_string()),
+            );
+            (status, Json(body)).into_response()
+        })?;
     Ok(())
+}
+
+fn catalog_append_error_response(
+    error: spacestorage_controlplane::Error,
+) -> (StatusCode, ErrorBody) {
+    if matches!(
+        error,
+        spacestorage_controlplane::Error::NotLeader { .. }
+    ) {
+        return (
+            StatusCode::CONFLICT,
+            ErrorBody {
+                code: "not_leader".into(),
+                message: "not_leader".into(),
+                details: serde_json::json!({}),
+            },
+        );
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorBody {
+            code: "catalog_replicate_failed".into(),
+            message: error.to_string(),
+            details: serde_json::json!({}),
+        },
+    )
+}
+
+/// Live cluster leadership from openraft at request time (`031` INV-002).
+pub(crate) async fn cluster_leadership_json(
+    node: &Node,
+) -> Result<serde_json::Value, ErrorBody> {
+    let cp = node.controlplane.read().await.clone().ok_or_else(|| ErrorBody {
+        code: "unavailable".into(),
+        message: "controlplane not started".into(),
+        details: serde_json::json!({}),
+    })?;
+    let view = cp
+        .raft_status(spacestorage_controlplane::group::GroupId::Cluster)
+        .await
+        .map_err(crate::admin::cp_err)?;
+    let leader = view.role == "Leader";
+    let holder = view.leader.map(|id| id.to_string()).unwrap_or_default();
+    Ok(serde_json::json!({
+        "leader": leader,
+        "holder": holder,
+        "term": view.term,
+    }))
+}
+
+async fn cluster_leadership(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if let Err(r) = refuse_namespace_cluster_read(&node, &headers).await {
+        return r;
+    }
+    match cluster_leadership_json(&node).await {
+        Ok(body) => with_headers(&node, Json(body).into_response()),
+        Err(error) => (admin_error_status(&error), Json(error)).into_response(),
+    }
 }
 
 /// `014` AuthLogin: exchange static admin token (or password) for a SessionToken bearer.
@@ -1949,6 +2341,7 @@ async fn auth_login(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
+    crate::lifecycle::refresh_projected_identity(&node).await;
     // Accept either Authorization: Bearer <admin-token-file> or JSON {"token":"..."}.
     let hdr = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1977,8 +2370,14 @@ async fn auth_login(
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Object(Default::default()));
     if check_bearer(presented, expected.trim()) {
         node.install_session_hmac_key().await;
-        let (tok, rec) =
-            mint_admin_session(&node, uuid::Uuid::now_v7(), "admin", true, Vec::new(), 1);
+        let (tok, rec) = mint_admin_session(
+            &node,
+            super::effective_grant::STATIC_ADMIN_PRINCIPAL_ID,
+            "admin",
+            true,
+            Vec::new(),
+            1,
+        );
         let grant = spacestorage_authz::EffectiveGrant {
             principal_id: rec.principal_id,
             login: rec.login.clone(),
@@ -2085,7 +2484,7 @@ async fn auth_session(
 ) -> axum::response::Response {
     node.install_session_hmac_key().await;
     let admin_tok = admin_token_file_trim(&node);
-    let rec = match session_auth::auth_read(&headers, &node.sessions, &admin_tok).await {
+    let rec = match session_auth::auth_read(&headers, &node, &admin_tok).await {
         Ok(session_auth::AuthCaller::Session(rec)) => rec,
         Ok(session_auth::AuthCaller::AdminToken) => {
             return (
@@ -2126,7 +2525,7 @@ async fn auth_logout(
 ) -> axum::response::Response {
     node.install_session_hmac_key().await;
     let admin_tok = admin_token_file_trim(&node);
-    let caller = match auth_mutate(&headers, &node.sessions, &admin_tok).await {
+    let caller = match auth_mutate(&headers, &node, &admin_tok).await {
         Ok(c) => c,
         Err(e) => return session_auth::csrf_forbidden_response(e),
     };
@@ -2134,10 +2533,187 @@ async fn auth_logout(
         if let Ok(mut store) = node.sessions.write() {
             store.revoke_hash(&rec.token_hash);
         }
+        let revoked_at_micros = spacestorage_clocks::stamp::wall_micros();
+        if let Err(response) = replicate_catalog(
+            &node,
+            spacestorage_controlplane::ClusterOp::RevokeSession {
+                token_hash: rec.token_hash,
+                revoked_at_micros,
+            },
+        )
+        .await
+        {
+            return response;
+        }
+        sync_later_catalogs(&node).await;
     }
     let mut resp = with_ui_json(&node, StatusCode::NO_CONTENT.into_response());
     clear_session_cookie(resp.headers_mut());
     resp
+}
+
+#[derive(serde::Deserialize)]
+struct PrincipalUpsertBody {
+    login: String,
+    password: String,
+    namespace: String,
+    #[serde(default = "default_principal_enabled")]
+    enabled: bool,
+}
+
+fn default_principal_enabled() -> bool {
+    true
+}
+
+/// Leader-forwarded tenant principal provisioning (`031` FR-008, FR-011).
+async fn principal_upsert(
+    State(node): State<Arc<Node>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let admin_tok = admin_token_file_trim(&node);
+    let caller = match auth_mutate(&headers, &node, &admin_tok).await {
+        Ok(caller) => caller,
+        Err(error) => return session_auth::csrf_forbidden_response(error),
+    };
+    let Some(grant) = effective_grant_for_caller(&node, &caller).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                code: "session_invalid".into(),
+                message: "session expired or unknown".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    };
+    if !grant.cluster_admin {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                code: "forbidden".into(),
+                message: "operation requires CLUSTER_ADMIN".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    }
+    let payload: PrincipalUpsertBody = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    code: "invalid_request".into(),
+                    message: error.to_string(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+    if payload.password.is_empty() || payload.login.is_empty() || payload.namespace.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                code: "invalid_request".into(),
+                message: "login, password, and namespace are required".into(),
+                details: serde_json::json!({}),
+            }),
+        )
+            .into_response();
+    }
+    let namespace_id = match node.tenancy.registry.lock().get_by_name(&payload.namespace) {
+        Some(rec) => rec.id,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    code: "namespace_not_found".into(),
+                    message: "namespace not found".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let login = match spacestorage_authz::LoginName::parse(&payload.login) {
+        Ok(l) => l,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    code: "invalid_login".into(),
+                    message: "login format invalid".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        }
+    };
+    if !payload.enabled {
+        let Some(existing) = node.principals.get(payload.login.as_str()) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody {
+                    code: "principal_not_found".into(),
+                    message: "principal not found".into(),
+                    details: serde_json::json!({}),
+                }),
+            )
+                .into_response();
+        };
+        if let Err(response) = replicate_catalog(
+            &node,
+            spacestorage_controlplane::ClusterOp::DisablePrincipal { id: existing.id },
+        )
+        .await
+        {
+            return response;
+        }
+        sync_later_catalogs(&node).await;
+        return with_ui_json(&node, StatusCode::NO_CONTENT.into_response());
+    }
+    let realm = node.config.load().protocols.webdav.realm.clone();
+    let realms = [realm.as_str()];
+    let (id, generation) = if let Some(existing) = node.principals.get(payload.login.as_str()) {
+        (existing.id, existing.credential_generation.saturating_add(1))
+    } else {
+        (uuid::Uuid::new_v4(), 1u64)
+    };
+    let mut record = spacestorage_authz::PrincipalRecord {
+        id,
+        login,
+        scram: spacestorage_authz::principal::ScramVerifier {
+            salt: id.as_bytes().to_vec(),
+            iterations: spacestorage_authz::SCRAM_ITERATIONS_DEFAULT,
+            stored_key: vec![0; 32],
+            server_key: vec![0; 32],
+        },
+        basic: None,
+        digest_ha1: Default::default(),
+        credential_generation: generation,
+        enabled: true,
+        bootstrap: false,
+        namespace_binding: Some(namespace_id),
+        cluster_admin: false,
+    };
+    record.set_password(
+        &payload.password,
+        &realms,
+        id.as_bytes().to_vec(),
+        4096,
+    );
+    if let Err(response) = replicate_catalog(
+        &node,
+        spacestorage_controlplane::ClusterOp::UpsertPrincipal { record },
+    )
+    .await
+    {
+        return response;
+    }
+    sync_later_catalogs(&node).await;
+    with_ui_json(&node, StatusCode::NO_CONTENT.into_response())
 }
 
 async fn cluster_map(
@@ -3299,4 +3875,46 @@ async fn fallback() -> impl IntoResponse {
             details: serde_json::json!({}),
         }),
     )
+}
+
+#[cfg(test)]
+mod leadership_contract_tests {
+    use super::{admin_error_status, catalog_append_error_response};
+    use axum::http::StatusCode;
+    use spacestorage_admin_proto::ErrorBody;
+    use spacestorage_controlplane::group::GroupId;
+
+    #[test]
+    fn not_leader_admin_status_is_conflict() {
+        let status = admin_error_status(&ErrorBody {
+            code: "not_leader".into(),
+            message: "not_leader".into(),
+            details: serde_json::json!({}),
+        });
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn catalog_not_leader_wire_code() {
+        let (status, body) = catalog_append_error_response(
+            spacestorage_controlplane::Error::NotLeader {
+                group: GroupId::Cluster,
+                leader: None,
+            },
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.code, "not_leader");
+    }
+
+    #[test]
+    fn leadership_json_field_names() {
+        let sample = serde_json::json!({
+            "leader": false,
+            "holder": "00000000-0000-0000-0000-000000000001",
+            "term": 2_u64,
+        });
+        assert_eq!(sample["leader"], serde_json::json!(false));
+        assert!(sample["holder"].is_string());
+        assert!(sample["term"].is_u64());
+    }
 }

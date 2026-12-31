@@ -17,9 +17,9 @@ pub use commands::{MUST_COMMANDS, RedisReply, SessionState, dispatch, dispatch_a
 pub use commands::txn::{QueuedCommand, TransactionSession, TxnState};
 pub use block::{BlockKind, BlockRegistry, BlockRequest, BlockingWait, effective_timeout, parse_block};
 pub use expiry::{Deadline, TtlInstant, now_unix_millis, report_ttl};
-pub use handler::RedisHandler;
+pub use handler::{IdentityRefresh, RedisHandler};
 pub use lease::{LeaseError, StreamLeaseAuthority, StreamLeaseError, StreamLeaseProvider};
-pub use pubsub::{PubSubBus, PushFrame};
+pub use pubsub::{record_slow_disconnect, slow_disconnect_total, PubSubBus, PushFrame};
 pub use stats::{CmdStat, RedisStats, RedisStatsSnapshot};
 // `017` US4: the node-introspection seam is consumed by `crates/node` through
 // this crate (mirroring the `StreamLeaseProvider` re-export above), so the

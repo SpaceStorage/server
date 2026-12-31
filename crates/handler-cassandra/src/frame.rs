@@ -61,17 +61,35 @@ pub fn response_version(request_version: u8) -> u8 {
 }
 
 pub fn encode_frame(version: u8, stream: i16, opcode: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+    encode_frame_owned(version, stream, opcode, flags, body.to_vec())
+}
+
+/// Frame a body without copying the payload a second time.
+pub fn encode_frame_owned(
+    version: u8,
+    stream: i16,
+    opcode: u8,
+    flags: u8,
+    mut body: Vec<u8>,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + body.len());
     out.push(version);
     out.push(flags);
     out.extend_from_slice(&stream.to_be_bytes());
     out.push(opcode);
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    out.extend_from_slice(body);
+    out.append(&mut body);
     out
 }
 
 pub fn try_decode_frame(buf: &mut BytesMut) -> Result<Option<Frame>, FrameError> {
+    try_decode_frame_limited(buf, MAX_BODY_LEN)
+}
+
+pub fn try_decode_frame_limited(
+    buf: &mut BytesMut,
+    max_body_len: usize,
+) -> Result<Option<Frame>, FrameError> {
     if buf.len() < HEADER_LEN {
         return Ok(None);
     }
@@ -80,7 +98,7 @@ pub fn try_decode_frame(buf: &mut BytesMut) -> Result<Option<Frame>, FrameError>
     let stream = i16::from_be_bytes([buf[2], buf[3]]);
     let opcode = buf[4];
     let body_len = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) as usize;
-    if body_len > MAX_BODY_LEN {
+    if body_len > max_body_len.min(MAX_BODY_LEN) {
         return Err(FrameError::Protocol("body too large".into()));
     }
     let total = HEADER_LEN + body_len;

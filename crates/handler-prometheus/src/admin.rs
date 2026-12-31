@@ -40,6 +40,16 @@ pub fn is_admin_path(path: &str) -> bool {
     ADMIN_PATHS.contains(&path)
 }
 
+/// Stable operation name for one admin TSDB path.
+pub(crate) fn operation_for_path(path: &str) -> Option<&'static str> {
+    match path {
+        DELETE_SERIES_PATH => Some("delete_series"),
+        CLEAN_TOMBSTONES_PATH => Some("clean_tombstones"),
+        SNAPSHOT_PATH => Some("snapshot"),
+        _ => None,
+    }
+}
+
 /// The refusal for an admin path that this build cannot serve.
 ///
 /// Kept for the surface that is recognised but not routed (there is none today;
@@ -52,7 +62,7 @@ pub fn refusal(path: &str) -> PrometheusError {
 }
 
 /// The refusal naming both the operation and the missing right.
-fn missing_right(operation: &str) -> PrometheusError {
+pub(crate) fn missing_right(operation: &str) -> PrometheusError {
     PrometheusError::from_engine(&spacestorage_timeseries::EngineError::Timeseries(
         TimeseriesError::AdminRightMissing {
             operation: operation.to_string(),

@@ -1,13 +1,14 @@
-//! `025` T254: default-build regression gate for the `021` ClickHouse ports.
+//! `031` FR-017 default-build regression gate for the `021` ClickHouse ports.
 //!
-//! The product `014` auth store (`bootstrap_clickhouse_auth`) is a `clickhouse`
-//! feature concern. A build without the feature must keep the pre-`025`
-//! credential-less native Hello working (FR-CH-273 / SC-CH-013 / `plan.md:78`).
+//! `025` T254 originally kept the pre-`025` credential-less native Hello
+//! working in a build without the `clickhouse` feature. `031` FR-017 supersedes
+//! that: a listening ClickHouse port MUST refuse a Hello without a password on
+//! every build, including the default one. The non-production node still wires
+//! the explicit lab bootstrap store (`demo`/`demo` bound to `demo`); anonymous
+//! wire access fails closed.
 //!
 //! This binary is compiled into the *default* conformance build (no `ch-core`),
-//! so it drives exactly the node wiring a default `spacestoraged` links. It
-//! boots `Node::boot`, takes the registered `clickhouse` adapter (registration
-//! stays unconditional in every build), and completes a credential-less Hello.
+//! so it drives exactly the node wiring a default `spacestoraged` links.
 
 #![cfg(not(feature = "ch-core"))]
 
@@ -49,6 +50,13 @@ fn client_hello(database: &str) -> Vec<u8> {
     out
 }
 
+fn client_hello_with(database: &str, user: &str, password: &str) -> Vec<u8> {
+    let mut out = client_hello(database);
+    wire_string(&mut out, user);
+    wire_string(&mut out, password);
+    out
+}
+
 /// Read what the server sent, stopping after a quiet period (the session stays
 /// open, so there is no EOF to wait for).
 async fn drain<R: AsyncReadExt + Unpin>(stream: &mut R) -> Vec<u8> {
@@ -75,6 +83,7 @@ fn default_node_config(dir: &std::path::Path) -> NodeConfig {
         disable_admin: true,
         disable_admin_http: true,
         clickhouse: Default::default(),
+        mongodb: Default::default(),
         entrypoints: Vec::new(),
         buffers: BTreeMap::new(),
         cluster: ClusterDecl::default(),
@@ -96,7 +105,7 @@ fn default_node_config(dir: &std::path::Path) -> NodeConfig {
 }
 
 #[tokio::test]
-async fn default_build_keeps_the_credential_less_021_hello() {
+async fn default_build_refuses_credential_less_clickhouse_hello_and_accepts_explicit_lab_login() {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("node.conf");
     std::fs::write(&config_path, "# T254 default-build gate\n").unwrap();
@@ -125,22 +134,48 @@ async fn default_build_keeps_the_credential_less_021_hello() {
         .get("clickhouse")
         .expect("the default node registers the native ClickHouse adapter");
 
+    // `031` FR-017: credential-less Hello is refused `516` on the default build.
     let (mut client, server) = tokio::io::duplex(64 * 1024);
     let cancel = CancellationToken::new();
     let serve = tokio::spawn(async move {
         handler.serve(Box::new(server), cancel).await;
     });
-
-    // `021` pre-`025` behaviour: a credential-less Hello completes.
     client.write_all(&client_hello("")).await.unwrap();
-    let reply = drain(&mut client).await;
+    let refused = drain(&mut client).await;
+    assert_eq!(
+        refused.first(),
+        Some(&2),
+        "default build must refuse the credential-less Hello with an Exception packet: {refused:?}"
+    );
+    assert_eq!(
+        i32::from_le_bytes(refused[1..5].try_into().unwrap()),
+        516,
+        "credential-less Hello is AUTHENTICATION_FAILED: {refused:?}"
+    );
+    drop(client);
+    let _ = serve.await;
 
+    // Explicit non-production lab credentials still complete the Hello.
+    let handler = node
+        .handlers
+        .read()
+        .unwrap()
+        .get("clickhouse")
+        .expect("the default node registers the native ClickHouse adapter");
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    let serve = tokio::spawn(async move {
+        handler.serve(Box::new(server), cancel).await;
+    });
+    client
+        .write_all(&client_hello_with("demo", "demo", "demo"))
+        .await
+        .unwrap();
+    let reply = drain(&mut client).await;
     assert_eq!(
         reply.first(),
         Some(&0),
-        "default build must answer the credential-less `021` Hello with a server Hello, \
-         not a {:?} exception packet: {reply:?}",
-        reply.first()
+        "explicit lab login must answer the `021` Hello with a server Hello: {reply:?}"
     );
     assert!(
         reply
@@ -148,7 +183,34 @@ async fn default_build_keeps_the_credential_less_021_hello() {
             .any(|window| window == b"SpaceStorage"),
         "the server Hello is the documented `021` frame: {reply:?}"
     );
+    drop(client);
+    let _ = serve.await;
 
+    // HTTP port: anonymous request is 403/516 on the default build too.
+    let http = node
+        .handlers
+        .read()
+        .unwrap()
+        .get("clickhouse-http")
+        .expect("the default node registers the HTTP ClickHouse adapter");
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let cancel = CancellationToken::new();
+    let serve = tokio::spawn(async move {
+        http.serve(Box::new(server), cancel).await;
+    });
+    let request = "POST /?database=demo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    client.write_all(request.as_bytes()).await.unwrap();
+    let raw = drain(&mut client).await;
+    let head = String::from_utf8_lossy(&raw);
+    assert!(
+        head.starts_with("HTTP/1.1 403"),
+        "anonymous HTTP ClickHouse must fail closed: {head:?}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-clickhouse-exception-code: 516"),
+        "anonymous HTTP ClickHouse carries 516: {head:?}"
+    );
     drop(client);
     let _ = serve.await;
 }

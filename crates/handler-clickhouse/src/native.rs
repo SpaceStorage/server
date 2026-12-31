@@ -37,11 +37,22 @@ pub struct ClickHouseNativeHandler {
     pub seam: SeamLog,
     /// `T249`: the product `014` credential store. `None` keeps the demo pair.
     pub auth: Option<Arc<crate::auth::ClickHouseAuth>>,
+    /// Awaited before Hello and before each query (`031` FR-009).
+    pub identity_refresh: Option<crate::http::IdentityRefresh>,
+    /// `031` FR-027: close an idle native connection after Hello.
+    pub idle_timeout: std::time::Duration,
+    /// `031` FR-027: native Hello/query buffer cap.
+    pub max_body_bytes: u64,
 }
+
+const DEFAULT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 impl ClickHouseNativeHandler {
     pub fn with_demo(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
-        Self::with_limits(catalog, LimitServices::built_in())
+        // `031` FR-017: lab still authenticates explicitly (`demo`/`demo`).
+        Self::with_limits(catalog, LimitServices::built_in()).with_auth(Arc::new(
+            crate::auth::ClickHouseAuth::bootstrap("demo", "demo", "demo"),
+        ))
     }
 
     pub fn with_limits(
@@ -60,7 +71,25 @@ impl ClickHouseNativeHandler {
             columnar: Arc::new(std::sync::RwLock::new(None)),
             seam: SeamLog::new(),
             auth: None,
+            identity_refresh: None,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_body_bytes: 64 * 1024 * 1024,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: crate::http::IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: u64) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
     }
 
     /// Inject the node's one time-series engine handle (`021` T180; FR-116).
@@ -159,13 +188,31 @@ impl ClickHouseNativeHandler {
         // Finish Hello if incomplete, then reply.
         let mut hello_database = None;
         let mut hello_credentials = None;
+        let hello_idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
         loop {
             match consume_client_hello(&mut buf) {
                 HelloParse::Incomplete => {
                     let mut tmp = [0u8; 256];
-                    match stream.read(&mut tmp).await {
+                    let read = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep_until(hello_idle_deadline) => return,
+                        read = stream.read(&mut tmp) => read,
+                    };
+                    match read {
                         Ok(0) | Err(_) => return,
-                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.len() as u64 > self.max_body_bytes {
+                                let _ = stream
+                                    .write_all(&encode_exception_frame(
+                                        1000,
+                                        "POCO_EXCEPTION",
+                                        "protocol limit exceeded",
+                                    ))
+                                    .await;
+                                return;
+                            }
+                        }
                     }
                 }
                 HelloParse::Complete {
@@ -180,34 +227,60 @@ impl ClickHouseNativeHandler {
             }
         }
         // `T249`: the product `014` store decides the principal before any
-        // namespace or registry work. A Hello without credentials is `516`.
-        let principal = if let Some(auth) = self.auth.as_deref() {
-            let Some((user, password)) = hello_credentials.as_ref() else {
-                let _ = stream
-                    .write_all(&encode_exception_frame(
-                        516,
-                        "AUTHENTICATION_FAILED",
-                        "the native Hello carries no user/password",
-                    ))
-                    .await;
-                let _ = stream.shutdown().await;
-                return;
-            };
-            if !auth.verify(user, password) {
-                let _ = stream
-                    .write_all(&encode_exception_frame(
-                        516,
-                        "AUTHENTICATION_FAILED",
-                        "the supplied credentials are not valid",
-                    ))
-                    .await;
-                let _ = stream.shutdown().await;
-                return;
-            }
-            user.clone()
-        } else {
-            "demo".to_string()
+        // namespace or registry work. A Hello without credentials is `516`;
+        // `031` FR-017: a listener with no identity store fails closed too.
+        let Some(auth) = self.auth.as_deref() else {
+            let _ = stream
+                .write_all(&encode_exception_frame(
+                    516,
+                    "AUTHENTICATION_FAILED",
+                    "no identity store is wired into this listener",
+                ))
+                .await;
+            let _ = stream.shutdown().await;
+            return;
         };
+        let Some((user, password)) = hello_credentials.as_ref() else {
+            let _ = stream
+                .write_all(&encode_exception_frame(
+                    516,
+                    "AUTHENTICATION_FAILED",
+                    "the native Hello carries no user/password",
+                ))
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        };
+        if user.is_empty() || password.is_empty() {
+            let _ = stream
+                .write_all(&encode_exception_frame(
+                    516,
+                    "AUTHENTICATION_FAILED",
+                    "the native Hello carries an empty user or password",
+                ))
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        if let Some(refresh) = self.identity_refresh.as_ref() {
+            refresh().await;
+        }
+        if !auth.verify(user, password) {
+            let _ = stream
+                .write_all(&encode_exception_frame(
+                    516,
+                    "AUTHENTICATION_FAILED",
+                    "the supplied credentials are not valid",
+                ))
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        let principal = user.clone();
+        let session_auth = auth
+            .principals()
+            .get(&principal)
+            .map(|record| (record.id, record.credential_generation));
         // `T249`: bind the principal to its namespace. A foreign Hello database
         // is `497` before the registry is consulted, so no table/schema leaks.
         if let Err(exception) =
@@ -260,9 +333,15 @@ impl ClickHouseNativeHandler {
         }
 
         let mut tmp = [0u8; 4096];
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    session.cancel.cancel();
+                    break;
+                }
+                _ = tokio::time::sleep_until(idle_deadline) => {
                     session.cancel.cancel();
                     break;
                 }
@@ -271,14 +350,58 @@ impl ClickHouseNativeHandler {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&tmp[..n]);
+                            if buf.len() as u64 > self.max_body_bytes {
+                                let _ = stream
+                                    .write_all(&encode_exception_frame(
+                                        1000,
+                                        "POCO_EXCEPTION",
+                                        "protocol limit exceeded",
+                                    ))
+                                    .await;
+                                session.cancel.cancel();
+                                break;
+                            }
                             while let Some(packet) = try_take_packet(&mut buf) {
+                                idle_deadline = tokio::time::Instant::now() + idle_timeout;
                                 match packet {
                                     ClientPacket::Ping => {
+                                        if let Some(refresh) = self.identity_refresh.as_ref() {
+                                            refresh().await;
+                                        }
+                                        if !native_principal_still_enabled(
+                                            self.auth.as_deref(),
+                                            session_auth,
+                                        ) {
+                                            let _ = stream
+                                                .write_all(&encode_exception_frame(
+                                                    516,
+                                                    "AUTHENTICATION_FAILED",
+                                                    "principal disabled",
+                                                ))
+                                                .await;
+                                            return;
+                                        }
                                         if stream.write_all(&encode_pong()).await.is_err() {
                                             return;
                                         }
                                     }
                                     ClientPacket::Cancel => {
+                                        if let Some(refresh) = self.identity_refresh.as_ref() {
+                                            refresh().await;
+                                        }
+                                        if !native_principal_still_enabled(
+                                            self.auth.as_deref(),
+                                            session_auth,
+                                        ) {
+                                            let _ = stream
+                                                .write_all(&encode_exception_frame(
+                                                    516,
+                                                    "AUTHENTICATION_FAILED",
+                                                    "principal disabled",
+                                                ))
+                                                .await;
+                                            return;
+                                        }
                                         // W1 cancels before execution: the server has
                                         // no long-running query state on this frame.
                                         if stream.write_all(&encode_end_of_stream()).await.is_err() {
@@ -321,6 +444,22 @@ impl ClickHouseNativeHandler {
                                         }
                                     }
                                     ClientPacket::Query(sql) => {
+                                        if let Some(refresh) = self.identity_refresh.as_ref() {
+                                            refresh().await;
+                                        }
+                                        if !native_principal_still_enabled(
+                                            self.auth.as_deref(),
+                                            session_auth,
+                                        ) {
+                                            let _ = stream
+                                                .write_all(&encode_exception_frame(
+                                                    516,
+                                                    "AUTHENTICATION_FAILED",
+                                                    "principal disabled",
+                                                ))
+                                                .await;
+                                            return;
+                                        }
                                         session.parameters.clear();
                                         let reply = if let Some(r) =
                                             try_namespace_admin_sql(&mut session, &sql).await
@@ -358,6 +497,22 @@ impl ClickHouseNativeHandler {
                                         }
                                     }
                                     ClientPacket::QueryWithParameters { sql, parameters } => {
+                                        if let Some(refresh) = self.identity_refresh.as_ref() {
+                                            refresh().await;
+                                        }
+                                        if !native_principal_still_enabled(
+                                            self.auth.as_deref(),
+                                            session_auth,
+                                        ) {
+                                            let _ = stream
+                                                .write_all(&encode_exception_frame(
+                                                    516,
+                                                    "AUTHENTICATION_FAILED",
+                                                    "principal disabled",
+                                                ))
+                                                .await;
+                                            return;
+                                        }
                                         session.parameters = parameters;
                                         let reply = if let Some(r) =
                                             try_namespace_admin_sql(&mut session, &sql).await
@@ -440,6 +595,10 @@ fn read_string(buf: &mut BytesMut) -> Option<String> {
             return None;
         }
     };
+    if len > 64 * 1024 * 1024 {
+        *buf = snapshot;
+        return None;
+    }
     if buf.len() < len {
         *buf = snapshot;
         return None;
@@ -473,12 +632,12 @@ fn consume_client_hello(buf: &mut BytesMut) -> HelloParse {
         *buf = snapshot;
         return HelloParse::Incomplete;
     };
-    // Best-effort: consume up to 4 following version varints if fully present.
+    // Hello is incomplete until the four version varints arrive. A prefix of
+    // packet type and client name must not authenticate or close the wait.
     for _ in 0..4 {
-        let snap = buf.clone();
         if read_var_uint(buf).is_none() {
-            *buf = snap;
-            break;
+            *buf = snapshot;
+            return HelloParse::Incomplete;
         }
     }
     // The database is optional in the simplified W1 Hello; the user and
@@ -521,6 +680,22 @@ fn consume_client_hello(buf: &mut BytesMut) -> HelloParse {
         user: user.filter(|user| !user.is_empty()),
         password,
     }
+}
+
+/// `031` FR-009: an open native session must not execute SQL after the owning
+/// principal is disabled. Both the plain Query packet and QueryWithParameters
+/// re-read the projected store.
+fn native_principal_still_enabled(
+    auth: Option<&crate::auth::ClickHouseAuth>,
+    session_auth: Option<(uuid::Uuid, u64)>,
+) -> bool {
+    let Some(auth) = auth else {
+        return true;
+    };
+    let Some((id, generation)) = session_auth else {
+        return false;
+    };
+    spacestorage_authz::session_still_valid(auth.principals(), id, generation).is_some()
 }
 
 /// The server Hello from `contracts/wire-refusals.md` §3.2: no extra varint,
@@ -1086,6 +1261,23 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
+    fn write_test_hello(
+        out: &mut Vec<u8>,
+        database: &str,
+        credentials: Option<(&str, &str)>,
+    ) {
+        write_var_uint(out, 0);
+        write_string(out, "click");
+        for field in [24u64, 8, 54460, 1] {
+            write_var_uint(out, field);
+        }
+        write_string(out, database);
+        if let Some((user, password)) = credentials {
+            write_string(out, user);
+            write_string(out, password);
+        }
+    }
+
     #[tokio::test]
     async fn hello_succeeds_when_default_not_in_registry() {
         use spacestorage_authz::Verb;
@@ -1098,15 +1290,18 @@ mod tests {
             .lock()
             .create(Verb::CLUSTER_ADMIN.bits(), "acme")
             .unwrap();
-        let handler = ClickHouseNativeHandler::with_demo(Arc::clone(&cat)).with_tenancy(tenancy);
+        let handler = ClickHouseNativeHandler::with_demo(Arc::clone(&cat))
+            .with_tenancy(tenancy)
+            .with_auth(Arc::new(crate::auth::ClickHouseAuth::bootstrap(
+                "demo", "demo", "acme",
+            )));
         let (mut client, server) = tokio::io::duplex(8192);
         let cancel = CancellationToken::new();
         let c2 = cancel.clone();
         tokio::spawn(async move { handler.serve(server, c2).await });
 
         let mut hello = Vec::new();
-        write_var_uint(&mut hello, 0);
-        write_string(&mut hello, "click");
+        write_test_hello(&mut hello, "acme", Some(("demo", "demo")));
         client.write_all(&hello).await.unwrap();
 
         let mut resp = vec![0u8; 256];
@@ -1147,8 +1342,7 @@ mod tests {
         tokio::spawn(async move { handler.serve(server, c2).await });
 
         let mut hello = Vec::new();
-        write_var_uint(&mut hello, 0);
-        write_string(&mut hello, "click");
+        write_test_hello(&mut hello, "demo", Some(("demo", "demo")));
         client.write_all(&hello).await.unwrap();
 
         // Read server Hello
@@ -1508,6 +1702,48 @@ mod tests {
         let out = String::from_utf8(bytes[*cursor..*cursor + len].to_vec()).unwrap();
         *cursor += len;
         out
+    }
+
+    /// `031` FR-017: a native Hello without credentials, with a wrong password,
+    /// or against a listener with no identity store is refused `516`.
+    #[tokio::test]
+    async fn native_hello_without_valid_credentials_is_refused_516() {
+        for (credentials, with_store) in [
+            (None, true),
+            (Some(("demo", "wrong")), true),
+            (Some(("demo", "demo")), false),
+        ] {
+            let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+            let handler = if with_store {
+                ClickHouseNativeHandler::with_demo(cat)
+            } else {
+                ClickHouseNativeHandler::with_limits(cat, LimitServices::built_in())
+            };
+            let (mut client, server) = tokio::io::duplex(8192);
+            let cancel = CancellationToken::new();
+            let c2 = cancel.clone();
+            tokio::spawn(async move { handler.serve(server, c2).await });
+
+            let mut hello = Vec::new();
+            write_test_hello(&mut hello, "demo", credentials);
+            client.write_all(&hello).await.unwrap();
+            let mut resp = vec![0u8; 256];
+            let n = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                client.read(&mut resp),
+            )
+            .await
+            .expect("hello timeout")
+            .unwrap();
+            assert!(n >= 5, "expected an exception packet: {:?}", &resp[..n]);
+            assert_eq!(resp[0], 2, "Exception packet");
+            assert_eq!(
+                i32::from_le_bytes(resp[1..5].try_into().unwrap()),
+                516,
+                "credentials {credentials:?}, store {with_store}"
+            );
+            cancel.cancel();
+        }
     }
 
     #[tokio::test]

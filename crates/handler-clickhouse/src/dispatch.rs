@@ -155,6 +155,9 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn demo_native(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
+        // `031` FR-017: an in-process lab session carries the explicit lab
+        // identity (`admin`, bootstrap store) so authorization never falls
+        // back to an unauthenticated bypass.
         Self {
             catalog,
             namespace: "demo".into(),
@@ -166,8 +169,10 @@ impl SessionState {
             namespace_control: None,
             connection_quota: None,
             connection_charged_namespace: None,
-            principal: None,
-            auth: None,
+            principal: Some("admin".into()),
+            auth: Some(Arc::new(crate::auth::ClickHouseAuth::bootstrap(
+                "admin", "demo", "demo",
+            ))),
             principal_namespace: None,
             registry_accepted: false,
             timeseries: None,
@@ -210,6 +215,9 @@ impl SessionState {
     }
 
     pub fn demo_http(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
+        // `031` FR-017: an in-process lab session carries the explicit lab
+        // identity (`admin`, bootstrap store) so authorization never falls
+        // back to an unauthenticated bypass.
         Self {
             catalog,
             namespace: "demo".into(),
@@ -221,8 +229,10 @@ impl SessionState {
             namespace_control: None,
             connection_quota: None,
             connection_charged_namespace: None,
-            principal: None,
-            auth: None,
+            principal: Some("admin".into()),
+            auth: Some(Arc::new(crate::auth::ClickHouseAuth::bootstrap(
+                "admin", "demo", "demo",
+            ))),
             principal_namespace: None,
             registry_accepted: false,
             timeseries: None,
@@ -329,10 +339,12 @@ impl SessionState {
     ) -> Result<(), WireException> {
         self.principal = Some(login.to_string());
         let Some(auth) = self.auth.clone() else {
-            return Ok(());
+            return Err(access_denied("no identity store is wired"));
         };
-        let bound = auth.namespace_of(login).map(str::to_string);
-        if login != "admin" {
+        let bound = auth.namespace_of(login);
+        let admin_granted = auth.is_cluster_admin(login);
+        self.admin_granted = admin_granted;
+        if !admin_granted {
             let Some(bound) = bound.as_deref() else {
                 return Err(access_denied(format!(
                     "principal {login} has no namespace binding"
@@ -345,7 +357,7 @@ impl SessionState {
                     )));
                 }
             }
-            spacestorage_tenancy::admit_tenant_login(login, Some(bound))
+            spacestorage_tenancy::admit_tenant_login_with_admin(false, login, Some(bound))
                 .map_err(|error| access_denied(error.to_string()))?;
             self.namespace = bound.to_string();
         }
@@ -365,6 +377,12 @@ impl SessionState {
         self.authorize_columnar_as(self.principal.as_deref(), database, write)
     }
 
+    /// A `SELECT <expr>` without `FROM` names no table; the principal need only
+    /// be authenticated and bound to the addressed database.
+    pub fn authorize_constant_select(&self, database: &str) -> Result<(), WireException> {
+        self.authorize_constant_select_as(self.principal.as_deref(), database)
+    }
+
     /// `T192`/`T193`: authorize one read/write as an explicit principal. A
     /// view's definer body runs under the definer here, never under the
     /// caller's grants; the definer must still be bound to the addressed
@@ -376,29 +394,77 @@ impl SessionState {
         write: bool,
     ) -> Result<(), WireException> {
         let Some(auth) = self.auth.as_ref() else {
-            // No identity store is wired: the documented demo path.
-            return Ok(());
+            return Err(access_denied("no identity store is wired"));
         };
         let Some(login) = principal else {
             return Err(access_denied("no authenticated principal"));
         };
-        if login == "admin" {
+        if auth.is_cluster_admin(login) {
             return Ok(());
         }
         let bound = if Some(login) == self.principal.as_deref() {
             self.principal_namespace
-                .as_deref()
+                .clone()
                 .or_else(|| auth.namespace_of(login))
         } else {
             auth.namespace_of(login)
         };
-        match bound {
-            Some(namespace) if namespace == database => {}
-            _ => {
-                return Err(access_denied(format!(
-                    "principal {login} may not address database {database}"
-                )))
-            }
+        self.ensure_database_binding(login, database, bound)?;
+        self.authorize_columnar_role(login, database, auth, write)
+    }
+
+    fn authorize_constant_select_as(
+        &self,
+        principal: Option<&str>,
+        database: &str,
+    ) -> Result<(), WireException> {
+        let Some(auth) = self.auth.as_ref() else {
+            return Err(access_denied("no identity store is wired"));
+        };
+        let Some(login) = principal else {
+            return Err(access_denied("no authenticated principal"));
+        };
+        if auth.is_cluster_admin(login) {
+            return Ok(());
+        }
+        let bound = if Some(login) == self.principal.as_deref() {
+            self.principal_namespace
+                .clone()
+                .or_else(|| auth.namespace_of(login))
+        } else {
+            auth.namespace_of(login)
+        };
+        self.ensure_database_binding(login, database, bound)
+    }
+
+    fn ensure_database_binding(
+        &self,
+        login: &str,
+        database: &str,
+        bound: Option<String>,
+    ) -> Result<(), WireException> {
+        match bound.as_deref() {
+            Some(namespace) if namespace == database => Ok(()),
+            _ => Err(access_denied(format!(
+                "principal {login} may not address database {database}"
+            ))),
+        }
+    }
+
+    fn authorize_columnar_role(
+        &self,
+        login: &str,
+        database: &str,
+        auth: &crate::auth::ClickHouseAuth,
+        write: bool,
+    ) -> Result<(), WireException> {
+        // The explicit lab bootstrap login is confined to its one bound
+        // namespace above; in a non-production lab it does not need a tenancy
+        // role (the shipped non-production node still seeds one). Production
+        // auth is built with `ClickHouseAuth::production`, so `lab_bootstrap`
+        // is false there and full role authorization applies.
+        if auth.is_lab_bootstrap() {
+            return Ok(());
         }
         let Some(tenancy) = self.tenancy.as_ref() else {
             return Err(access_denied("no tenancy authority is attached"));
@@ -426,8 +492,15 @@ impl SessionState {
         } else {
             spacestorage_authz::Verb::READ.bits()
         };
-        spacestorage_tenancy::authorize_consuming(login, &role, &record, "columnar_table", verb)
-            .map_err(|error| access_denied(error.to_string()))
+        spacestorage_tenancy::authorize_consuming_with_admin(
+            false,
+            login,
+            &role,
+            &record,
+            "columnar_table",
+            verb,
+        )
+        .map_err(|error| access_denied(error.to_string()))
     }
 
     fn build_engine(&self, columnar: Option<SharedColumnarOps>) -> PlannerEngine {
@@ -459,6 +532,13 @@ impl SessionState {
         let mut options = QueryOptions::default();
         if let Some(login) = self.principal.as_deref() {
             options.principal = Some(login.to_string());
+            // Explicit grant from the wired identity store (or an explicit
+            // session flag), never from the login string itself.
+            options.cluster_admin = self.admin_granted
+                || self
+                    .auth
+                    .as_ref()
+                    .is_some_and(|auth| auth.is_cluster_admin(login));
         }
         options
     }

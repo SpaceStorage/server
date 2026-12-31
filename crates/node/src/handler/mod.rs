@@ -196,6 +196,7 @@ mod search_wiring_tests {
             namespaces: Vec::new(),
             protocols: Default::default(),
             clickhouse: spacestorage_config::model::ClickhouseDecl::default(),
+        mongodb: spacestorage_config::model::MongoDecl::default(),
         }
     }
 

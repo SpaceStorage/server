@@ -43,6 +43,7 @@ pub fn resolve(
         namespaces: Vec::new(),
         protocols: ProtocolsDecl::default(),
         clickhouse: ClickhouseDecl::default(),
+        mongodb: crate::model::MongoDecl::default(),
     };
 
     for item in &doc.items {
@@ -196,9 +197,13 @@ pub fn resolve(
                     for it in &b.items {
                         match it {
                             Item::Directive(d) if d.name == "audit_log" => {
-                                if let Some(a) = d.args.first() {
-                                    let v = a.as_str();
-                                    cfg.metrics.audit_log = v == "on" || v == "true" || v == "1";
+                                if let Some(on) = parse_optional_bool_arg(
+                                    d,
+                                    "metrics.audit_log",
+                                    file,
+                                    &mut errors,
+                                ) {
+                                    cfg.metrics.audit_log = on;
                                 }
                             }
                             Item::Block(sb) if sb.name == "otel" => {
@@ -231,10 +236,13 @@ pub fn resolve(
                                     if let Item::Directive(d) = sit {
                                         match d.name.as_str() {
                                             "enabled" => {
-                                                if let Some(a) = d.args.first() {
-                                                    let v = a.as_str();
-                                                    cfg.metrics.slow_query_enabled =
-                                                        v == "on" || v == "true" || v == "1";
+                                                if let Some(on) = parse_optional_bool_arg(
+                                                    d,
+                                                    "metrics.slow_query.enabled",
+                                                    file,
+                                                    &mut errors,
+                                                ) {
+                                                    cfg.metrics.slow_query_enabled = on;
                                                 }
                                             }
                                             "threshold" => {
@@ -459,18 +467,39 @@ pub fn resolve(
                                         _ => {}
                                     },
                                     "controller_exclusive_data" => {
-                                        let on = d
-                                            .args
-                                            .first()
-                                            .map(|a| {
-                                                matches!(a.as_str().as_str(), "on" | "true" | "1")
-                                            })
-                                            .unwrap_or(true);
-                                        cfg.cluster.controller_exclusive_data = on;
+                                        if let Some(on) = parse_bool_arg(
+                                            d,
+                                            "cluster.controller_exclusive_data",
+                                            file,
+                                            &mut errors,
+                                        ) {
+                                            cfg.cluster.controller_exclusive_data = on;
+                                        }
                                     }
                                     "starter_namespace" => {
                                         cfg.cluster.starter_namespace =
                                             d.args.first().map(|a| a.as_str());
+                                    }
+                                    "production_profile" => {
+                                        if let Some(on) = parse_bool_arg(
+                                            d,
+                                            "cluster.production_profile",
+                                            file,
+                                            &mut errors,
+                                        ) {
+                                            cfg.cluster.production_profile = on;
+                                        }
+                                    }
+                                    "allow_plaintext_internode_lab_override" => {
+                                        if let Some(on) = parse_bool_arg(
+                                            d,
+                                            "cluster.allow_plaintext_internode_lab_override",
+                                            file,
+                                            &mut errors,
+                                        ) {
+                                            cfg.cluster.allow_plaintext_internode_lab_override =
+                                                on;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -600,6 +629,22 @@ pub fn resolve(
                                                     s3.multipart_max_parts = *n as u32;
                                                 }
                                             }
+                                            "max_request_bytes" => {
+                                                if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                    d.args.first()
+                                                {
+                                                    s3.max_request_bytes = *n;
+                                                }
+                                            }
+                                            "idle_timeout" => {
+                                                if let Some(dur) = d
+                                                    .args
+                                                    .first()
+                                                    .and_then(duration_from_protocol_idle_arg)
+                                                {
+                                                    s3.idle_timeout = dur;
+                                                }
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -609,8 +654,8 @@ pub fn resolve(
                                 let mut redis = crate::model::RedisProtocolConfig::default();
                                 for pit in &pb.items {
                                     if let Item::Directive(d) = pit {
-                                        if d.name == "max_block" {
-                                            match d.args.first() {
+                                        match d.name.as_str() {
+                                            "max_block" => match d.args.first() {
                                                 Some(Arg::DurationMs(ms)) => {
                                                     redis.max_block =
                                                         Some(Duration::from_millis(*ms));
@@ -625,11 +670,100 @@ pub fn resolve(
                                                     }
                                                 }
                                                 None => {}
+                                            },
+                                            "max_frame_bytes" => {
+                                                if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                    d.args.first()
+                                                {
+                                                    redis.max_frame_bytes = *n;
+                                                }
                                             }
+                                            "idle_timeout" => {
+                                                if let Some(dur) = d
+                                                    .args
+                                                    .first()
+                                                    .and_then(duration_from_protocol_idle_arg)
+                                                {
+                                                    redis.idle_timeout = dur;
+                                                }
+                                            }
+                                            "pubsub_queue_depth" => {
+                                                if let Some(Arg::Number(n)) = d.args.first() {
+                                                    match u32::try_from(*n) {
+                                                        Ok(depth) => {
+                                                            redis.pubsub_queue_depth = depth;
+                                                        }
+                                                        Err(_) => errors.push(ConfigError::new(
+                                                            file,
+                                                            d.line,
+                                                            d.col,
+                                                            "protocols.redis.pubsub_queue_depth",
+                                                            ErrorCode::BadLiteral,
+                                                            format!(
+                                                                "pubsub_queue_depth {n} exceeds u32"
+                                                            ),
+                                                        )),
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
                                 cfg.protocols.redis = redis;
+                            } else if pb.name == "postgresql" {
+                                let mut postgresql =
+                                    crate::model::PostgresqlProtocolDecl::default();
+                                for pit in &pb.items {
+                                    if let Item::Directive(d) = pit {
+                                        match d.name.as_str() {
+                                            "max_message_bytes" => {
+                                                if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                    d.args.first()
+                                                {
+                                                    postgresql.max_message_bytes = *n;
+                                                }
+                                            }
+                                            "idle_timeout" => {
+                                                if let Some(dur) = d
+                                                    .args
+                                                    .first()
+                                                    .and_then(duration_from_protocol_idle_arg)
+                                                {
+                                                    postgresql.idle_timeout = dur;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                cfg.protocols.postgresql = postgresql;
+                            } else if pb.name == "clickhouse" {
+                                let mut ch = crate::model::ClickHouseProtocolDecl::default();
+                                for pit in &pb.items {
+                                    if let Item::Directive(d) = pit {
+                                        match d.name.as_str() {
+                                            "max_body_bytes" => {
+                                                if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                    d.args.first()
+                                                {
+                                                    ch.max_body_bytes = *n;
+                                                }
+                                            }
+                                            "idle_timeout" => {
+                                                if let Some(dur) = d
+                                                    .args
+                                                    .first()
+                                                    .and_then(duration_from_protocol_idle_arg)
+                                                {
+                                                    ch.idle_timeout = dur;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                cfg.protocols.clickhouse = ch;
                             } else if pb.name == "webdav" {
                                 let mut webdav = crate::model::WebDavProtocolDecl::default();
                                 for pit in &pb.items {
@@ -672,6 +806,22 @@ pub fn resolve(
                                                     webdav.locks_container = a.as_str();
                                                 }
                                             }
+                                            "max_request_bytes" => {
+                                                if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                    d.args.first()
+                                                {
+                                                    webdav.max_request_bytes = *n;
+                                                }
+                                            }
+                                            "idle_timeout" => {
+                                                if let Some(dur) = d
+                                                    .args
+                                                    .first()
+                                                    .and_then(duration_from_protocol_idle_arg)
+                                                {
+                                                    webdav.idle_timeout = dur;
+                                                }
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -683,6 +833,28 @@ pub fn resolve(
                                 let mut prometheus =
                                     crate::model::PrometheusProtocolDecl::default();
                                 for pit in &pb.items {
+                                    if let Item::Directive(d) = pit {
+                                        match d.name.as_str() {
+                                            "idle_timeout" => {
+                                                if let Some(dur) = d
+                                                    .args
+                                                    .first()
+                                                    .and_then(duration_from_protocol_idle_arg)
+                                                {
+                                                    prometheus.idle_timeout = dur;
+                                                }
+                                            }
+                                            "max_request_bytes" => {
+                                                if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                    d.args.first()
+                                                {
+                                                    prometheus.max_request_bytes = *n;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        continue;
+                                    }
                                     let Item::Block(rb) = pit else {
                                         continue;
                                     };
@@ -744,8 +916,76 @@ pub fn resolve(
                                 // Both spellings resolve to the same protocol
                                 // family and the one `elasticsearch` handler
                                 // (023 FR-OS-009/FR-OS-012).
-                                cfg.protocols.opensearch =
+                                let mut opensearch =
                                     crate::model::OpenSearchProtocolDecl::default();
+                                for pit in &pb.items {
+                                    if let Item::Directive(d) = pit {
+                                        match d.name.as_str() {
+                                            "handler" => {
+                                                if let Some(a) = d.args.first() {
+                                                    opensearch.handler = a.as_str();
+                                                }
+                                            }
+                                            "idle_timeout" => {
+                                                if let Some(dur) = d
+                                                    .args
+                                                    .first()
+                                                    .and_then(duration_from_protocol_idle_arg)
+                                                {
+                                                    opensearch.idle_timeout = dur;
+                                                }
+                                            }
+                                            "max_body_bytes" => {
+                                                if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                    d.args.first()
+                                                {
+                                                    opensearch.max_body_bytes = *n;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                cfg.protocols.opensearch = opensearch;
+                            } else if pb.name == "cassandra" {
+                                let mut cassandra =
+                                    crate::model::CassandraProtocolDecl::default();
+                                for pit in &pb.items {
+                                    if let Item::Directive(d) = pit {
+                                        if d.name == "idle_timeout" {
+                                            if let Some(dur) = d
+                                                .args
+                                                .first()
+                                                .and_then(duration_from_protocol_idle_arg)
+                                            {
+                                                cassandra.idle_timeout = dur;
+                                            }
+                                        } else if d.name == "max_frame_bytes" {
+                                            if let Some(Arg::Size(n) | Arg::Number(n)) =
+                                                d.args.first()
+                                            {
+                                                cassandra.max_frame_bytes = *n;
+                                            }
+                                        }
+                                    }
+                                }
+                                cfg.protocols.cassandra = cassandra;
+                            } else if pb.name == "mongodb" {
+                                let mut mongodb = crate::model::MongodbProtocolDecl::default();
+                                for pit in &pb.items {
+                                    if let Item::Directive(d) = pit {
+                                        if d.name == "idle_timeout" {
+                                            if let Some(dur) = d
+                                                .args
+                                                .first()
+                                                .and_then(duration_from_protocol_idle_arg)
+                                            {
+                                                mongodb.idle_timeout = dur;
+                                            }
+                                        }
+                                    }
+                                }
+                                cfg.protocols.mongodb = mongodb;
                             } else {
                                 // An unrecognised protocol block names itself
                                 // instead of being silently dropped
@@ -984,6 +1224,33 @@ pub fn resolve(
                         }
                     }
                 }
+                "mongodb" => {
+                    for it in &b.items {
+                        if let Item::Directive(d) = it {
+                            if d.name == "rename_inventory" {
+                                if let Some(arg) = d.args.first() {
+                                    cfg.mongodb.rename_inventory = match arg.as_str().as_str() {
+                                        "committed" => crate::model::RenameInventoryMode::Committed,
+                                        "local_catalog" => {
+                                            crate::model::RenameInventoryMode::LocalCatalog
+                                        }
+                                        _ => {
+                                            errors.push(ConfigError::new(
+                                                file,
+                                                d.line,
+                                                d.col,
+                                                "mongodb.rename_inventory",
+                                                ErrorCode::Syntax,
+                                                "rename_inventory must be committed or local_catalog",
+                                            ));
+                                            cfg.mongodb.rename_inventory
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
                 "clickhouse" => {
                     // `025`: strict block. Every key is documented in quickstart
                     // §8; anything else is refused at startup, never silently
@@ -1002,11 +1269,11 @@ pub fn resolve(
                         };
                         match d.name.as_str() {
                             "enabled" => {
-                                cfg.clickhouse.enabled = d
-                                    .args
-                                    .first()
-                                    .map(|a| matches!(a.as_str().as_str(), "on" | "true" | "1"))
-                                    .unwrap_or(true);
+                                if let Some(on) =
+                                    parse_bool_arg(d, "clickhouse.enabled", file, &mut errors)
+                                {
+                                    cfg.clickhouse.enabled = on;
+                                }
                             }
                             "wal_path" => {
                                 cfg.clickhouse.wal_path = d.args.first().map(|a| a.as_str());
@@ -1436,9 +1703,13 @@ pub fn resolve(
                         match it {
                             Item::Directive(d) => match d.name.as_str() {
                                 "enabled" => {
-                                    if let Some(a) = d.args.first() {
-                                        let v = a.as_str();
-                                        cfg.jobs.enabled = v == "on" || v == "true" || v == "1";
+                                    if let Some(on) = parse_optional_bool_arg(
+                                        d,
+                                        "jobs.enabled",
+                                        file,
+                                        &mut errors,
+                                    ) {
+                                        cfg.jobs.enabled = on;
                                     }
                                 }
                                 "catchup_concurrency" => {
@@ -1621,6 +1892,22 @@ fn interval_label(ms: i64) -> String {
     format!("{ms}ms")
 }
 
+/// Map a protocol `idle_timeout` directive argument to a wall-clock duration.
+///
+/// Bare `Nm` lexes as mebibytes for buffer/size keys; on `idle_timeout` the same
+/// token means **minutes** (`3m` → 3 minutes).
+pub fn duration_from_protocol_idle_arg(arg: &Arg) -> Option<Duration> {
+    match arg {
+        Arg::DurationMs(ms) => Some(Duration::from_millis(*ms)),
+        Arg::Number(n) => Some(Duration::from_secs(*n)),
+        Arg::Size(n) => {
+            let minutes = n / (1024 * 1024);
+            Some(Duration::from_secs(minutes.saturating_mul(60)))
+        }
+        _ => None,
+    }
+}
+
 /// Parse a quoted duration (`"5m"`, `"300s"`, `"1h"`, `"500ms"`) for rollup
 /// intervals (`021` T152).
 ///
@@ -1644,6 +1931,73 @@ fn parse_duration_ms(text: &str) -> Option<i64> {
     };
     let value = digits.parse::<i64>().ok()?;
     Some(value.saturating_mul(unit))
+}
+
+/// Parse a strict boolean literal (`on`/`off`, `true`/`false`, `1`/`0`).
+fn parse_bool_literal(arg: &Arg) -> Option<bool> {
+    match arg.as_str().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Some(true),
+        "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// A boolean directive where a bare flag means `on` and any other literal must
+/// be a recognised boolean. Invalid literals are reported, never coerced.
+fn parse_bool_arg(
+    d: &crate::ast::Directive,
+    setting: &str,
+    file: &str,
+    errors: &mut Vec<ConfigError>,
+) -> Option<bool> {
+    match d.args.first() {
+        None => Some(true),
+        Some(arg) => match parse_bool_literal(arg) {
+            Some(value) => Some(value),
+            None => {
+                errors.push(ConfigError::new(
+                    file,
+                    d.line,
+                    d.col,
+                    setting,
+                    ErrorCode::BadLiteral,
+                    format!(
+                        "invalid boolean literal '{}': expected on/off/true/false/1/0",
+                        arg.as_str()
+                    ),
+                ));
+                None
+            }
+        },
+    }
+}
+
+/// A boolean directive that keeps its prior/default value when no argument is
+/// present, and errors on an unrecognised literal when one is.
+fn parse_optional_bool_arg(
+    d: &crate::ast::Directive,
+    setting: &str,
+    file: &str,
+    errors: &mut Vec<ConfigError>,
+) -> Option<bool> {
+    let arg = d.args.first()?;
+    match parse_bool_literal(arg) {
+        Some(value) => Some(value),
+        None => {
+            errors.push(ConfigError::new(
+                file,
+                d.line,
+                d.col,
+                setting,
+                ErrorCode::BadLiteral,
+                format!(
+                    "invalid boolean literal '{}': expected on/off/true/false/1/0",
+                    arg.as_str()
+                ),
+            ));
+            None
+        }
+    }
 }
 
 /// A duration directive: `5s`/`500ms` arrive as `DurationMs`, a bare number as

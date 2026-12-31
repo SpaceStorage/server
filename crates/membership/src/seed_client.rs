@@ -6,7 +6,6 @@ use spacestorage_internode::{
     decode_frame, encode_frame, registry, CURRENT_VERSION,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -52,10 +51,9 @@ fn ack_status(ack: &JoinAck) -> &'static str {
 }
 
 async fn contact_one(addr: &str, secret: &[u8], join_payload: &[u8]) -> Result<JoinAck> {
-    let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let mut stream = spacestorage_internode::connect::connect_peer(addr, CONNECT_TIMEOUT)
         .await
-        .map_err(|_| MembershipError::Io(format!("connect_timeout:{addr}")))?
-        .map_err(|e| MembershipError::Io(e.to_string()))?;
+        .map_err(|e| MembershipError::Io(e))?;
 
     // Auth frame: msg_type 0, payload = join secret bytes.
     write_frame(&mut stream, 0, secret).await?;
@@ -79,7 +77,11 @@ async fn contact_one(addr: &str, secret: &[u8], join_payload: &[u8]) -> Result<J
     Ok(ack)
 }
 
-async fn write_frame(stream: &mut TcpStream, msg_type: u16, payload: &[u8]) -> Result<()> {
+async fn write_frame(
+    stream: &mut dyn spacestorage_internode::connect::AsyncReadWrite,
+    msg_type: u16,
+    payload: &[u8],
+) -> Result<()> {
     let enc = encode_frame(msg_type, payload);
     timeout(IO_TIMEOUT, stream.write_all(&enc))
         .await
@@ -87,7 +89,9 @@ async fn write_frame(stream: &mut TcpStream, msg_type: u16, payload: &[u8]) -> R
         .map_err(|e| MembershipError::Io(e.to_string()))
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<spacestorage_internode::Frame> {
+async fn read_frame(
+    stream: &mut dyn spacestorage_internode::connect::AsyncReadWrite,
+) -> Result<spacestorage_internode::Frame> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;

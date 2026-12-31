@@ -7,7 +7,7 @@ use spacestorage_admin_proto::AdminOp;
 use spacestorage_authz::{AuditEntry, Verb};
 use spacestorage_conformance::{
     admin_tcp_json, boot_tenancy_one_node, namespace_id, reboot_lab, seed_namespace_binding,
-    seed_namespace_role, LAB_ADMIN_TOKEN,
+    seed_namespace_role, seed_session_principal, LAB_ADMIN_TOKEN,
 };
 use std::time::Duration;
 use uuid::Uuid;
@@ -65,9 +65,13 @@ fn body_json(text: &str) -> serde_json::Value {
     serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or("{}")).unwrap_or_default()
 }
 
-fn mint_session(node: &std::sync::Arc<spacestorage_node::Node>, principal_id: Uuid) -> String {
+async fn mint_session(
+    node: &std::sync::Arc<spacestorage_node::Node>,
+    principal_id: Uuid,
+) -> String {
+    seed_session_principal(node, principal_id, "acme_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
-    let (hex, _) = store.issue(principal_id, "acme-admin", false, 0, Duration::from_secs(3600));
+    let (hex, _) = store.issue(principal_id, "acme_admin", false, 0, Duration::from_secs(3600));
     format!("ss_session={hex}")
 }
 
@@ -99,7 +103,7 @@ async fn scenario1_shell_and_cluster_urls_forbidden() {
     seed_namespace_binding(&lab.node, principal_id, "acme", "tenant").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
 
     let (st, body) = http_get(port, &host, &cookie, "/v1/auth/session").await;
     assert_eq!(st, 200);
@@ -251,7 +255,7 @@ async fn scenario4_audit_list_scope() {
 
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
     let csrf = session_csrf(&lab.node, &cookie);
 
     let (st, raw) = http_get(port, &host, &cookie, "/v1/ui/audit").await;
@@ -325,7 +329,7 @@ async fn scenario4_audit_without_audit_read_forbidden() {
     seed_namespace_binding(&lab.node, principal_id, "acme", "tenant").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
 
     let (st, raw) = http_get(port, &host, &cookie, "/v1/ui/audit").await;
     assert_eq!(st, 403);
@@ -352,7 +356,7 @@ async fn scenario2_cross_tenant_and_console_verbs() {
     seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
     let csrf = session_csrf(&lab.node, &cookie);
 
     let (st, raw) = http_get(port, &host, &cookie, "/v1/ui/namespaces/acme").await;
@@ -443,7 +447,7 @@ async fn scenario3_monitoring_and_metrics_cookie() {
     seed_namespace_binding(&lab.node, principal_id, "acme", "metrics").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
 
     let (st, _) = http_get(port, &host, &cookie, "/v1/ui/monitoring").await;
     assert_eq!(st, 403);
@@ -524,7 +528,7 @@ async fn scenario5_secondary_surfaces_forbidden() {
     seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
 
     let (st, os) = http_get(port, &host, &cookie, "/v1/ui/os/_cluster/health").await;
     assert_eq!(st, 403);
@@ -583,7 +587,7 @@ async fn scenario6_cluster_admin_regression() {
     let (host, cluster_cookie) = login_cluster_cookie(port).await;
     let ns_principal = Uuid::new_v4();
     seed_namespace_binding(&lab.node, ns_principal, "acme", "tenant").await;
-    let ns_cookie = mint_session(&lab.node, ns_principal);
+    let ns_cookie = mint_session(&lab.node, ns_principal).await;
 
     let (st, html) = http_get(port, &host, &cluster_cookie, "/ui/overview").await;
     assert_eq!(st, 200);
@@ -642,7 +646,7 @@ async fn scenario7_forged_scope_and_grant_reduction() {
     seed_namespace_binding(&lab.node, principal_id, "acme", "writer").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
     let csrf = session_csrf(&lab.node, &cookie);
 
     for path in [
@@ -682,7 +686,7 @@ async fn scenario7_forged_scope_and_grant_reduction() {
     assert_eq!(body_json(&ins).get("code").and_then(|v| v.as_str()), Some("forbidden"));
 
     let lab = reboot_lab(lab).await;
-    let cookie = mint_session(&lab.node, principal_id);
+    let cookie = mint_session(&lab.node, principal_id).await;
     let (st, sess) = http_get(lab.ports.admin_http, &host, &cookie, "/v1/auth/session").await;
     assert_eq!(st, 200);
     assert_eq!(

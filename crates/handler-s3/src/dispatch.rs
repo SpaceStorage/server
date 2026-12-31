@@ -1,9 +1,10 @@
 //! Classify-gated S3 API verbs via shared `PlannerEngine` (005 T086).
 
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use spacestorage_authz::Verb;
+use spacestorage_authz::{PrincipalStore, Verb};
 use spacestorage_commit::CommitService;
 use spacestorage_compat::{
     ClassifyOutcome, CompatError, DialectProfile, LimitServices, PrincipalHold, ProtocolId,
@@ -21,8 +22,8 @@ use crate::multipart::MultipartRegistry;
 use crate::xml::{
     bucket_location_xml, complete_multipart_upload_result, delete_objects_result_xml,
     initiate_multipart_xml, list_buckets_xml, list_multipart_uploads_xml, list_objects_v2_xml,
-    list_parts_xml, parse_complete_multipart_parts, parse_delete_keys, s3_bucket_list_name,
-    s3_bucket_name_valid,
+    client_hidden_bucket_refusal, is_hidden_system_container, list_parts_xml,
+    parse_complete_multipart_parts, parse_delete_keys, s3_bucket_list_name, s3_bucket_name_valid,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +92,10 @@ pub struct SessionState {
     pub commit: Option<Arc<dyn CommitService>>,
     /// Last counted acks from a commit-path `exec_async` / quorum read (`030` T077).
     pub last_quorum_ack: Option<QuorumAck>,
+    pub production_profile: bool,
+    pub tenant_principals: Option<Arc<PrincipalStore>>,
+    /// Copied from the handler. False on the shipped daemon.
+    pub allow_demo_auth: bool,
 }
 
 impl SessionState {
@@ -116,6 +121,9 @@ impl SessionState {
             requested_opts: Vec::new(),
             commit: None,
             last_quorum_ack: None,
+            production_profile: false,
+            tenant_principals: None,
+            allow_demo_auth: false,
         }
     }
 
@@ -456,15 +464,39 @@ impl SessionState {
     }
 
     fn bucket_empty(&mut self, bucket: &str) -> Result<bool, S3Reply> {
-        let keys = self.user_keys(bucket)?;
-        let uploads = merged_multipart_uploads(self, bucket)?;
-        Ok(keys.is_empty() && uploads.is_empty())
+        Ok(!self.bucket_has_user_keys(bucket)?
+            && !bucket_has_multipart_uploads(self, bucket)?)
     }
 
     async fn bucket_empty_async(&mut self, bucket: &str) -> Result<bool, S3Reply> {
-        let keys = self.user_keys_async(bucket).await?;
-        let uploads = merged_multipart_uploads_async(self, bucket).await?;
-        Ok(keys.is_empty() && uploads.is_empty())
+        Ok(!self.bucket_has_user_keys_async(bucket).await?
+            && !bucket_has_multipart_uploads_async(self, bucket).await?)
+    }
+
+    /// Whether the bucket has any user-visible object key (`FR-027` pagination
+    /// honesty: one catalog page, not `catalog.keys`).
+    fn bucket_has_user_keys(&self, bucket: &str) -> Result<bool, S3Reply> {
+        if !self.bucket_exists(bucket) {
+            return Err(S3Reply::Error {
+                code: "NoSuchBucket".into(),
+                message: bucket.into(),
+            });
+        }
+        require_read_quorum(self, bucket)?;
+        let (page, _) = list_keys_page_from_catalog(self, bucket, "", None, 1)?;
+        Ok(!page.is_empty())
+    }
+
+    async fn bucket_has_user_keys_async(&self, bucket: &str) -> Result<bool, S3Reply> {
+        if !self.bucket_exists(bucket) {
+            return Err(S3Reply::Error {
+                code: "NoSuchBucket".into(),
+                message: bucket.into(),
+            });
+        }
+        require_read_quorum_async(self, bucket).await?;
+        let (page, _) = list_keys_page_from_catalog(self, bucket, "", None, 1)?;
+        Ok(!page.is_empty())
     }
 
     /// `Ok(false)` only when the point read succeeded and the key is absent.
@@ -1095,141 +1127,428 @@ fn etag_matches(stored: &str, presented: &str) -> bool {
     norm(stored).eq_ignore_ascii_case(&norm(presented))
 }
 
-fn merged_multipart_uploads(
-    session: &mut SessionState,
-    bucket: &str,
-) -> Result<Vec<(String, String, String)>, S3Reply> {
-    let mut uploads = session
+fn bucket_has_multipart_uploads(session: &mut SessionState, bucket: &str) -> Result<bool, S3Reply> {
+    if session
         .multipart
         .read()
         .expect("multipart")
-        .list_for_bucket(bucket, &session.namespace);
-    let mut seen: std::collections::HashSet<String> =
-        uploads.iter().map(|(_, id, _)| id.clone()).collect();
-    for (key, upload_id, initiator) in list_persisted_uploads(session, bucket)? {
-        if seen.insert(upload_id.clone()) {
-            uploads.push((key, upload_id, initiator));
-        }
+        .bucket_has_upload(bucket, &session.namespace)
+    {
+        return Ok(true);
     }
-    Ok(uploads)
+    bucket_has_persisted_upload(session, bucket)
 }
 
-async fn merged_multipart_uploads_async(
+async fn bucket_has_multipart_uploads_async(
     session: &mut SessionState,
     bucket: &str,
-) -> Result<Vec<(String, String, String)>, S3Reply> {
-    let mut uploads = session
+) -> Result<bool, S3Reply> {
+    if session
         .multipart
         .read()
         .expect("multipart")
-        .list_for_bucket(bucket, &session.namespace);
-    let mut seen: std::collections::HashSet<String> =
-        uploads.iter().map(|(_, id, _)| id.clone()).collect();
-    for (key, upload_id, initiator) in list_persisted_uploads_async(session, bucket).await? {
-        if seen.insert(upload_id.clone()) {
-            uploads.push((key, upload_id, initiator));
-        }
+        .bucket_has_upload(bucket, &session.namespace)
+    {
+        return Ok(true);
     }
-    Ok(uploads)
+    bucket_has_persisted_upload_async(session, bucket).await
 }
 
-fn list_persisted_uploads(
-    session: &mut SessionState,
-    bucket: &str,
-) -> Result<Vec<(String, String, String)>, S3Reply> {
-    let keys = match session.user_keys(UPLOAD_CONTAINER) {
-        Ok(k) => k,
-        Err(S3Reply::Error { code, .. }) if code == "NoSuchBucket" => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut out = Vec::new();
-    for key in keys {
-        let Some(upload_id) = key.strip_prefix("m/") else {
-            continue;
+fn bucket_has_persisted_upload(session: &mut SessionState, bucket: &str) -> Result<bool, S3Reply> {
+    let mut cursor: Option<String> = None;
+    loop {
+        let (page, next) = match list_keys_page_from_catalog(
+            session,
+            UPLOAD_CONTAINER,
+            "m/",
+            cursor.as_deref(),
+            UPLOAD_KEY_PAGE,
+        ) {
+            Ok(page) => page,
+            Err(S3Reply::Error { code, .. }) if code == "NoSuchBucket" => return Ok(false),
+            Err(e) => return Err(e),
         };
-        if session
-            .multipart
-            .read()
-            .expect("multipart")
-            .contains(upload_id)
-        {
-            continue;
-        }
-        let r = session.exec(LogicalRequest::Point {
-            container: UPLOAD_CONTAINER.into(),
-            key: format!("m/{upload_id}"),
-        })?;
-        let raw = r
-            .rows
-            .first()
-            .and_then(|row| row.get(1))
-            .and_then(|x| x.clone())
-            .unwrap_or_default()
-            .into_bytes();
-        let (_, meta_body) = meta::load_value(&raw);
-        let Some((id, namespace, upload_bucket, object_key)) =
-            MultipartRegistry::decode_meta_fields(&meta_body)
-        else {
-            continue;
-        };
-        if upload_bucket != bucket || namespace != session.namespace {
-            continue;
-        }
-        out.push((object_key, id, String::new()));
-    }
-    Ok(out)
-}
-
-async fn list_persisted_uploads_async(
-    session: &mut SessionState,
-    bucket: &str,
-) -> Result<Vec<(String, String, String)>, S3Reply> {
-    let keys = match session.user_keys_async(UPLOAD_CONTAINER).await {
-        Ok(k) => k,
-        Err(S3Reply::Error { code, .. }) if code == "NoSuchBucket" => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut out = Vec::new();
-    for key in keys {
-        let Some(upload_id) = key.strip_prefix("m/") else {
-            continue;
-        };
-        if session
-            .multipart
-            .read()
-            .expect("multipart")
-            .contains(upload_id)
-        {
-            continue;
-        }
-        let r = session
-            .run_query_async(LogicalRequest::Point {
+        for key in page {
+            let Some(upload_id) = key.strip_prefix("m/") else {
+                continue;
+            };
+            if session
+                .multipart
+                .read()
+                .expect("multipart")
+                .contains(upload_id)
+            {
+                continue;
+            }
+            let r = session.exec(LogicalRequest::Point {
                 container: UPLOAD_CONTAINER.into(),
                 key: format!("m/{upload_id}"),
-            })
-            .await?;
-        let raw = r
-            .rows
-            .first()
-            .and_then(|row| row.get(1))
-            .and_then(|x| x.clone())
-            .unwrap_or_default()
-            .into_bytes();
-        let (_, meta_body) = meta::load_value(&raw);
-        let Some((id, namespace, upload_bucket, object_key)) =
-            MultipartRegistry::decode_meta_fields(&meta_body)
-        else {
-            continue;
-        };
-        if upload_bucket != bucket || namespace != session.namespace {
-            continue;
+            })?;
+            let raw = r
+                .rows
+                .first()
+                .and_then(|row| row.get(1))
+                .and_then(|x| x.clone())
+                .unwrap_or_default()
+                .into_bytes();
+            let (_, meta_body) = meta::load_value(&raw);
+            let Some((_, namespace, upload_bucket, _)) =
+                MultipartRegistry::decode_meta_fields(&meta_body)
+            else {
+                continue;
+            };
+            if upload_bucket == bucket && namespace == session.namespace {
+                return Ok(true);
+            }
         }
-        out.push((object_key, id, String::new()));
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
     }
-    Ok(out)
+    Ok(false)
+}
+
+async fn bucket_has_persisted_upload_async(
+    session: &mut SessionState,
+    bucket: &str,
+) -> Result<bool, S3Reply> {
+    let mut cursor: Option<String> = None;
+    loop {
+        let (page, next) = match list_keys_page_from_catalog(
+            session,
+            UPLOAD_CONTAINER,
+            "m/",
+            cursor.as_deref(),
+            UPLOAD_KEY_PAGE,
+        ) {
+            Ok(page) => page,
+            Err(S3Reply::Error { code, .. }) if code == "NoSuchBucket" => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for key in page {
+            let Some(upload_id) = key.strip_prefix("m/") else {
+                continue;
+            };
+            if session
+                .multipart
+                .read()
+                .expect("multipart")
+                .contains(upload_id)
+            {
+                continue;
+            }
+            let r = session
+                .run_query_async(LogicalRequest::Point {
+                    container: UPLOAD_CONTAINER.into(),
+                    key: format!("m/{upload_id}"),
+                })
+                .await?;
+            let raw = r
+                .rows
+                .first()
+                .and_then(|row| row.get(1))
+                .and_then(|x| x.clone())
+                .unwrap_or_default()
+                .into_bytes();
+            let (_, meta_body) = meta::load_value(&raw);
+            let Some((_, namespace, upload_bucket, _)) =
+                MultipartRegistry::decode_meta_fields(&meta_body)
+            else {
+                continue;
+            };
+            if upload_bucket == bucket && namespace == session.namespace {
+                return Ok(true);
+            }
+        }
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(false)
+}
+
+fn decode_persisted_upload_for_bucket(
+    session: &SessionState,
+    bucket: &str,
+    upload_id: &str,
+    raw: Vec<u8>,
+) -> Option<(String, String, String)> {
+    if session
+        .multipart
+        .read()
+        .expect("multipart")
+        .contains(upload_id)
+    {
+        return None;
+    }
+    let (_, meta_body) = meta::load_value(&raw);
+    let (id, namespace, upload_bucket, object_key) =
+        MultipartRegistry::decode_meta_fields(&meta_body)?;
+    if upload_bucket != bucket || namespace != session.namespace {
+        return None;
+    }
+    Some((object_key, id, String::new()))
+}
+
+fn multipart_upload_after_marker(
+    row: &(String, String, String),
+    key_marker: &str,
+    upload_id_marker: &str,
+) -> bool {
+    match row.0.as_str().cmp(key_marker) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => row.1.as_str() > upload_id_marker,
+    }
+}
+
+fn heap_offer_multipart(
+    heap: &mut BinaryHeap<(String, String, String)>,
+    row: (String, String, String),
+    prefix: &str,
+    max_uploads: usize,
+    has_marker: bool,
+    key_marker: &str,
+    upload_id_marker: &str,
+) {
+    if !prefix.is_empty() && !row.0.starts_with(prefix) {
+        return;
+    }
+    if has_marker && !multipart_upload_after_marker(&row, key_marker, upload_id_marker) {
+        return;
+    }
+    heap.push(row);
+    if heap.len() > max_uploads + 1 {
+        heap.pop();
+    }
+}
+
+fn visit_persisted_bucket_uploads(
+    session: &mut SessionState,
+    bucket: &str,
+    mut visit: impl FnMut((String, String, String)) -> Result<(), S3Reply>,
+) -> Result<(), S3Reply> {
+    let mut cursor: Option<String> = None;
+    loop {
+        let (page, next) = match list_keys_page_from_catalog(
+            session,
+            UPLOAD_CONTAINER,
+            "m/",
+            cursor.as_deref(),
+            UPLOAD_KEY_PAGE,
+        ) {
+            Ok(page) => page,
+            Err(S3Reply::Error { code, .. }) if code == "NoSuchBucket" => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for key in page {
+            let Some(upload_id) = key.strip_prefix("m/") else {
+                continue;
+            };
+            let r = session.exec(LogicalRequest::Point {
+                container: UPLOAD_CONTAINER.into(),
+                key: format!("m/{upload_id}"),
+            })?;
+            let raw = r
+                .rows
+                .first()
+                .and_then(|row| row.get(1))
+                .and_then(|x| x.clone())
+                .unwrap_or_default()
+                .into_bytes();
+            if let Some(row) = decode_persisted_upload_for_bucket(session, bucket, upload_id, raw)
+            {
+                visit(row)?;
+            }
+        }
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(())
+}
+
+async fn visit_persisted_bucket_uploads_async(
+    session: &mut SessionState,
+    bucket: &str,
+    mut visit: impl FnMut((String, String, String)) -> Result<(), S3Reply>,
+) -> Result<(), S3Reply> {
+    let mut cursor: Option<String> = None;
+    loop {
+        let (page, next) = match list_keys_page_from_catalog(
+            session,
+            UPLOAD_CONTAINER,
+            "m/",
+            cursor.as_deref(),
+            UPLOAD_KEY_PAGE,
+        ) {
+            Ok(page) => page,
+            Err(S3Reply::Error { code, .. }) if code == "NoSuchBucket" => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for key in page {
+            let Some(upload_id) = key.strip_prefix("m/") else {
+                continue;
+            };
+            let r = session
+                .run_query_async(LogicalRequest::Point {
+                    container: UPLOAD_CONTAINER.into(),
+                    key: format!("m/{upload_id}"),
+                })
+                .await?;
+            let raw = r
+                .rows
+                .first()
+                .and_then(|row| row.get(1))
+                .and_then(|x| x.clone())
+                .unwrap_or_default()
+                .into_bytes();
+            if let Some(row) = decode_persisted_upload_for_bucket(session, bucket, upload_id, raw)
+            {
+                visit(row)?;
+            }
+        }
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(())
+}
+
+fn collect_multipart_upload_page(
+    session: &mut SessionState,
+    bucket: &str,
+    prefix: &str,
+    max_uploads: usize,
+    key_marker: &str,
+    upload_id_marker: &str,
+) -> Result<(Vec<(String, String, String)>, bool, Option<String>, Option<String>), S3Reply> {
+    let has_marker = !(key_marker.is_empty() && upload_id_marker.is_empty());
+    let mut heap = BinaryHeap::new();
+    session
+        .multipart
+        .read()
+        .expect("multipart")
+        .for_each_for_bucket(bucket, &session.namespace, |row| {
+            heap_offer_multipart(
+                &mut heap,
+                row,
+                prefix,
+                max_uploads,
+                has_marker,
+                key_marker,
+                upload_id_marker,
+            );
+        });
+    visit_persisted_bucket_uploads(session, bucket, |row| {
+        heap_offer_multipart(
+            &mut heap,
+            row,
+            prefix,
+            max_uploads,
+            has_marker,
+            key_marker,
+            upload_id_marker,
+        );
+        Ok(())
+    })?;
+    let mut items: Vec<_> = heap.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if items.len() > max_uploads {
+        let _lookahead = items.pop().expect("page len");
+        let (next_key, next_id) = {
+            let last = items
+                .last()
+                .expect("truncated page retains max_uploads returned rows");
+            (last.0.clone(), last.1.clone())
+        };
+        Ok((items, true, Some(next_key), Some(next_id)))
+    } else {
+        Ok((items, false, None, None))
+    }
+}
+
+async fn collect_multipart_upload_page_async(
+    session: &mut SessionState,
+    bucket: &str,
+    prefix: &str,
+    max_uploads: usize,
+    key_marker: &str,
+    upload_id_marker: &str,
+) -> Result<(Vec<(String, String, String)>, bool, Option<String>, Option<String>), S3Reply> {
+    let has_marker = !(key_marker.is_empty() && upload_id_marker.is_empty());
+    let mut heap = BinaryHeap::new();
+    session
+        .multipart
+        .read()
+        .expect("multipart")
+        .for_each_for_bucket(bucket, &session.namespace, |row| {
+            heap_offer_multipart(
+                &mut heap,
+                row,
+                prefix,
+                max_uploads,
+                has_marker,
+                key_marker,
+                upload_id_marker,
+            );
+        });
+    visit_persisted_bucket_uploads_async(session, bucket, |row| {
+        heap_offer_multipart(
+            &mut heap,
+            row,
+            prefix,
+            max_uploads,
+            has_marker,
+            key_marker,
+            upload_id_marker,
+        );
+        Ok(())
+    })
+    .await?;
+    let mut items: Vec<_> = heap.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if items.len() > max_uploads {
+        let _lookahead = items.pop().expect("page len");
+        let (next_key, next_id) = {
+            let last = items
+                .last()
+                .expect("truncated page retains max_uploads returned rows");
+            (last.0.clone(), last.1.clone())
+        };
+        Ok((items, true, Some(next_key), Some(next_id)))
+    } else {
+        Ok((items, false, None, None))
+    }
 }
 
 const UPLOAD_CONTAINER: &str = "__s3_uploads";
+const UPLOAD_KEY_PAGE: usize = 256;
+
+/// Refuse client HTTP routes that name a hidden system container. Internal
+/// `object_layer` / lock-store paths must keep using `dispatch*` without this gate.
+pub fn refuse_client_hidden_bucket_http(bucket: &str) -> Option<S3Reply> {
+    client_hidden_bucket_refusal(bucket).map(|(code, message)| S3Reply::Error {
+        code: code.into(),
+        message,
+    })
+}
+
+fn copy_source_bucket(copy_source: &str) -> Option<&str> {
+    let trimmed = copy_source.trim().trim_start_matches('/');
+    trimmed.split_once('/').map(|(bucket, _)| bucket)
+}
+
+/// Refuse client `CopyObject` / `UploadPartCopy` when `x-amz-copy-source` names a
+/// hidden system container bucket (including ListBuckets `x--<hex>` escape).
+pub fn refuse_client_hidden_copy_source_http(copy_source: &str) -> Option<S3Reply> {
+    let src_bucket = copy_source_bucket(copy_source)?;
+    refuse_client_hidden_bucket_http(src_bucket)
+}
 
 fn require_read_quorum(session: &SessionState, container: &str) -> Result<(), S3Reply> {
     use spacestorage_commit::QuorumLevel;
@@ -2099,11 +2418,278 @@ pub async fn list_keys_async(
     bucket: &str,
     prefix: &str,
 ) -> Result<Vec<String>, S3Reply> {
-    let keys = session.user_keys_async(bucket).await?;
-    Ok(keys
-        .into_iter()
-        .filter(|k| prefix.is_empty() || k.starts_with(prefix))
-        .collect())
+    let (page, _) =
+        list_keys_page_async(session, bucket, prefix, None, usize::MAX).await?;
+    Ok(page)
+}
+
+fn common_prefix_for(key: &str, prefix: &str, delimiter: &str) -> Option<String> {
+    if delimiter.is_empty() {
+        return None;
+    }
+    let rest = key.strip_prefix(prefix).unwrap_or(key);
+    let idx = rest.find(delimiter)?;
+    Some(format!("{prefix}{}{delimiter}", &rest[..idx]))
+}
+
+fn next_visible_key(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+    after: Option<&str>,
+) -> Result<Option<String>, S3Reply> {
+    let (keys, _) = list_keys_page_from_catalog(session, bucket, prefix, after, 1)?;
+    Ok(keys.into_iter().next())
+}
+
+/// One delimiter LIST page. `max_keys` counts returned keys plus common
+/// prefixes. A common prefix consumes every following key in that group so the
+/// continuation token resumes after the group and cannot repeat the prefix.
+/// Keys are walked one at a time; the full matching set is not retained
+/// (`INV-006`).
+fn delimited_listing_names(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+    delimiter: &str,
+    start_after: Option<&str>,
+    max_keys: usize,
+) -> Result<(Vec<(String, bool)>, Option<String>), S3Reply> {
+    let max_keys = max_keys.max(1);
+    let mut cursor = start_after.map(str::to_string);
+    let mut pending: Option<String> = None;
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut last_consumed: Option<String> = None;
+    while out.len() < max_keys {
+        let key = if let Some(ready) = pending.take() {
+            ready
+        } else {
+            match next_visible_key(session, bucket, prefix, cursor.as_deref())? {
+                Some(key) => key,
+                None => break,
+            }
+        };
+        cursor = Some(key.clone());
+        last_consumed = Some(key.clone());
+        if let Some(group) = common_prefix_for(&key, prefix, delimiter) {
+            loop {
+                match next_visible_key(session, bucket, prefix, cursor.as_deref())? {
+                    Some(next)
+                        if common_prefix_for(&next, prefix, delimiter).as_deref()
+                            == Some(group.as_str()) =>
+                    {
+                        cursor = Some(next.clone());
+                        last_consumed = Some(next);
+                    }
+                    Some(next) => {
+                        pending = Some(next);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            out.push((group, true));
+        } else {
+            out.push((key, false));
+        }
+    }
+    let truncated = if out.len() < max_keys {
+        false
+    } else if pending.is_some() {
+        true
+    } else {
+        next_visible_key(session, bucket, prefix, last_consumed.as_deref())?.is_some()
+    };
+    Ok((out, if truncated { last_consumed } else { None }))
+}
+
+async fn delimited_listing_async(
+    session: &mut SessionState,
+    bucket: &str,
+    prefix: &str,
+    delimiter: &str,
+    start_after: Option<&str>,
+    max_keys: usize,
+) -> Result<(Vec<ListItem>, Option<String>), S3Reply> {
+    require_read_quorum_async(session, bucket).await?;
+    let (names, next) = delimited_listing_names(session, bucket, prefix, delimiter, start_after, max_keys)?;
+    let mut items = Vec::with_capacity(names.len());
+    for (name, is_prefix) in names {
+        if is_prefix {
+            items.push(ListItem {
+                name,
+                etag: String::new(),
+                size: 0,
+                last_modified: 0,
+                is_prefix: true,
+            });
+        } else {
+            let (etag, size, last_modified) = stored_object_stat_async(session, bucket, &name).await?;
+            items.push(ListItem {
+                name,
+                etag,
+                size,
+                last_modified,
+                is_prefix: false,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((items, next))
+}
+
+fn delimited_listing_sync(
+    session: &mut SessionState,
+    bucket: &str,
+    prefix: &str,
+    delimiter: &str,
+    start_after: Option<&str>,
+    max_keys: usize,
+) -> Result<(Vec<ListItem>, Option<String>), S3Reply> {
+    require_read_quorum(session, bucket)?;
+    let (names, next) = delimited_listing_names(session, bucket, prefix, delimiter, start_after, max_keys)?;
+    let mut items = Vec::with_capacity(names.len());
+    for (name, is_prefix) in names {
+        if is_prefix {
+            items.push(ListItem {
+                name,
+                etag: String::new(),
+                size: 0,
+                last_modified: 0,
+                is_prefix: true,
+            });
+        } else {
+            let (etag, size, last_modified) = stored_object_stat(session, bucket, &name)?;
+            items.push(ListItem {
+                name,
+                etag,
+                size,
+                last_modified,
+                is_prefix: false,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((items, next))
+}
+
+/// Page `limit` visible keys after `cursor` from the ordered row map without
+/// materializing the full matching set (`INV-006`). Internal control records
+/// (`\0...`) are skipped and do not consume page slots.
+fn collect_visible_keys_page(
+    cat: &spacestorage_types::ContainerCatalog,
+    id: spacestorage_types::ContainerId,
+    after: Option<&str>,
+    limit: usize,
+    match_pat: Option<&str>,
+) -> Result<(Vec<String>, Option<String>), spacestorage_types::TypeError> {
+    let limit = limit.max(1);
+    let mut collected = Vec::new();
+    let mut cursor = after.map(str::to_string);
+    let mut more = false;
+    loop {
+        let remaining = limit.saturating_sub(collected.len());
+        if remaining == 0 {
+            break;
+        }
+        let (raw, next) = cat.keys_page(id, cursor.as_deref(), remaining, match_pat)?;
+        if raw.is_empty() {
+            break;
+        }
+        let last_raw = raw.last().cloned();
+        for key in raw {
+            if !key.starts_with('\0') {
+                collected.push(key);
+            }
+        }
+        if next.is_some() {
+            cursor = last_raw;
+            if collected.len() >= limit {
+                more = true;
+                break;
+            }
+        } else {
+            more = false;
+            break;
+        }
+    }
+    Ok((collected, if more { cursor } else { None }))
+}
+
+fn list_keys_page_from_catalog(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    max_keys: usize,
+) -> Result<(Vec<String>, Option<String>), S3Reply> {
+    let cat = session.catalog.read().expect("catalog");
+    let described = cat
+        .describe(&session.namespace, bucket)
+        .map_err(|e| S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: e.to_string(),
+        })?;
+    let after = start_after.filter(|marker| {
+        prefix.is_empty() || marker.starts_with(prefix)
+    });
+    let pat = if prefix.is_empty() {
+        None
+    } else {
+        Some(format!("{prefix}*"))
+    };
+    collect_visible_keys_page(&cat, described.id, after, max_keys.max(1), pat.as_deref())
+        .map_err(|e| S3Reply::Error {
+            code: "InternalError".into(),
+            message: e.to_string(),
+        })
+}
+
+/// Sorted object keys for one prefix, returning at most `max_keys` entries after
+/// `start_after` without materializing the full prefix (`INV-006`). The marker
+/// is the last returned key when more keys exist.
+pub async fn list_keys_page_async(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    max_keys: usize,
+) -> Result<(Vec<String>, Option<String>), S3Reply> {
+    if !session.bucket_exists(bucket) {
+        return Err(S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: bucket.into(),
+        });
+    }
+    require_read_quorum_async(session, bucket).await?;
+    list_keys_page_from_catalog(session, bucket, prefix, start_after, max_keys)
+}
+
+pub fn list_keys_page(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    max_keys: usize,
+) -> Result<(Vec<String>, Option<String>), S3Reply> {
+    list_keys_page_sync(session, bucket, prefix, start_after, max_keys)
+}
+
+fn list_keys_page_sync(
+    session: &SessionState,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    max_keys: usize,
+) -> Result<(Vec<String>, Option<String>), S3Reply> {
+    if !session.bucket_exists(bucket) {
+        return Err(S3Reply::Error {
+            code: "NoSuchBucket".into(),
+            message: bucket.into(),
+        });
+    }
+    require_read_quorum(session, bucket)?;
+    list_keys_page_from_catalog(session, bucket, prefix, start_after, max_keys)
 }
 
 #[derive(Clone)]
@@ -3161,20 +3747,30 @@ async fn list_objects_async(session: &mut SessionState, upper: &str, args: &[&st
     if let Err(e) = require_read_quorum_async(session, bucket).await {
         return e;
     }
-    let keys = match list_keys_async(session, bucket, prefix).await {
-        Ok(k) => k,
-        Err(e) => return e,
-    };
     let delimiter = args.get(4).copied().unwrap_or("");
     let encoding = args.get(5).map(|s| *s == "url").unwrap_or(false);
     let legacy_v1 = upper == "LISTOBJECTS";
-    let items = match build_listing_async(session, bucket, keys, prefix, delimiter).await {
-        Ok(items) => items,
-        Err(e) => return e,
+    let (page, next_key) = if delimiter.is_empty() {
+        let (keys, next_key) =
+            match list_keys_page_async(session, bucket, prefix, start_after, max_keys).await {
+                Ok(page) => page,
+                Err(e) => return e,
+            };
+        let items = match build_listing_async(session, bucket, keys, prefix, delimiter).await {
+            Ok(items) => items,
+            Err(e) => return e,
+        };
+        (items, next_key)
+    } else {
+        match delimited_listing_async(session, bucket, prefix, delimiter, start_after, max_keys).await
+        {
+            Ok(page) => page,
+            Err(e) => return e,
+        }
     };
-    let (page, truncated) = paginate_items(&items, max_keys, start_after);
+    let truncated = next_key.is_some();
     let cont = if truncated {
-        page.last().map(|i| i.name.as_str())
+        next_key.as_deref()
     } else {
         None
     };
@@ -3220,16 +3816,50 @@ async fn list_parts_async(session: &mut SessionState, args: &[&str]) -> S3Reply 
     S3Reply::Xml(list_parts_xml(upload_id, &parts))
 }
 
+const DEFAULT_MAX_MULTIPART_UPLOADS: usize = 1000;
+
+fn parse_max_multipart_uploads(raw: &str) -> usize {
+    if raw.is_empty() {
+        return DEFAULT_MAX_MULTIPART_UPLOADS;
+    }
+    raw.parse::<usize>()
+        .unwrap_or(DEFAULT_MAX_MULTIPART_UPLOADS)
+        .clamp(1, DEFAULT_MAX_MULTIPART_UPLOADS)
+}
+
 async fn list_multipart_uploads_async(session: &mut SessionState, args: &[&str]) -> S3Reply {
     let bucket = args.first().copied().unwrap_or("bucket");
+    let prefix = args.get(1).copied().unwrap_or("");
+    let max_uploads = parse_max_multipart_uploads(args.get(2).copied().unwrap_or(""));
+    let key_marker = args.get(3).copied().unwrap_or("");
+    let upload_id_marker = args.get(4).copied().unwrap_or("");
     if let Err(e) = require_read_quorum_async(session, bucket).await {
         return e;
     }
-    let uploads = match merged_multipart_uploads_async(session, bucket).await {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    S3Reply::Xml(list_multipart_uploads_xml(bucket, &uploads))
+    let (page, is_truncated, next_key, next_id) =
+        match collect_multipart_upload_page_async(
+            session,
+            bucket,
+            prefix,
+            max_uploads,
+            key_marker,
+            upload_id_marker,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(e) => return e,
+        };
+    S3Reply::Xml(list_multipart_uploads_xml(
+        bucket,
+        &page,
+        max_uploads,
+        key_marker,
+        upload_id_marker,
+        is_truncated,
+        next_key.as_deref(),
+        next_id.as_deref(),
+    ))
 }
 
 async fn get_object_async(session: &mut SessionState, upper: &str, args: &[&str]) -> S3Reply {
@@ -3337,7 +3967,6 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
     if let Err(e) = session.require_grant(grant_for(&upper)) {
         return e;
     }
-
     match upper.as_str() {
         "LISTBUCKETS" => {
             if !session.namespace_bound {
@@ -3350,7 +3979,7 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
             let buckets: Vec<(String, String)> = cat
                 .list()
                 .filter(|c| c.namespace.as_str() == session.namespace)
-                .filter(|c| !c.name.as_str().starts_with("__"))
+                .filter(|c| !is_hidden_system_container(c.name.as_str()))
                 .map(|c| {
                     let raw = c.name.as_str();
                     (s3_bucket_list_name(raw), c.model.machine_name().to_string())
@@ -3481,20 +4110,31 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
                     message: bucket.into(),
                 };
             }
-            let keys = match list_keys(session, bucket, prefix) {
-                Ok(k) => k,
-                Err(e) => return e,
-            };
             let delimiter = args.get(4).copied().unwrap_or("");
             let encoding = args.get(5).map(|s| *s == "url").unwrap_or(false);
             let legacy_v1 = upper == "LISTOBJECTS";
-            let items = match build_listing(session, bucket, keys, prefix, delimiter) {
-                Ok(items) => items,
-                Err(e) => return e,
+            let (page, next_key) = if delimiter.is_empty() {
+                let (keys, next_key) =
+                    match list_keys_page_sync(session, bucket, prefix, start_after, max_keys) {
+                        Ok(page) => page,
+                        Err(e) => return e,
+                    };
+                let items = match build_listing(session, bucket, keys, prefix, delimiter) {
+                    Ok(items) => items,
+                    Err(e) => return e,
+                };
+                (items, next_key)
+            } else {
+                match delimited_listing_sync(
+                    session, bucket, prefix, delimiter, start_after, max_keys,
+                ) {
+                    Ok(page) => page,
+                    Err(e) => return e,
+                }
             };
-            let (page, truncated) = paginate_items(&items, max_keys, start_after);
+            let truncated = next_key.is_some();
             let cont = if truncated {
-                page.last().map(|i| i.name.as_str())
+                next_key.as_deref()
             } else {
                 None
             };
@@ -3727,11 +4367,32 @@ pub fn dispatch(session: &mut SessionState, verb: &str, args: &[&str]) -> S3Repl
         }
         "LISTMULTIPARTUPLOADS" => {
             let bucket = args.first().copied().unwrap_or("bucket");
-            let uploads = match merged_multipart_uploads(session, bucket) {
-                Ok(u) => u,
-                Err(e) => return e,
-            };
-            S3Reply::Xml(list_multipart_uploads_xml(bucket, &uploads))
+            let prefix = args.get(1).copied().unwrap_or("");
+            let max_uploads = parse_max_multipart_uploads(args.get(2).copied().unwrap_or(""));
+            let key_marker = args.get(3).copied().unwrap_or("");
+            let upload_id_marker = args.get(4).copied().unwrap_or("");
+            let (page, is_truncated, next_key, next_id) =
+                match collect_multipart_upload_page(
+                    session,
+                    bucket,
+                    prefix,
+                    max_uploads,
+                    key_marker,
+                    upload_id_marker,
+                ) {
+                    Ok(page) => page,
+                    Err(e) => return e,
+                };
+            S3Reply::Xml(list_multipart_uploads_xml(
+                bucket,
+                &page,
+                max_uploads,
+                key_marker,
+                upload_id_marker,
+                is_truncated,
+                next_key.as_deref(),
+                next_id.as_deref(),
+            ))
         }
         "DELETEOBJECTS" => {
             let bucket = args.first().copied().unwrap_or("bucket");
@@ -4386,4 +5047,240 @@ mod tests {
         assert_eq!(grant_for("DELETEBUCKET"), Verb::DROP);
         assert_eq!(grant_for("CREATEBUCKET"), Verb::CREATE);
     }
+    /// `031` FR-027: `ListMultipartUploads` honors `max-uploads` and markers.
+    #[test]
+    fn list_multipart_uploads_pages_with_truncation() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo(Arc::clone(&cat));
+        assert!(matches!(
+            dispatch(&mut s, "CREATEBUCKET", &["mpulist"]),
+            S3Reply::Ok
+        ));
+        for i in 0..12 {
+            let key = format!("obj{i:02}");
+            match dispatch(&mut s, "CREATEMULTIPARTUPLOAD", &["mpulist", &key]) {
+                S3Reply::Xml(_) => {}
+                other => panic!("init {i}: {other:?}"),
+            }
+        }
+        let page1 = match dispatch(&mut s, "LISTMULTIPARTUPLOADS", &["mpulist", "", "2"]) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(page1.matches("<Upload>").count(), 2, "{page1}");
+        assert!(page1.contains("<IsTruncated>true</IsTruncated>"), "{page1}");
+        let next_key = page1
+            .split("<NextKeyMarker>")
+            .nth(1)
+            .and_then(|rest| rest.split("</NextKeyMarker>").next())
+            .expect("next key marker");
+        let next_id = page1
+            .split("<NextUploadIdMarker>")
+            .nth(1)
+            .and_then(|rest| rest.split("</NextUploadIdMarker>").next())
+            .expect("next upload id marker");
+        let page2 = match dispatch(
+            &mut s,
+            "LISTMULTIPARTUPLOADS",
+            &["mpulist", "", "2", next_key, next_id],
+        ) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(page2.matches("<Upload>").count(), 2, "{page2}");
+        assert!(!page2.contains(&format!("<Key>{next_key}</Key>")), "{page2}");
+
+        fn upload_keys_in_list_multipart_xml(xml: &str) -> Vec<String> {
+            let mut keys = Vec::new();
+            for cap in xml.match_indices("<Upload><Key>") {
+                let after = &xml[cap.0 + "<Upload><Key>".len()..];
+                let key = after
+                    .split("</Key>")
+                    .next()
+                    .expect("closed Upload Key tag")
+                    .to_string();
+                keys.push(key);
+            }
+            keys
+        }
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut xml = page1;
+        loop {
+            for key in upload_keys_in_list_multipart_xml(&xml) {
+                seen.insert(key);
+            }
+            if !xml.contains("<IsTruncated>true</IsTruncated>") {
+                break;
+            }
+            let key_marker = xml
+                .split("<NextKeyMarker>")
+                .nth(1)
+                .and_then(|rest| rest.split("</NextKeyMarker>").next())
+                .expect("next key marker on truncated page")
+                .to_string();
+            let upload_id_marker = xml
+                .split("<NextUploadIdMarker>")
+                .nth(1)
+                .and_then(|rest| rest.split("</NextUploadIdMarker>").next())
+                .expect("next upload id marker on truncated page")
+                .to_string();
+            xml = match dispatch(
+                &mut s,
+                "LISTMULTIPARTUPLOADS",
+                &[
+                    "mpulist",
+                    "",
+                    "2",
+                    key_marker.as_str(),
+                    upload_id_marker.as_str(),
+                ],
+            ) {
+                S3Reply::Xml(next) => next,
+                other => panic!("continuation: {other:?}"),
+            };
+        }
+        let expected: std::collections::BTreeSet<_> =
+            (0..12).map(|i| format!("obj{i:02}")).collect();
+        assert_eq!(seen, expected, "full walk must return every upload once");
+    }
+
+    /// `031` FR-024 / INV-006 / SC-014: S3 LIST pages the ordered row map with
+    /// an exact continuation token, skips hidden control rows without consuming
+    /// a page slot, and applies prefix filtering across pages.
+    #[test]
+    fn list_objects_v2_pages_without_gaps_and_skips_hidden_control_rows() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo(Arc::clone(&cat));
+        assert!(matches!(
+            dispatch(&mut s, "CREATEBUCKET", &["bbb"]),
+            S3Reply::Ok
+        ));
+        for key in ["p/a", "p/b", "p/c", "q/a"] {
+            assert!(matches!(
+                dispatch(&mut s, "PUTOBJECT", &["bbb", key, "x"]),
+                S3Reply::OkHeaders(_)
+            ));
+        }
+        {
+            let mut c = cat.write().unwrap();
+            let id = c.describe("demo", "bbb").unwrap().id;
+            c.put(id, "\0opts", b"internal".to_vec()).unwrap();
+        }
+
+        let page1 = match dispatch(&mut s, "LISTOBJECTSV2", &["bbb", "p/", "2"]) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert!(page1.contains("<Key>p/a</Key>"), "{page1}");
+        assert!(page1.contains("<Key>p/b</Key>"), "{page1}");
+        assert!(!page1.contains("<Key>p/c</Key>"), "{page1}");
+        assert!(!page1.contains("\0opts"), "{page1}");
+        assert!(page1.contains("<IsTruncated>true</IsTruncated>"), "{page1}");
+        assert!(
+            page1.contains("<NextContinuationToken>p/b</NextContinuationToken>"),
+            "{page1}"
+        );
+
+        let page2 = match dispatch(
+            &mut s,
+            "LISTOBJECTSV2",
+            &["bbb", "p/", "2", "p/b"],
+        ) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert!(page2.contains("<Key>p/c</Key>"), "{page2}");
+        assert!(!page2.contains("<Key>p/b</Key>"), "{page2}");
+        assert!(!page2.contains("<Key>p/a</Key>"), "{page2}");
+        assert!(page2.contains("<IsTruncated>false</IsTruncated>"), "{page2}");
+        assert!(!page2.contains("NextContinuationToken"), "{page2}");
+
+        // Hidden control record alone must not turn an empty bucket into a
+        // truncated or non-empty page.
+        assert!(matches!(
+            dispatch(&mut s, "CREATEBUCKET", &["empty"]),
+            S3Reply::Ok
+        ));
+        {
+            let mut c = cat.write().unwrap();
+            let id = c.describe("demo", "empty").unwrap().id;
+            c.put(id, "\0opts", b"internal".to_vec()).unwrap();
+        }
+        let empty = match dispatch(&mut s, "LISTOBJECTSV2", &["empty", "", "2"]) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert!(empty.contains("<IsTruncated>false</IsTruncated>"), "{empty}");
+        assert!(!empty.contains("\0opts"), "{empty}");
+    }
+
+    /// `031` SC-014: delimiter LIST continuation must not repeat a CommonPrefix.
+    /// `max-keys` counts listing results, and the token resumes after the keys
+    /// consumed by the previous prefix group.
+    #[test]
+    fn list_objects_v2_delimiter_continuation_does_not_repeat_prefix() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut s = SessionState::demo(Arc::clone(&cat));
+        assert!(matches!(
+            dispatch(&mut s, "CREATEBUCKET", &["bbb"]),
+            S3Reply::Ok
+        ));
+        for key in ["a/1", "a/2", "b/1", "c"] {
+            assert!(matches!(
+                dispatch(&mut s, "PUTOBJECT", &["bbb", key, "x"]),
+                S3Reply::OkHeaders(_)
+            ));
+        }
+        let page1 = match dispatch(
+            &mut s,
+            "LISTOBJECTSV2",
+            &["bbb", "", "1", "", "/"],
+        ) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert!(page1.contains("<Prefix>a/</Prefix>"), "{page1}");
+        assert!(!page1.contains("<Prefix>b/</Prefix>"), "{page1}");
+        assert!(!page1.contains("<Key>c</Key>"), "{page1}");
+        assert!(page1.contains("<IsTruncated>true</IsTruncated>"), "{page1}");
+        let token = page1
+            .split("<NextContinuationToken>")
+            .nth(1)
+            .and_then(|rest| rest.split("</NextContinuationToken>").next())
+            .unwrap_or_else(|| panic!("missing continuation: {page1}"));
+        assert_eq!(token, "a/2", "token must resume after the prefix group: {page1}");
+
+        let page2 = match dispatch(
+            &mut s,
+            "LISTOBJECTSV2",
+            &["bbb", "", "1", token, "/"],
+        ) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert!(page2.contains("<Prefix>b/</Prefix>"), "{page2}");
+        assert!(!page2.contains("<Prefix>a/</Prefix>"), "{page2}");
+        assert!(page2.contains("<IsTruncated>true</IsTruncated>"), "{page2}");
+        let token2 = page2
+            .split("<NextContinuationToken>")
+            .nth(1)
+            .and_then(|rest| rest.split("</NextContinuationToken>").next())
+            .unwrap_or_else(|| panic!("missing continuation: {page2}"));
+
+        let page3 = match dispatch(
+            &mut s,
+            "LISTOBJECTSV2",
+            &["bbb", "", "1", token2, "/"],
+        ) {
+            S3Reply::Xml(xml) => xml,
+            other => panic!("{other:?}"),
+        };
+        assert!(page3.contains("<Key>c</Key>"), "{page3}");
+        assert!(!page3.contains("<Prefix>a/</Prefix>"), "{page3}");
+        assert!(!page3.contains("<Prefix>b/</Prefix>"), "{page3}");
+        assert!(page3.contains("<IsTruncated>false</IsTruncated>"), "{page3}");
+        assert!(!page3.contains("NextContinuationToken"), "{page3}");
+    }
+
 }

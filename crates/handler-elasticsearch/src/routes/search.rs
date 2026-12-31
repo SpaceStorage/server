@@ -52,7 +52,7 @@ pub async fn search(context: &mut RouteContext<'_>) -> Result<RouteReply, HttpEr
             .engine
             .search_with_pit(&request)
             .map_err(HttpError::from)?;
-        return Ok(RouteReply::json(200, response.to_json()));
+        return Ok(RouteReply::json(200, response.into_json()));
     }
 
     // `T200`: a `cluster:index` capture is a cross-cluster expression, not a
@@ -82,7 +82,7 @@ pub async fn search(context: &mut RouteContext<'_>) -> Result<RouteReply, HttpEr
             .engine
             .open_scroll(&index, &request, keep_alive)
             .map_err(HttpError::from)?;
-        return Ok(RouteReply::json(200, response.to_json()));
+        return Ok(RouteReply::json(200, response.into_json()));
     }
 
     let index = match context.params.get("index") {
@@ -113,7 +113,7 @@ pub async fn search(context: &mut RouteContext<'_>) -> Result<RouteReply, HttpEr
         .search_pipelined(&index, &request)
         .await
         .map_err(HttpError::from)?;
-    Ok(RouteReply::json(200, response.to_json()))
+    Ok(RouteReply::json(200, response.into_json()))
 }
 
 /// `GET|POST|DELETE /_search/scroll`.
@@ -142,7 +142,7 @@ pub async fn search_scroll(context: &RouteContext<'_>) -> Result<RouteReply, Htt
         .engine
         .scroll_next(id, keep_alive)
         .map_err(HttpError::from)?;
-    Ok(RouteReply::json(200, response.to_json()))
+    Ok(RouteReply::json(200, response.into_json()))
 }
 
 /// `POST /_pit` and `POST /{index}/_pit`: open a point-in-time with a real
@@ -459,7 +459,7 @@ async fn run_one(
         };
     }
     match engine.search_pipelined(index, &parsed).await {
-        Ok(response) => response.to_json(),
+        Ok(response) => response.into_json(),
         Err(error) => HttpError::from(error).envelope(false),
     }
 }
@@ -623,7 +623,12 @@ fn apply_search_params(
     if let Some(raw) = query.get("sort") {
         request.sort = parse_sort(raw)?;
     }
-    request.source = source_filter(query)?;
+    let has_source_param = query.get("_source").is_some()
+        || query.get("_source_includes").is_some()
+        || query.get("_source_excludes").is_some();
+    if has_source_param {
+        request.source = source_filter(query)?;
+    }
     Ok(())
 }
 

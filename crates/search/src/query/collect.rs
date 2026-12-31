@@ -1,12 +1,15 @@
 //! Top-k collection, sorting and pagination (`T048`;
 //! `contracts/query-ast-v1.md` §3/§4).
 //!
-//! The executor yields every match; this module orders them (`_score` default,
-//! `_doc`, or a keyword/numeric/date field with `missing` handling), applies
-//! `from`/`size` and reads the stored `_source` for the page only. Ties break by
-//! segment order then doc id, which is stable for a pinned generation.
+//! Ordinary search visits matches without retaining them. This module orders the
+//! result window (`_score` default, `_doc`, or a keyword/numeric/date field with
+//! `missing` handling), applies `from`/`size`, and reads stored `_source` for the
+//! page only. Ties break by segment order then doc id, which is stable for a
+//! pinned generation.
 
 use std::cmp::Ordering;
+#[cfg(test)]
+use std::cell::Cell;
 
 use serde_json::Value;
 
@@ -168,18 +171,7 @@ pub fn order(
             keys,
         });
     }
-    candidates.sort_by(|left, right| {
-        for (index, spec) in sort.iter().enumerate() {
-            let ordering =
-                left.keys[index].compare(&right.keys[index], spec.order, &spec.missing);
-            if ordering != Ordering::Equal {
-                return ordering;
-            }
-        }
-        left.segment_order
-            .cmp(&right.segment_order)
-            .then_with(|| left.doc_ref.doc.cmp(&right.doc_ref.doc))
-    });
+    candidates.sort_by(|left, right| compare_candidates(left, right, sort));
 
     // `hits.total` and `max_score` describe every match; `search_after` only
     // moves the page, it does not narrow the count (`FR-OS-612`).
@@ -194,27 +186,184 @@ pub fn order(
         candidates.retain(|candidate| after_marker(candidate, marker, sort));
     }
 
-    let ordered = candidates
-        .iter()
-        .map(|candidate| OrderedDoc {
-            segment: candidate.doc_ref.segment,
-            doc: candidate.doc_ref.doc,
-            score: candidate.score,
-            sort: candidate
-                .keys
-                .iter()
-                .map(|key| match key {
-                    Key::Number(number) => serde_json::Number::from_f64(*number)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null),
-                    Key::Int(number) => Value::Number((*number).into()),
-                    Key::Text(text) => Value::String(text.clone()),
-                    Key::Missing => Value::Null,
-                })
-                .collect(),
-        })
-        .collect();
+        let ordered = candidates.iter().map(ordered_doc).collect();
     Ok((ordered, total, max_score))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRACK_PAGE_RETENTION: Cell<bool> = const { Cell::new(false) };
+    static PAGE_RETAINED_PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Start recording how many ordinary-search candidates this thread retains.
+#[cfg(test)]
+pub(crate) fn begin_page_retention_tracking() {
+    TRACK_PAGE_RETENTION.with(|flag| flag.set(true));
+    PAGE_RETAINED_PEAK.with(|peak| peak.set(0));
+}
+
+/// Peak candidates retained since [`begin_page_retention_tracking`].
+#[cfg(test)]
+pub(crate) fn page_retained_peak() -> usize {
+    PAGE_RETAINED_PEAK.with(Cell::get)
+}
+
+/// Bounded ordinary-search collector (`031` INV-005).
+///
+/// Counts every match and keeps only the best `from + size` candidates that
+/// fall after `search_after`. Sort keys for the discarded matches are dropped
+/// immediately, so page RAM follows the result window rather than the match set.
+pub struct PageCollector<'a> {
+    sort: &'a [SortSpec],
+    search_after: Option<&'a [TermValue]>,
+    window: usize,
+    bases: Vec<u64>,
+    retained: Vec<Candidate>,
+    total: usize,
+    max_score: Option<f32>,
+}
+
+impl<'a> PageCollector<'a> {
+    pub fn new(
+        set: &SegmentSet,
+        sort: &'a [SortSpec],
+        search_after: Option<&'a [TermValue]>,
+        window: usize,
+    ) -> Self {
+        let mut bases = Vec::with_capacity(set.segments.len());
+        let mut base = 0u64;
+        for reader in &set.segments {
+            bases.push(base);
+            base += reader.max_doc() as u64;
+        }
+        Self {
+            sort,
+            search_after,
+            window,
+            bases,
+            retained: Vec::new(),
+            total: 0,
+            max_score: None,
+        }
+    }
+
+    /// Number of candidates currently retained for the page window.
+    pub fn retained_len(&self) -> usize {
+        self.retained.len()
+    }
+
+    pub fn observe(
+        &mut self,
+        set: &SegmentSet,
+        mapping: &IndexMapping,
+        matched: &Matched,
+    ) -> Result<(), SearchError> {
+        let candidate = candidate_for(set, mapping, self.sort, &self.bases, matched)?;
+        self.total += 1;
+        if candidate.score.is_finite() {
+            self.max_score = Some(match self.max_score {
+                Some(current) => current.max(candidate.score),
+                None => candidate.score,
+            });
+        }
+        if self
+            .search_after
+            .is_some_and(|marker| !after_marker(&candidate, marker, self.sort))
+        {
+            return Ok(());
+        }
+        if self.window == 0 {
+            return Ok(());
+        }
+        self.retained.push(candidate);
+        if self.retained.len() > self.window {
+            let mut worst = 0usize;
+            for index in 1..self.retained.len() {
+                if compare_candidates(&self.retained[index], &self.retained[worst], self.sort)
+                    == Ordering::Greater
+                {
+                    worst = index;
+                }
+            }
+            self.retained.swap_remove(worst);
+        }
+        #[cfg(test)]
+        if TRACK_PAGE_RETENTION.with(Cell::get) {
+            PAGE_RETAINED_PEAK.with(|peak| {
+                peak.set(peak.get().max(self.retained.len()));
+            });
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> (Vec<OrderedDoc>, usize, Option<f32>) {
+        self.retained
+            .sort_by(|left, right| compare_candidates(left, right, self.sort));
+        let ordered = self.retained.iter().map(ordered_doc).collect();
+        (ordered, self.total, self.max_score)
+    }
+}
+
+fn compare_candidates(left: &Candidate, right: &Candidate, sort: &[SortSpec]) -> Ordering {
+    for (index, spec) in sort.iter().enumerate() {
+        let ordering = left.keys[index].compare(&right.keys[index], spec.order, &spec.missing);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.segment_order
+        .cmp(&right.segment_order)
+        .then_with(|| left.doc_ref.doc.cmp(&right.doc_ref.doc))
+}
+
+fn candidate_for(
+    set: &SegmentSet,
+    mapping: &IndexMapping,
+    sort: &[SortSpec],
+    bases: &[u64],
+    matched: &Matched,
+) -> Result<Candidate, SearchError> {
+    let segment_order = set
+        .segments
+        .iter()
+        .position(|reader| reader.segment_id() == matched.doc_ref.segment)
+        .ok_or_else(|| SearchError::CorruptSegment {
+            section: "collect".into(),
+            detail: format!("segment [{}] is not in the generation", matched.doc_ref.segment),
+        })?;
+    let reader = &set.segments[segment_order];
+    let doc_ordinal = bases[segment_order] + matched.doc_ref.doc as u64;
+    let mut keys = Vec::with_capacity(sort.len());
+    for spec in sort {
+        keys.push(sort_key(reader, mapping, spec, matched, doc_ordinal)?);
+    }
+    Ok(Candidate {
+        doc_ref: matched.doc_ref,
+        segment_order,
+        score: matched.score,
+        keys,
+    })
+}
+
+fn ordered_doc(candidate: &Candidate) -> OrderedDoc {
+    OrderedDoc {
+        segment: candidate.doc_ref.segment,
+        doc: candidate.doc_ref.doc,
+        score: candidate.score,
+        sort: candidate
+            .keys
+            .iter()
+            .map(|key| match key {
+                Key::Number(number) => serde_json::Number::from_f64(*number)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
+                Key::Int(number) => Value::Number((*number).into()),
+                Key::Text(text) => Value::String(text.clone()),
+                Key::Missing => Value::Null,
+            })
+            .collect(),
+    }
 }
 
 /// Materialize one page of an ordered result set into `SearchHit`s.

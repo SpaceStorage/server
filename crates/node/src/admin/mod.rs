@@ -156,6 +156,43 @@ impl AdminService {
                 limit,
                 namespace,
             } => audit_list(node, cursor, limit, namespace).await,
+            AdminOp::VersionLogPage {
+                after_line,
+                limit,
+            } => version_log_page(node, after_line, limit).await,
+            AdminOp::PrincipalDelete { id, login } => {
+                identity_principal_delete(node, id, login).await
+            }
+            AdminOp::AccessKeyCreate {
+                login,
+                namespace,
+                grants,
+                access_key_id,
+                secret,
+                session_token,
+            } => {
+                identity_access_key_create(
+                    node,
+                    login,
+                    namespace,
+                    grants,
+                    access_key_id,
+                    secret,
+                    session_token,
+                )
+                .await
+            }
+            AdminOp::AccessKeyRotate {
+                access_key_id,
+                secret,
+            } => identity_access_key_rotate(node, access_key_id, secret).await,
+            AdminOp::AccessKeyRevoke { access_key_id } => {
+                identity_access_key_remove(node, access_key_id, false).await
+            }
+            AdminOp::AccessKeyDelete { access_key_id } => {
+                identity_access_key_remove(node, access_key_id, true).await
+            }
+            AdminOp::AccessKeyList => identity_access_key_list(node).await,
             AdminOp::Drain { node_id } => membership_drain(node, node_id).await,
             AdminOp::Undrain { node_id } => membership_undrain(node, node_id).await,
             AdminOp::ReplicaSet {
@@ -195,6 +232,279 @@ impl AdminService {
             } => replica_ops::replica_rebalance_cancel(node, namespace, container).await,
         }
     }
+}
+
+async fn append_cluster_and_sync(
+    node: &Node,
+    op: spacestorage_controlplane::ClusterOp,
+) -> Result<(), ErrorBody> {
+    let cp = require_cp(node).await?;
+    let index = cp.append_cluster(op).await.map_err(cp_err)?;
+    cp.wait_cluster_applied_at_least(index)
+        .await
+        .map_err(cp_err)?;
+    let snapshot = cp.cluster_snapshot();
+    let _ = lifecycle::sync_from_cluster(node, &snapshot);
+    Ok(())
+}
+
+fn identity_error(code: &str, message: impl Into<String>) -> ErrorBody {
+    ErrorBody {
+        code: code.into(),
+        message: message.into(),
+        details: serde_json::json!({}),
+    }
+}
+
+fn namespace_name_for_id(
+    cp: &spacestorage_controlplane::ControlPlane,
+    id: Uuid,
+) -> Option<String> {
+    cp.tenancy_namespaces()
+        .into_iter()
+        .find(|record| record.id == id && !record.deleted)
+        .map(|record| record.name)
+}
+
+async fn identity_principal_delete(
+    node: &Node,
+    id: Option<Uuid>,
+    login: Option<String>,
+) -> Result<serde_json::Value, ErrorBody> {
+    let cp = require_cp(node).await?;
+    let snapshot = cp.cluster_snapshot();
+    let found = snapshot.principals.values().find(|record| {
+        id.is_some_and(|wanted| record.id == wanted)
+            || login
+                .as_deref()
+                .is_some_and(|wanted| record.login.as_str() == wanted)
+    });
+    let Some(record) = found else {
+        return Err(identity_error("not_found", "principal not found"));
+    };
+    let record = record.clone();
+    cp.append_cluster(spacestorage_controlplane::ClusterOp::DeletePrincipal {
+        id: record.id,
+    })
+    .await
+    .map_err(cp_err)?;
+    let snapshot = cp.cluster_snapshot();
+    let _ = lifecycle::sync_from_cluster(node, &snapshot);
+    Ok(serde_json::json!({
+        "deleted": true,
+        "id": record.id,
+        "login": record.login.as_str(),
+    }))
+}
+
+fn generated_access_key_id() -> String {
+    let raw = Uuid::new_v4().simple().to_string().to_uppercase();
+    format!("AKIA{}", &raw[..16])
+}
+
+fn generated_access_key_secret() -> String {
+    let a = Uuid::new_v4().simple().to_string();
+    let b = Uuid::new_v4().simple().to_string();
+    format!("{a}{b}")
+}
+
+async fn identity_access_key_create(
+    node: &Node,
+    login: String,
+    namespace: Option<String>,
+    grants: Option<u16>,
+    access_key_id: Option<String>,
+    secret: Option<String>,
+    session_token: Option<String>,
+) -> Result<serde_json::Value, ErrorBody> {
+    let cp = require_cp(node).await?;
+    let snapshot = cp.cluster_snapshot();
+    let Some(principal) = snapshot
+        .principals
+        .values()
+        .find(|record| record.login.as_str() == login)
+        .cloned()
+    else {
+        return Err(identity_error("not_found", "principal not found"));
+    };
+    if !principal.enabled {
+        return Err(identity_error("principal_disabled", "principal is disabled"));
+    }
+    let explicit_namespace = namespace.as_deref();
+    let requested = match explicit_namespace {
+        Some("") => None,
+        Some(name) => Some(name.to_string()),
+        None => principal
+            .namespace_binding
+            .and_then(|id| namespace_name_for_id(&cp, id)),
+    };
+    if let Some(ref name) = requested {
+        if cp.tenancy_namespace_by_name(name).is_none() {
+            return Err(identity_error("namespace_not_found", "namespace not found"));
+        }
+        if let Some(bound) = principal.namespace_binding {
+            if namespace_name_for_id(&cp, bound).as_deref() != Some(name.as_str()) {
+                return Err(identity_error(
+                    "namespace_binding_mismatch",
+                    "access key namespace must match the principal binding",
+                ));
+            }
+        }
+    }
+    let record = spacestorage_authz::AccessKeyRecord {
+        access_key_id: access_key_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(generated_access_key_id),
+        secret: secret
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(generated_access_key_secret),
+        namespace: requested,
+        session_token: session_token.filter(|value| !value.is_empty()),
+        grants: spacestorage_authz::Verb::from_bits(
+            grants.unwrap_or_else(|| spacestorage_authz::Verb::IMPLICIT_TENANT.bits()),
+        ),
+        login,
+    };
+    cp.append_cluster(spacestorage_controlplane::ClusterOp::UpsertAccessKey {
+        record: record.clone(),
+    })
+    .await
+    .map_err(cp_err)?;
+    let snapshot = cp.cluster_snapshot();
+    let _ = lifecycle::sync_from_cluster(node, &snapshot);
+    Ok(serde_json::to_value(&record).unwrap())
+}
+
+async fn identity_access_key_rotate(
+    node: &Node,
+    access_key_id: String,
+    secret: Option<String>,
+) -> Result<serde_json::Value, ErrorBody> {
+    let cp = require_cp(node).await?;
+    let snapshot = cp.cluster_snapshot();
+    let Some(existing) = snapshot.access_keys.get(&access_key_id).cloned() else {
+        return Err(identity_error("not_found", "access key not found"));
+    };
+    let mut record = existing;
+    record.secret = secret
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(generated_access_key_secret);
+    // OpenSearch Bearer authenticates `session_token`. Rotating the access-key
+    // secret must also rotate that token so the previous Bearer value dies
+    // with the previous secret (`031` FR-008 / FR-009).
+    if record.session_token.is_some() {
+        record.session_token = Some(generated_access_key_secret());
+    }
+    cp.append_cluster(spacestorage_controlplane::ClusterOp::UpsertAccessKey {
+        record: record.clone(),
+    })
+    .await
+    .map_err(cp_err)?;
+    let snapshot = cp.cluster_snapshot();
+    let _ = lifecycle::sync_from_cluster(node, &snapshot);
+    Ok(serde_json::to_value(&record).unwrap())
+}
+
+async fn identity_access_key_remove(
+    node: &Node,
+    access_key_id: String,
+    delete: bool,
+) -> Result<serde_json::Value, ErrorBody> {
+    let cp = require_cp(node).await?;
+    let snapshot = cp.cluster_snapshot();
+    if !snapshot.access_keys.contains_key(&access_key_id) {
+        return Err(identity_error("not_found", "access key not found"));
+    }
+    let op = if delete {
+        spacestorage_controlplane::ClusterOp::DeleteAccessKey { access_key_id: access_key_id.clone() }
+    } else {
+        spacestorage_controlplane::ClusterOp::RevokeAccessKey { access_key_id: access_key_id.clone() }
+    };
+    cp.append_cluster(op).await.map_err(cp_err)?;
+    let snapshot = cp.cluster_snapshot();
+    let _ = lifecycle::sync_from_cluster(node, &snapshot);
+    Ok(serde_json::json!({
+        "revoked": !delete,
+        "deleted": delete,
+        "access_key_id": access_key_id,
+    }))
+}
+
+async fn identity_access_key_list(node: &Node) -> Result<serde_json::Value, ErrorBody> {
+    let cp = require_cp(node).await?;
+    let snapshot = cp.cluster_snapshot();
+    let keys: Vec<serde_json::Value> = snapshot
+        .access_keys
+        .values()
+        .map(|record| {
+            serde_json::json!({
+                "access_key_id": record.access_key_id,
+                "login": record.login,
+                "namespace": record.namespace,
+                "grants": record.grants.bits(),
+                "has_session_token": record.session_token.is_some(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "access_keys": keys }))
+}
+
+async fn version_log_page(
+    node: &Node,
+    after_line: Option<u64>,
+    limit: Option<u32>,
+) -> Result<serde_json::Value, ErrorBody> {
+    let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
+    let cfg = node.config.load();
+    let data_dir = cfg
+        .storage_data_dir
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| node.config_path.parent().map(|p| p.join("data")));
+    let Some(data_dir) = data_dir else {
+        return Err(ErrorBody {
+            code: "unavailable".into(),
+            message: "storage data directory not configured".into(),
+            details: serde_json::json!({}),
+        });
+    };
+    let path = data_dir.join("replication/versions.jsonl");
+    let after = after_line.unwrap_or(0);
+    let (entries, next) = spacestorage_storage::version_log::VersionLog::read_file_page(
+        &path,
+        after,
+        limit,
+    )
+    .map_err(|e| ErrorBody {
+        code: "version_log_read".into(),
+        message: e.to_string(),
+        details: serde_json::json!({}),
+    })?;
+    let entries: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "op_id": e.op_id,
+                "container_id": e.container_id,
+                "key": e.key,
+                "value_len": e.value.len(),
+                "tombstone": e.tombstone,
+                "domain_id": e.domain_id,
+                "physical_micros": e.physical_micros,
+                "logical": e.logical,
+                "node_id": e.node_id,
+                "storage_mode": e.storage_mode,
+                "placement_generation": e.placement_generation,
+                "format_major": e.format_major,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "limit": limit,
+        "after_line": after,
+        "next_line": next,
+        "entries": entries,
+    }))
 }
 
 async fn audit_list(
@@ -487,9 +797,9 @@ async fn require_cp(
         })
 }
 
-fn cp_err(e: spacestorage_controlplane::Error) -> ErrorBody {
+pub(crate) fn cp_err(e: spacestorage_controlplane::Error) -> ErrorBody {
     let code = match &e {
-        spacestorage_controlplane::Error::NotLeader { .. } => "NotLeader",
+        spacestorage_controlplane::Error::NotLeader { .. } => "not_leader",
         spacestorage_controlplane::Error::Minority { .. } => "Minority",
         spacestorage_controlplane::Error::Slice7Required { .. } => "Slice7Required",
         _ => "controlplane_error",

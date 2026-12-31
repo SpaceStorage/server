@@ -1921,7 +1921,61 @@ fn cell(obj: &Value, col: &str) -> Option<String> {
     })
 }
 
-fn extract_table_name_after(
+/// One SQL identifier (quoted or unquoted) and how many bytes it consumed.
+fn parse_sql_ident(rest: &str) -> Result<(String, usize), ExecError> {
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return Err(ExecError::Msg("syntax: empty table name".into()));
+    }
+    if rest.starts_with('"') {
+        let mut out = String::new();
+        let mut escape = false;
+        for (idx, ch) in rest.char_indices().skip(1) {
+            if escape {
+                out.push(ch);
+                escape = false;
+                continue;
+            }
+            if ch == '"' {
+                return Ok((out, idx + 1));
+            }
+            if ch == '\\' {
+                escape = true;
+                continue;
+            }
+            out.push(ch);
+        }
+        return Err(ExecError::Msg("syntax: unterminated quoted identifier".into()));
+    }
+    let len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .count();
+    if len == 0 {
+        return Err(ExecError::Msg("syntax: empty table name".into()));
+    }
+    Ok((rest[..len].to_string(), len))
+}
+
+/// Parse the relation name at the start of `rest` (`t`, `demo.t`, `"schema"."tbl"`).
+fn parse_relation_name(rest: &str) -> Result<String, ExecError> {
+    let (first, consumed) = parse_sql_ident(rest)?;
+    let mut tail = rest[consumed..].trim_start();
+    if tail.starts_with('.') {
+        tail = tail[1..].trim_start();
+        let (table, _) = parse_sql_ident(tail)?;
+        if table.is_empty() {
+            return Err(ExecError::Msg("syntax: empty table name".into()));
+        }
+        return Ok(table);
+    }
+    if first.is_empty() {
+        return Err(ExecError::Msg("syntax: empty table name".into()));
+    }
+    Ok(first)
+}
+
+pub(crate) fn extract_table_name_after(
     upper: &str,
     original: &str,
     keyword: &str,
@@ -1937,16 +1991,7 @@ fn extract_table_name_after(
     } else if ru.starts_with("IF EXISTS") {
         rest = rest["IF EXISTS".len()..].trim_start();
     }
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '"')
-        .collect::<String>()
-        .trim_matches('"')
-        .to_string();
-    if name.is_empty() {
-        return Err(ExecError::Msg("syntax: empty table name".into()));
-    }
-    Ok(name)
+    parse_relation_name(rest)
 }
 
 fn extract_ident_after_verb(sql: &str, verb: &str) -> Result<String, ExecError> {
@@ -2085,6 +2130,48 @@ mod adhoc_usage_tests {
         let (bytes, objects) = adhoc_sql_usage(sql);
         assert_eq!(bytes, sql.as_bytes().len() as u64);
         assert_eq!(objects, 1);
+    }
+}
+
+#[cfg(test)]
+mod relation_name_tests {
+    use super::{extract_table_name_after, parse_relation_name};
+
+    #[test]
+    fn qualified_schema_table_uses_table_segment() {
+        assert_eq!(parse_relation_name("demo.t (id text)").unwrap(), "t");
+        assert_eq!(
+            extract_table_name_after(
+                "CREATE TABLE IF NOT EXISTS DEMO.T (ID TEXT)",
+                "CREATE TABLE IF NOT EXISTS demo.t (id text)",
+                "TABLE",
+            )
+            .unwrap(),
+            "t"
+        );
+        assert_eq!(
+            extract_table_name_after(
+                "INSERT INTO DEMO.T (ID, V) VALUES ('1', 'x')",
+                "INSERT INTO demo.t (id, v) VALUES ('1', 'x')",
+                "INTO",
+            )
+            .unwrap(),
+            "t"
+        );
+        assert_eq!(
+            extract_table_name_after(
+                "SELECT V FROM DEMO.T WHERE ID = '1'",
+                "SELECT v FROM demo.t WHERE id = '1'",
+                "FROM",
+            )
+            .unwrap(),
+            "t"
+        );
+    }
+
+    #[test]
+    fn unqualified_table_name_unchanged() {
+        assert_eq!(parse_relation_name("t (id text)").unwrap(), "t");
     }
 }
 

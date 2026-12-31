@@ -1,9 +1,11 @@
 //! Closed verb bitmask; CLUSTER_ADMIN implies every other verb (014 T004).
 
 use crate::error::AuthzError;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Verb(u16);
 
 impl Verb {

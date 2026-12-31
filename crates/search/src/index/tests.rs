@@ -383,6 +383,72 @@ async fn pagination_is_disjoint_and_complete_and_source_filtering_applies() {
 }
 
 #[tokio::test]
+async fn ordinary_search_page_retains_only_the_result_window() {
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&dir).await;
+    engine
+        .create_index("docs", &json!({"mappings": mapping()}))
+        .await
+        .unwrap();
+    let params = write_params();
+    for i in 0..24 {
+        engine
+            .index_document(
+                "docs",
+                Some(&format!("d{i:02}")),
+                &json!({"title": "page", "status": format!("s{i:02}"), "n": i}),
+                &params,
+            )
+            .await
+            .unwrap();
+    }
+
+    crate::query::collect::begin_page_retention_tracking();
+    let page = search(
+        &engine,
+        "docs",
+        json!({
+            "from": 5,
+            "size": 3,
+            "sort": [{"n": "asc"}],
+            "_source": false,
+        }),
+    );
+    let peak = crate::query::collect::page_retained_peak();
+    assert!(
+        peak <= 8,
+        "ordinary search retained {peak} candidates for a from+size window of 8"
+    );
+    assert!(peak > 0, "page retention hook did not observe the search");
+    assert_eq!(page["hits"]["total"]["value"], 24);
+    assert_eq!(ids(&page), vec!["d05", "d06", "d07"]);
+
+    let first = search(
+        &engine,
+        "docs",
+        json!({
+            "size": 4,
+            "sort": [{"n": "asc"}],
+            "_source": false,
+        }),
+    );
+    let marker = first["hits"]["hits"][3]["sort"].clone();
+    let second = search(
+        &engine,
+        "docs",
+        json!({
+            "size": 4,
+            "sort": [{"n": "asc"}],
+            "search_after": marker,
+            "_source": false,
+        }),
+    );
+    assert_eq!(ids(&first), vec!["d00", "d01", "d02", "d03"]);
+    assert_eq!(ids(&second), vec!["d04", "d05", "d06", "d07"]);
+    assert_eq!(second["hits"]["total"]["value"], 24);
+}
+
+#[tokio::test]
 async fn terms_and_date_histogram_counts_are_exact() {
     let dir = TempDir::new().unwrap();
     let engine = engine(&dir).await;

@@ -526,4 +526,27 @@ mod tests {
         assert_eq!(from_store.principal_id, pid);
         assert_eq!(from_store.namespace_scopes, scopes);
     }
+
+    #[test]
+    fn hmac_resolve_honours_projected_revocation_hash() {
+        let key = b"cluster-master-key-material!!";
+        let pid = Uuid::from_u128(99);
+        let now = unix_now();
+        let (token, minted) = mint_hmac_session(
+            key,
+            pid,
+            "admin",
+            true,
+            &[],
+            1,
+            Duration::from_secs(600),
+            now,
+        )
+        .expect("mint");
+        let mut store = SessionTokenStore::new();
+        store.set_hmac_key(key.to_vec());
+        assert!(store.resolve(&token).is_some());
+        store.revoke_hash(&minted.token_hash);
+        assert!(store.resolve(&token).is_none());
+    }
 }

@@ -22,8 +22,11 @@ pub use namespace_control::{NamespaceControl, PermissiveNamespaceControl};
 pub use ops::TenancyOp;
 pub use quotas::{QuotaSpec, QuotaUnit};
 pub use registry::{NamespaceRecord, NamespaceRegistry};
-pub use roles::{Role, admit_tenant_login, authorize_consuming};
-pub use session::bind_namespace_session;
+pub use roles::{
+    Role, admit_tenant_login, admit_tenant_login_with_admin, authorize_consuming,
+    authorize_consuming_with_admin, authorize_tenant_protocol_with_admin,
+};
+pub use session::{bind_namespace_session, bind_namespace_session_with_admin};
 use std::collections::BTreeMap;
 pub use usage::QuotaUsage;
 

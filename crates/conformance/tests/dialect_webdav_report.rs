@@ -125,7 +125,7 @@ async fn boot_vector_dav() -> VectorDavLab {
 
     let cap: SharedVectorCapability = Arc::new(engine.clone());
     let dav = boot_webdav_over_vector(Arc::clone(&catalog), NS, cap).await;
-    let s3_handler = S3Handler::with_demo(Arc::clone(&catalog));
+    let s3_handler = S3Handler::with_demo(Arc::clone(&catalog)).with_suite_a_demo_auth();
     let cancel = CancellationToken::new();
     let addr = spawn_s3_handler(s3_handler, cancel.clone()).await;
 

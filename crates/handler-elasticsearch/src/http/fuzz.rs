@@ -212,7 +212,11 @@ impl Case {
                 if let Some(encoding) = &self.content_encoding {
                     let headers: HashMap<String, String> =
                         request.headers.iter().cloned().collect();
-                    let decoded = compression::decode_request(&headers, &request.body)
+                    let decoded = compression::decode_request(
+                        &headers,
+                        &request.body,
+                        self.limits.max_body_bytes,
+                    )
                         .map_err(|error| {
                             format!(
                                 "Content-Encoding [{encoding}] was refused: {} {}",

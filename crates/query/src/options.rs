@@ -85,6 +85,10 @@ pub struct QueryOptions {
     /// Authenticated principal for tenancy role/policy checks (`007`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Explicit authenticated cluster-admin grant (`031` FR-017). The principal
+    /// login string itself never grants privilege.
+    #[serde(default)]
+    pub cluster_admin: bool,
     /// `T158`: the statement text the caller executed, carried to the columnar
     /// engine so `system.query_log`/`system.processes` report the real query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +125,7 @@ impl Default for QueryOptions {
             async_job: Sourced::BuiltIn(false),
             quorum_clamped: false,
             principal: None,
+            cluster_admin: false,
             query_text: None,
             grants: None,
             initial_query: None,

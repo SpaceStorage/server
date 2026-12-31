@@ -54,6 +54,12 @@ pub async fn spawn_s3_handler(
                         multipart_registry: Arc::clone(&handler.multipart_registry),
                         timeseries: handler.timeseries.clone(),
                         commit: handler.commit.clone(),
+                        production_profile: handler.production_profile,
+                        tenant_principals: handler.tenant_principals.clone(),
+                        max_request_bytes: handler.max_request_bytes,
+                        idle_timeout: handler.idle_timeout,
+                        identity_refresh: handler.identity_refresh.clone(),
+                        allow_demo_auth: handler.allow_demo_auth,
                     };
                     let c = cancel.child_token();
                     tokio::spawn(async move { h.serve(sock, c).await });
@@ -97,5 +103,5 @@ pub fn build_signed_put(path: &str, body: &[u8], host: &str) -> String {
 
 pub fn demo_handler() -> S3Handler {
     let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
-    S3Handler::with_demo(cat)
+    S3Handler::with_demo(cat).with_suite_a_demo_auth()
 }

@@ -131,7 +131,9 @@ impl PlannerEngine {
             admission: AdmissionController::new(limits),
             txns: shared_txns(),
             jobs: shared_jobs(),
-            records: Arc::new(Mutex::new(VecDeque::with_capacity(1024))),
+            // Per-engine buffer: short-lived PlannerEngines (e.g. S3 point-gets during
+            // ListMultipartUploads) must not retain records in a process-wide deque.
+            records: Arc::new(Mutex::new(VecDeque::new())),
             coordinator: "local".into(),
             data_dir: None,
             #[cfg(feature = "query-distributed")]
@@ -483,25 +485,28 @@ impl PlannerEngine {
             if let Some(namespace_record) = namespace_record {
                 let datatype = request_datatype(&self.catalog, namespace, request);
                 if let Some(login) = options.principal.as_deref() {
-                    let roles = tenancy.roles.lock();
-                    let role = roles
-                        .get(login)
-                        .or_else(|| roles.get("admin").filter(|_| login == "admin"));
-                    if let Some(role) = role {
-                        let (bytes, objects) = request_usage(request);
-                        let verb = if bytes > 0 || objects > 0 {
-                            spacestorage_authz::Verb::WRITE.bits()
-                        } else {
-                            spacestorage_authz::Verb::READ.bits()
-                        };
-                        spacestorage_tenancy::authorize_consuming(
-                            login,
-                            role,
-                            &namespace_record,
-                            datatype.as_deref().unwrap_or("*"),
-                            verb,
-                        )
-                        .map_err(|error| ExecError::Msg(error.to_string()))?;
+                    if options.cluster_admin {
+                        // Explicit authenticated cluster-admin grant: bypass
+                        // per-role verbs/policies, never derived from the login.
+                    } else {
+                        let roles = tenancy.roles.lock();
+                        if let Some(role) = roles.get(login) {
+                            let (bytes, objects) = request_usage(request);
+                            let verb = if bytes > 0 || objects > 0 {
+                                spacestorage_authz::Verb::WRITE.bits()
+                            } else {
+                                spacestorage_authz::Verb::READ.bits()
+                            };
+                            spacestorage_tenancy::authorize_consuming_with_admin(
+                                false,
+                                login,
+                                role,
+                                &namespace_record,
+                                datatype.as_deref().unwrap_or("*"),
+                                verb,
+                            )
+                            .map_err(|error| ExecError::Msg(error.to_string()))?;
+                        }
                     }
                 }
                 let (bytes, objects) = request_usage(request);
@@ -678,6 +683,46 @@ impl PlannerEngine {
             });
         self.finish(prepared, result.as_ref().err());
         result
+    }
+
+    /// Bounded first page of a `document_store` find (`031` T105). Returns
+    /// `Ok(None)` when the plan shape is not a supported bounded find so the
+    /// caller keeps the full executor path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_document_find_page(
+        &self,
+        namespace: &str,
+        _session: &str,
+        _protocol: &str,
+        plan: crate::relational::RelationalPlan,
+        options: QueryOptions,
+        cancel: CancelToken,
+        batch_size: usize,
+        result_cap: u64,
+    ) -> Result<Option<crate::document_scan::FindFirstPage>, ExecError> {
+        if !crate::document_scan::can_execute_find_page(&plan, batch_size) {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        let deadline = *options.timeout.value();
+        let request = LogicalRequest::Relational(Box::new(plan.clone()));
+        let prepared = self.prepare(namespace, &request, &options, start, deadline, &cancel)?;
+        let result =
+            crate::document_scan::execute_find_first_page(&plan, &self.catalog, batch_size, result_cap)
+                .and_then(|page| {
+                    check_deadline(start, deadline, &cancel)?;
+                    Ok(page)
+                });
+        match result {
+            Ok(page) => {
+                self.finish(prepared, None);
+                Ok(Some(page))
+            }
+            Err(error) => {
+                self.finish(prepared, Some(&error));
+                Err(error)
+            }
+        }
     }
 
     /// Plan once, then hand the plan and its prune to the columnar engine. The
@@ -1815,17 +1860,9 @@ fn copy_target_is_server_path(upper: &str) -> bool {
 }
 
 fn extract_table_from_dml(upper: &str, original: &str) -> Option<String> {
-    for kw in [" FROM ", " INTO ", " UPDATE ", " TABLE "] {
-        if let Some(pos) = upper.find(kw) {
-            let rest = original[pos + kw.len()..].trim_start();
-            let name = rest
-                .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
-                .next()
-                .unwrap_or("")
-                .trim_matches('"');
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
+    for kw in ["FROM", "INTO", "UPDATE", "TABLE"] {
+        if let Ok(name) = crate::catalog_exec::extract_table_name_after(upper, original, kw) {
+            return Some(name);
         }
     }
     None
@@ -1847,6 +1884,55 @@ mod tests {
     use super::*;
     use spacestorage_types::ContainerCatalog;
     use std::sync::RwLock;
+
+    #[test]
+    fn tenant_named_admin_requires_explicit_cluster_admin_grant() {
+        let tenancy = Arc::new(spacestorage_tenancy::Tenancy::new());
+        tenancy
+            .registry
+            .lock()
+            .create(spacestorage_authz::Verb::CLUSTER_ADMIN.bits(), "acme")
+            .unwrap();
+        tenancy
+            .roles
+            .lock()
+            .insert("admin".into(), spacestorage_tenancy::roles::builtin_admin());
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let engine = PlannerEngine::new(catalog).with_tenancy(tenancy);
+        let request = LogicalRequest::Object {
+            container: "items".into(),
+            key: "k".into(),
+            bytes: vec![1],
+        };
+        let mut options = QueryOptions::default();
+        options.principal = Some("admin".into());
+        let denied = engine
+            .execute_blocking(
+                "acme",
+                "s",
+                "postgresql",
+                request.clone(),
+                options.clone(),
+                CancelToken::new(),
+            )
+            .unwrap_err();
+        assert!(denied.to_string().contains("AccessDenied"), "{denied}");
+        options.cluster_admin = true;
+        let outcome = engine.execute_blocking(
+            "acme",
+            "s",
+            "postgresql",
+            request,
+            options,
+            CancelToken::new(),
+        );
+        if let Err(error) = outcome {
+            assert!(
+                !error.to_string().contains("AccessDenied"),
+                "explicit grant must authorize: {error}"
+            );
+        }
+    }
 
     #[cfg(feature = "tenancy-quotas")]
     #[test]

@@ -11,11 +11,13 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use spacestorage_compat::LimitServices;
+use spacestorage_authz::PrincipalStore;
 use spacestorage_handler_redis::{
     NodeInfoProvider, NodeInfoSnapshot, RedisHandler, StreamLeaseError, StreamLeaseProvider,
 };
 use spacestorage_types::ContainerCatalog;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::handler::{ClientStream, Handler, client_dialect};
 
@@ -25,6 +27,7 @@ const DEFAULT_REDIS_NAMESPACE: &str = "demo";
 
 pub struct RedisPortHandler {
     inner: RedisHandler,
+    node: std::sync::Weak<crate::Node>,
 }
 
 impl RedisPortHandler {
@@ -39,6 +42,7 @@ impl RedisPortHandler {
         Self {
             inner: RedisHandler::with_limits(catalog, limit_services)
                 .with_profile(client_dialect()),
+            node: std::sync::Weak::new(),
         }
     }
 
@@ -51,6 +55,7 @@ impl RedisPortHandler {
             inner: RedisHandler::with_limits(catalog, limit_services)
                 .with_tenancy(tenancy)
                 .with_profile(client_dialect()),
+            node: std::sync::Weak::new(),
         }
     }
 
@@ -64,13 +69,32 @@ impl RedisPortHandler {
             tokio::sync::RwLock<Option<Arc<spacestorage_controlplane::ControlPlane>>>,
         >,
         tenancy: Arc<spacestorage_tenancy::Tenancy>,
+        namespace: String,
     ) -> Self {
         Self {
             inner: RedisHandler::with_limits(catalog, limit_services)
                 .with_tenancy(tenancy)
                 .with_profile(client_dialect())
-                .with_stream_leases(Arc::new(ControlPlaneStreamLease::new(controlplane))),
+                .with_namespace(namespace.clone())
+                .with_stream_leases(Arc::new(
+                    ControlPlaneStreamLease::new(controlplane).with_namespace(namespace),
+                )),
+            node: std::sync::Weak::new(),
         }
+    }
+
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
     }
 
     /// `030` T053: every Redis write/strong read goes through the node's one
@@ -88,6 +112,23 @@ impl RedisPortHandler {
         self
     }
 
+    pub fn with_production_auth(mut self, principals: Arc<PrincipalStore>) -> Self {
+        self.inner = self.inner.with_production_auth(principals);
+        self
+    }
+
+    /// Bind the listener to the configured namespace (`031` FR-009/FR-010).
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.inner = self.inner.with_namespace(namespace);
+        self
+    }
+
+    /// Pin the listener namespace id when resolved at wire time.
+    pub fn with_production_namespace_id(mut self, namespace_id: Uuid) -> Self {
+        self.inner = self.inner.with_production_namespace_id(namespace_id);
+        self
+    }
+
     /// `017` US4 T051: inject this node's real facts for the Redis `INFO`
     /// renderer (`server`/`memory`/`replication`).
     pub fn with_node_info(mut self, info: Arc<dyn NodeInfoProvider>) -> Self {
@@ -99,6 +140,21 @@ impl RedisPortHandler {
     /// `CONFIG GET max_block` and applied to blocking commands.
     pub fn with_max_block(mut self, max_block: Option<std::time::Duration>) -> Self {
         self.inner = self.inner.with_max_block(max_block);
+        self
+    }
+
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: u64) -> Self {
+        self.inner = self.inner.with_max_frame_bytes(max_frame_bytes);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.with_idle_timeout(idle_timeout);
+        self
+    }
+
+    pub fn with_pubsub_queue_depth(mut self, queue_depth: u32) -> Self {
+        self.inner = self.inner.with_pubsub_queue_depth(queue_depth);
         self
     }
 
@@ -166,6 +222,7 @@ pub struct ControlPlaneStreamLease {
     controlplane: Arc<tokio::sync::RwLock<Option<Arc<spacestorage_controlplane::ControlPlane>>>>,
     holder: uuid::Uuid,
     leases: Mutex<BTreeMap<String, spacestorage_controlplane::LeadershipLease>>,
+    namespace: String,
 }
 
 impl ControlPlaneStreamLease {
@@ -178,7 +235,15 @@ impl ControlPlaneStreamLease {
             controlplane,
             holder: uuid::Uuid::new_v4(),
             leases: Mutex::new(BTreeMap::new()),
+            namespace: DEFAULT_REDIS_NAMESPACE.into(),
         }
+    }
+
+    /// Namespace the best-effort lease mirror targets (configured listener
+    /// namespace, not the old hard-coded `demo`).
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into();
+        self
     }
 }
 
@@ -199,7 +264,7 @@ impl StreamLeaseProvider for ControlPlaneStreamLease {
         // control plane or an unresolvable namespace must not fail the append.
         if let Ok(guard) = self.controlplane.try_read() {
             if let Some(cp) = guard.as_ref() {
-                if let Some(ns) = cp.tenancy_namespace_by_name(DEFAULT_REDIS_NAMESPACE) {
+                if let Some(ns) = cp.tenancy_namespace_by_name(&self.namespace) {
                     let _ = cp.put_lease(ns.id, lease.clone());
                 }
             }
@@ -248,6 +313,14 @@ impl Handler for RedisPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
         self.inner.serve(stream, cancel).await;
     }
 }

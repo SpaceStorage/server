@@ -235,14 +235,27 @@ impl NodeCommit {
                 self.backend
                     .ensure_key_lease(plan.container_id, &req.key, leadership)
                     .await?;
-                lease_fence = Some(key_lease_fence(
-                    &self.backend.cluster_snapshot().await?,
-                    plan.container_id,
-                    &req.key,
-                )?);
+                let snapshot = self.backend.cluster_snapshot().await?;
+                let Some(lease) = snapshot
+                    .key_leases
+                    .get(&(plan.container_id, req.key.clone()))
+                else {
+                    return Err(CommitError::Storage("key_lease_missing".into()));
+                };
+                if lease.holder != leadership.holder || lease.term < leadership.term {
+                    return Err(CommitError::NotLeader {
+                        holder: lease.holder,
+                        term: lease.term,
+                    });
+                }
+                lease_fence = Some(KeyLeaseTerm {
+                    holder: lease.holder,
+                    term: lease.term,
+                });
             }
         }
         let tombstone = matches!(&req.mutation, Mutation::Delete);
+        let pinned_generation = plan.generation;
         let mut commit_attempts = 0u32;
         let (outcome, op_id, hlc) = loop {
             commit_attempts += 1;
@@ -278,6 +291,9 @@ impl NodeCommit {
             spacestorage_commit::failpoint::block_at_site(
                 spacestorage_commit::failpoint::site::BEFORE_DURABLE_COMMIT,
             );
+            if self.backend.applied_generation(plan.container_id) != pinned_generation {
+                return Err(CommitError::PlacementGenerationChanged);
+            }
             let backend = Arc::clone(&self.backend);
             let pin = plan.container_id;
             match coordinate_write_pinned(
@@ -285,8 +301,9 @@ impl NodeCommit {
                 &frame,
                 &plan.targets,
                 level.applied,
+                level.required,
                 &plan.domain,
-                plan.generation,
+                pinned_generation,
                 move || backend.applied_generation(pin),
                 {
                     let backend = Arc::clone(&self.backend);
@@ -424,6 +441,7 @@ impl NodeCommit {
             &frame,
             &plan.targets,
             level.applied,
+            level.required,
             &plan.domain,
             plan.generation,
             move || backend.applied_generation(pin),
@@ -949,10 +967,11 @@ fn map_quorum_error(error: QuorumError, level: QuorumLevel, view: &ReplicaView) 
     }
 }
 
-/// The pins of the committed generation, admitted and in the source domain.
+/// The pins of the committed generation in the source domain.
 ///
-/// Built from the same `ReplicaTarget` list the coordinator filters, so the view
-/// and the coordinator cannot disagree on `pinned_in_domain`.
+/// Built from every pinned target regardless of `admitted`: a missing or
+/// unavailable pin must not shrink the effective quorum denominator (INV-003).
+/// `admitted` is only used by the coordinator to decide what is live/dialable.
 fn view_from_targets(
     targets: &[ReplicaTarget],
     domain: &str,
@@ -960,7 +979,7 @@ fn view_from_targets(
 ) -> ReplicaView {
     let pins: Vec<PinnedReplica> = targets
         .iter()
-        .filter(|target| target.admitted && target.pinned && target.domain == domain)
+        .filter(|target| target.pinned && target.domain == domain)
         .map(|target| PinnedReplica {
             // A pinned target's `node_id` is a `Uuid` render (a membership id or
             // the local node id), so the parse is the identity.
@@ -1062,8 +1081,35 @@ impl NodeBackend {
                         .await
                         .map_err(|error| CommitError::Storage(error.to_string()))?;
                     let snapshot = cp.cluster_snapshot();
-                    let fence = key_lease_fence(&snapshot, container_id, key)?;
-                    return assert_active_key_lease(&snapshot, container_id, key, fence);
+                    // Two coordinators can both validate against a pre-lease
+                    // snapshot and propose `AcquireKeyLease`; Raft applies one
+                    // and silently ignores the stale-term loser. Only the
+                    // applied holder may proceed to replicate.
+                    let Some(lease) = snapshot
+                        .key_leases
+                        .get(&(container_id, key.to_vec()))
+                    else {
+                        return Err(CommitError::Storage("key_lease_missing".into()));
+                    };
+                    if lease.holder != leadership.holder {
+                        return Err(CommitError::NotLeader {
+                            holder: lease.holder,
+                            term: lease.term,
+                        });
+                    }
+                    if lease.term < leadership.term || lease_expired(lease) {
+                        continue;
+                    }
+                    let fence = KeyLeaseTerm {
+                        holder: lease.holder,
+                        term: lease.term,
+                    };
+                    return assert_active_key_lease(
+                        &snapshot,
+                        container_id,
+                        key,
+                        fence,
+                    );
                 }
                 Err(error) => {
                     let message = error.to_string();
@@ -1217,20 +1263,24 @@ impl CommitBackend for NodeBackend {
 
     fn applied_generation(&self, container_id: ContainerId) -> u64 {
         let Some(node) = self.node.upgrade() else {
-            return 0;
+            return u64::MAX;
         };
-        let Ok(guard) = node.controlplane.try_read() else {
-            return 0;
+        let read = || {
+            node.controlplane.blocking_read().as_ref().and_then(|cp| {
+                cp.cluster_snapshot()
+                    .placements
+                    .get(&container_id)
+                    .map(|placement| placement.generation)
+            })
         };
-        let Some(control_plane) = guard.as_ref() else {
-            return 0;
+        let generation = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(read)
+        } else {
+            read()
         };
-        control_plane
-            .cluster_snapshot()
-            .placements
-            .get(&container_id)
-            .map(|placement| placement.generation)
-            .unwrap_or(0)
+        // Missing placement is not generation 0. `u64::MAX` cannot equal a
+        // pinned generation, so the fence fails closed (`FR-003`).
+        generation.unwrap_or(u64::MAX)
     }
 
     async fn tick(&self, domain: &str) -> HlcStamp {
@@ -1518,6 +1568,11 @@ mod tests {
                 .get_mut()
                 .expect("lock")
                 .insert(node_id.into(), behaviour);
+            self
+        }
+
+        fn with_applied_generation(mut self, generation: u64) -> Self {
+            self.applied_generation = generation;
             self
         }
 
@@ -1877,6 +1932,30 @@ mod tests {
 
     fn id(n: u128) -> String {
         Uuid::from_u128(n).to_string()
+    }
+
+    /// `031` INV-003: a pinned replica that is not admitted (killed, draining,
+    /// or a missing membership record) stays in `pinned_in_domain`. `ALL`
+    /// resolves to 3, never to the two admitted targets.
+    #[test]
+    fn non_admitted_pin_stays_in_commit_denominator() {
+        let mut dead = target(&id(3), false, true);
+        dead.admitted = false;
+        let targets = vec![
+            target(&id(1), true, true),
+            target(&id(2), false, true),
+            dead,
+        ];
+        let view = view_from_targets(&targets, "lab", StorageModeChoice::Persistent);
+        assert_eq!(view.pinned_in_domain(), 3);
+        assert_eq!(
+            view.level_write(Some(QuorumLevel::All)).unwrap().required,
+            3
+        );
+        assert_eq!(
+            view.level_write(Some(QuorumLevel::Two)).unwrap().required,
+            2
+        );
     }
 
     fn request(level: Option<QuorumLevel>) -> CommitRequest {
@@ -2387,6 +2466,22 @@ mod tests {
             "replay must not replicate again"
         );
         assert_eq!(backend.projections(), 1);
+    }
+
+    #[tokio::test]
+    async fn applied_generation_advance_refuses_before_dial() {
+        let backend = Arc::new(
+            StubBackend::new(vec![target(&id(1), true, true)]).with_applied_generation(2),
+        );
+        let err = service(Arc::clone(&backend))
+            .commit(request(Some(QuorumLevel::One)))
+            .await
+            .expect_err("stale placement pin");
+        assert_eq!(err, CommitError::PlacementGenerationChanged);
+        assert!(
+            backend.frames().is_empty(),
+            "no replication dial after generation moved"
+        );
     }
 
     #[tokio::test]

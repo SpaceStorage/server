@@ -10,7 +10,6 @@ use crate::raft_wire::{RaftRpcKind, RaftWireError};
 use crate::registry;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,6 +23,9 @@ pub fn tcp_dial_addr(addr: &str) -> Option<String> {
     let a = addr.trim();
     if a.is_empty() || a.starts_with("inproc://") || a.starts_with("memory://") {
         return None;
+    }
+    if a.starts_with("tls://") {
+        return Some(a.to_string());
     }
     let a = a
         .strip_prefix("tcp://")
@@ -64,10 +66,9 @@ async fn raft_rpc_with_msg_type(
     let dial = tcp_dial_addr(addr).ok_or_else(|| {
         RaftWireError::Frame(format!("raft_client: not a tcp addr: {addr}"))
     })?;
-    let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(&dial))
+    let mut stream = crate::connect::connect_peer(&dial, CONNECT_TIMEOUT)
         .await
-        .map_err(|_| RaftWireError::Frame(format!("connect_timeout:{dial}")))?
-        .map_err(|e| RaftWireError::Frame(e.to_string()))?;
+        .map_err(|e| RaftWireError::Frame(e))?;
 
     write_frame(&mut stream, 0, secret).await?;
     let auth_ack = read_frame(&mut stream).await?;
@@ -93,7 +94,11 @@ async fn raft_rpc_with_msg_type(
     Ok(resp.payload)
 }
 
-async fn write_frame(stream: &mut TcpStream, msg_type: u16, payload: &[u8]) -> Result<(), RaftWireError> {
+async fn write_frame(
+    stream: &mut dyn crate::connect::AsyncReadWrite,
+    msg_type: u16,
+    payload: &[u8],
+) -> Result<(), RaftWireError> {
     let enc = encode_frame(msg_type, payload);
     timeout(IO_TIMEOUT, stream.write_all(&enc))
         .await
@@ -101,7 +106,7 @@ async fn write_frame(stream: &mut TcpStream, msg_type: u16, payload: &[u8]) -> R
         .map_err(|e| RaftWireError::Frame(e.to_string()))
 }
 
-async fn read_frame(stream: &mut TcpStream) -> Result<Frame, RaftWireError> {
+async fn read_frame(stream: &mut dyn crate::connect::AsyncReadWrite) -> Result<Frame, RaftWireError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;

@@ -24,6 +24,56 @@ use crate::handler::{ClientStream, Handler};
 /// The complete-product Prometheus port.
 pub struct PrometheusPortHandler {
     inner: PrometheusHandler,
+    node: std::sync::Weak<crate::Node>,
+}
+
+impl PrometheusPortHandler {
+    pub fn with_tenant_auth(
+        mut self,
+        access_keys: std::sync::Arc<spacestorage_authz::AccessKeyStore>,
+    ) -> Self {
+        self.inner = self.inner.with_tenant_auth(access_keys);
+        self
+    }
+
+    pub fn with_principals(
+        mut self,
+        principals: std::sync::Arc<spacestorage_authz::PrincipalStore>,
+    ) -> Self {
+        self.inner = self.inner.with_principals(principals);
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.with_idle_timeout(idle_timeout);
+        self
+    }
+
+    pub fn with_max_request_bytes(mut self, max_request_bytes: u64) -> Self {
+        self.inner = self.inner.with_max_request_bytes(max_request_bytes);
+        self
+    }
+
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let Some(node) = weak.upgrade() else {
+                    return;
+                };
+                // Prometheus credential checks run in lab and production.
+                // Await the control-plane lock so a disable is visible on the
+                // next request even when a writer holds the lock.
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    crate::lifecycle::sync_identity_from_cluster(node.as_ref(), &snapshot);
+                }
+            })
+        }));
+        self
+    }
 }
 
 impl PrometheusPortHandler {
@@ -34,15 +84,25 @@ impl PrometheusPortHandler {
 
     /// Same as [`Self::from_config`], sharing the node's engine registry.
     pub fn from_config_with_registry(cfg: &NodeConfig, engines: EngineRegistry) -> Self {
+        // Credential binding targets the operator-declared starter namespace;
+        // only when none is declared fall back to the first declaration.
         let namespace = cfg
-            .namespaces
-            .first()
-            .map(|declared| declared.name.clone())
+            .cluster
+            .starter_namespace
+            .as_deref()
             .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                cfg.namespaces
+                    .first()
+                    .map(|declared| declared.name.clone())
+                    .filter(|name| !name.is_empty())
+            })
             .unwrap_or_else(|| "default".into());
         let routing = routing_from_config(&cfg.protocols.prometheus.routing, &namespace);
         Self {
             inner: PrometheusHandler::new(namespace, routing, engines),
+            node: std::sync::Weak::new(),
         }
     }
 
@@ -117,6 +177,12 @@ impl Handler for PrometheusPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if let Some(cp) = node.controlplane.read().await.as_ref() {
+                let snapshot = cp.cluster_snapshot();
+                let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+            }
+        }
         self.inner.serve(stream, cancel).await;
     }
 

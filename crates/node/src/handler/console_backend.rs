@@ -40,6 +40,9 @@ impl CatalogConsoleBackend {
         if !authz.principal.is_empty() {
             options.principal = Some(authz.principal.clone());
         }
+        // `031`: privilege is the explicit authenticated cluster-admin grant,
+        // never inferred from a login string inside the query engine.
+        options.cluster_admin = authz.cluster_admin;
         options
     }
 

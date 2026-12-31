@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{
-    ProtocolFamily, default_timeout, parse_http_request_line, peek_signature, split_target,
+    ProtocolFamily, SignatureError, default_timeout, parse_http_request_line, peek_signature_bounded,
+    split_target,
 };
 use spacestorage_types::ContainerCatalog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -39,11 +41,29 @@ pub struct ClickHouseHttpHandler {
     pub seam: SeamLog,
     /// `T249`: the product `014` credential store. `None` keeps the demo pair.
     pub auth: Option<Arc<crate::auth::ClickHouseAuth>>,
+    /// `031` FR-021 HTTP body cap.
+    pub max_body_bytes: u64,
+    /// `031` FR-022 idle close after authentication.
+    pub idle_timeout: std::time::Duration,
+    /// Awaited before each HTTP request (`031` FR-009).
+    pub identity_refresh: Option<IdentityRefresh>,
 }
+
+/// Awaited cluster-identity refresh installed by the node adapter.
+pub type IdentityRefresh = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl ClickHouseHttpHandler {
     pub fn with_demo(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
-        Self::with_limits(catalog, LimitServices::built_in())
+        // `031` FR-017: even the lab constructor requires explicit
+        // credentials. `demo`/`demo` is the documented bootstrap principal,
+        // bound to the `demo` namespace; an anonymous request is refused.
+        Self::with_limits(catalog, LimitServices::built_in()).with_auth(Arc::new(
+            crate::auth::ClickHouseAuth::bootstrap("demo", "demo", "demo"),
+        ))
     }
 
     pub fn with_limits(
@@ -62,7 +82,25 @@ impl ClickHouseHttpHandler {
             columnar: Arc::new(std::sync::RwLock::new(None)),
             seam: SeamLog::new(),
             auth: None,
+            max_body_bytes: 64 * 1024 * 1024,
+            idle_timeout: std::time::Duration::from_secs(2 * 60),
+            identity_refresh: None,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_body_limits(
+        mut self,
+        max_body_bytes: u64,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     /// Inject the node's one time-series engine handle (`021` T180; FR-116).
@@ -117,17 +155,34 @@ impl ClickHouseHttpHandler {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let peeked = match peek_signature(
+        let peeked = match peek_signature_bounded(
             &mut stream,
             ProtocolFamily::ClickHouseHttp,
             default_timeout(),
+            MAX_HTTP_HEADER_BYTES,
         )
         .await
         {
-            Ok(buf) => buf,
-            Err((_err, refusal)) => {
-                let _ = stream.write_all(&refusal.body).await;
-                let _ = stream.shutdown().await;
+            Ok(buf) if buf.len() <= MAX_HTTP_HEADER_BYTES => buf,
+            Ok(_) => {
+                let _ = write_http_limit(&mut stream).await;
+                drain_after_limit_refusal(&mut stream).await;
+                return;
+            }
+            Err((err, refusal)) => {
+                if matches!(
+                    err,
+                    SignatureError::Mismatch {
+                        reason: "handshake_bytes",
+                        ..
+                    }
+                ) {
+                    let _ = write_http_limit(&mut stream).await;
+                    drain_after_limit_refusal(&mut stream).await;
+                } else {
+                    let _ = stream.write_all(&refusal.body).await;
+                    let _ = stream.shutdown().await;
+                }
                 return;
             }
         };
@@ -158,16 +213,48 @@ impl ClickHouseHttpHandler {
         };
 
         let mut buf = BytesMut::from(peeked.as_slice());
+        let max_body = self.max_body_bytes;
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let mut idle_sleep = Box::pin(tokio::time::sleep_until(idle_deadline));
+        let mut handshake_done = false;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     session.cancel.cancel();
                     break;
                 }
-                req = read_http(&mut stream, &mut buf) => {
+                _ = &mut idle_sleep => {
+                    session.cancel.cancel();
+                    break;
+                }
+                req = read_http(&mut stream, &mut buf, max_body) => {
                     match req {
                         Ok(None) => break,
+                        Err(e) if e.to_string().contains("protocol limit exceeded") => {
+                            let body = b"Code: 413. protocol limit exceeded\n";
+                            let _ = write_http(
+                                &mut stream,
+                                413,
+                                "text/plain; charset=UTF-8",
+                                body,
+                                Some(413),
+                                None,
+                            )
+                            .await;
+                            // The response half is already shut down by
+                            // `write_http`; drain what the client already sent
+                            // so dropping the socket does not reset the
+                            // connection and discard the 413 before the client
+                            // reads it. Bounded in both bytes and time.
+                            drain_after_limit_refusal(&mut stream).await;
+                            break;
+                        }
+                        Err(_) => break,
                         Ok(Some(req)) => {
+                            if let Some(refresh) = self.identity_refresh.as_ref() {
+                                refresh().await;
+                            }
                             // `T232`: consume the query string exactly once and
                             // refuse an unaccepted key by name instead of
                             // dropping it. `T234`: the sequential-consistency
@@ -194,8 +281,11 @@ impl ClickHouseHttpHandler {
                             ) {
                                 Ok(p) => p,
                                 Err(status) => {
-                                    let body =
-                                        b"Code: 516. AUTHENTICATION_FAILED\n".to_vec();
+                                    let body = if status == 401 {
+                                        b"Code: 194. authentication_required\n".to_vec()
+                                    } else {
+                                        b"Code: 516. AUTHENTICATION_FAILED\n".to_vec()
+                                    };
                                     if write_http(
                                         &mut stream,
                                         status,
@@ -209,7 +299,10 @@ impl ClickHouseHttpHandler {
                                     {
                                         break;
                                     }
-                                    continue;
+                                    // Auth refusals are terminal for this connection:
+                                    // clients using `Connection: close` must see EOF.
+                                    let _ = stream.shutdown().await;
+                                    break;
                                 }
                             };
                             // `T249`: bind the principal to its namespace before
@@ -241,6 +334,9 @@ impl ClickHouseHttpHandler {
                                     break;
                                 }
                             }
+                            handshake_done = true;
+                            idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                            idle_sleep.as_mut().reset(idle_deadline);
                             if session.principal_hold.is_none() {
                                 match session.limit_services.try_hold_principal(&principal) {
                                     Ok(hold) => session.principal_hold = Some(hold),
@@ -347,37 +443,25 @@ struct HttpReq {
 ///
 /// `T249`: when the product store is wired, credentials come from HTTP Basic,
 /// `X-ClickHouse-User`/`X-ClickHouse-Key` or `?user=&password=`, and a wrong or
-/// missing pair is `403`/`516`. Without the store the historical `demo`/`demo`
-/// compatibility path is preserved.
+/// missing pair is `403`/`401` + `516`. `031` FR-017: a handler with no
+/// identity store fails closed; there is no anonymous `demo` fallback.
 fn authenticate(
     auth: Option<&crate::auth::ClickHouseAuth>,
     headers: &HashMap<String, String>,
     query_user: Option<&str>,
     query_password: Option<&str>,
 ) -> Result<String, u16> {
-    if let Some(auth) = auth {
-        let credentials = crate::auth::credentials_from_headers(headers)
-            .or_else(|| crate::auth::credentials_from_query(query_user, query_password))
-            .ok_or(403u16)?;
-        if !auth.verify(&credentials.login, &credentials.password) {
-            return Err(403);
-        }
-        return Ok(credentials.login);
+    let auth = auth.ok_or(403u16)?;
+    let credentials = crate::auth::credentials_from_headers(headers)
+        .or_else(|| crate::auth::credentials_from_query(query_user, query_password))
+        .ok_or(403u16)?;
+    if credentials.password.is_empty() {
+        return Err(401);
     }
-    // No Authorization → allow demo smoke (CH HTTP often uses ?user=&password=).
-    if let Some(auth) = headers.get("authorization") {
-        if let Some(rest) = auth.strip_prefix("Basic ") {
-            let decoded = crate::auth::decode_basic(rest.trim()).ok_or(403u16)?;
-            let mut parts = decoded.splitn(2, ':');
-            let u = parts.next().unwrap_or("");
-            let p = parts.next().unwrap_or("");
-            if u == "demo" && p == "demo" {
-                return Ok(u.to_string());
-            }
-            return Err(403);
-        }
+    if !auth.verify(&credentials.login, &credentials.password) {
+        return Err(403);
     }
-    Ok("demo".into())
+    Ok(credentials.login)
 }
 
 /// One parsed HTTP query string (`T232`). Every accepted key appears at most
@@ -837,13 +921,57 @@ async fn write_http<W: AsyncWrite + Unpin>(
     w.flush().await
 }
 
+async fn drain_after_limit_refusal<S: AsyncRead + Unpin>(stream: &mut S) {
+    const MAX_DRAIN: usize = 256 * 1024;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut drained = 0usize;
+    let mut tmp = [0u8; 8192];
+    while drained < MAX_DRAIN {
+        match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => drained += n,
+            Ok(Err(_)) => break,
+        }
+    }
+}
+
+/// HTTP header section bound, independent of the configured body cap.
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+async fn write_http_limit<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<()> {
+    let body = b"Code: 413. protocol limit exceeded\n";
+    write_http(
+        stream,
+        413,
+        "text/plain; charset=UTF-8",
+        body,
+        Some(413),
+        None,
+    )
+    .await
+}
+
 async fn read_http<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
+    max_body_bytes: u64,
 ) -> std::io::Result<Option<HttpReq>> {
     loop {
-        if let Some(req) = try_parse(buf)? {
+        if let Some(req) = try_parse(buf, max_body_bytes)? {
             return Ok(Some(req));
+        }
+        let header_open = buf.windows(4).all(|w| w != b"\r\n\r\n");
+        if header_open && buf.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "protocol limit exceeded",
+            ));
+        }
+        if buf.len() as u64 > max_body_bytes.saturating_add(MAX_HTTP_HEADER_BYTES as u64) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "protocol limit exceeded",
+            ));
         }
         let mut tmp = [0u8; 4096];
         match stream.read(&mut tmp).await? {
@@ -853,10 +981,16 @@ async fn read_http<S: AsyncRead + Unpin>(
     }
 }
 
-fn try_parse(buf: &mut BytesMut) -> std::io::Result<Option<HttpReq>> {
+fn try_parse(buf: &mut BytesMut, max_body_bytes: u64) -> std::io::Result<Option<HttpReq>> {
     let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(None);
     };
+    if header_end > MAX_HTTP_HEADER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "protocol limit exceeded",
+        ));
+    }
     let header_bytes = buf[..header_end].to_vec();
     let header_str = String::from_utf8_lossy(&header_bytes);
     let mut lines = header_str.split("\r\n");
@@ -878,6 +1012,12 @@ fn try_parse(buf: &mut BytesMut) -> std::io::Result<Option<HttpReq>> {
             let val = v.trim().to_string();
             if key == "content-length" {
                 content_length = val.parse().unwrap_or(0);
+                if content_length as u64 > max_body_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "protocol limit exceeded",
+                    ));
+                }
             }
             headers.insert(key, val);
         }
@@ -900,6 +1040,101 @@ fn try_parse(buf: &mut BytesMut) -> std::io::Result<Option<HttpReq>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn try_parse_rejects_oversize_content_length() {
+        let raw = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 999999\r\n\r\nbody";
+        let mut buf = BytesMut::from(&raw[..]);
+        match try_parse(&mut buf, 4096) {
+            Err(e) => assert!(e.to_string().contains("protocol limit exceeded")),
+            Ok(_) => panic!("expected oversize refusal"),
+        }
+    }
+
+    /// `031` T095: body at `max_body_bytes` parses; one byte over refuses.
+    #[test]
+    fn try_parse_at_body_cap_succeeds_one_byte_over_refuses() {
+        /// Contract default `protocols.clickhouse.max_body_bytes` (`resource-limits.md`).
+        const CAP: u64 = 64 * 1024 * 1024;
+        let body = "x".repeat(CAP as usize);
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut buf = BytesMut::from(req.as_bytes());
+        try_parse(&mut buf, CAP)
+            .expect("at-limit body should parse")
+            .expect("complete at-limit request");
+        let over = format!(
+            "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n",
+            CAP + 1
+        );
+        let mut buf = BytesMut::from(over.as_bytes());
+        match try_parse(&mut buf, CAP) {
+            Err(e) => assert!(e.to_string().contains("protocol limit exceeded")),
+            Ok(_) => panic!("expected one-byte-over refusal"),
+        }
+    }
+
+    #[test]
+    fn empty_query_password_is_refused_with_401_before_query() {
+        let auth = crate::auth::ClickHouseAuth::bootstrap("demo", "demo", "demo");
+        assert_eq!(
+            authenticate(Some(&auth), &HashMap::new(), Some("demo"), Some("")),
+            Err(401)
+        );
+    }
+
+    /// `031` FR-017: missing credentials, a missing identity store and a wrong
+    /// password are all refused; only the explicit pair succeeds.
+    #[test]
+    fn http_authenticate_fails_closed_without_credentials_or_store() {
+        let auth = crate::auth::ClickHouseAuth::bootstrap("demo", "demo", "demo");
+        assert_eq!(
+            authenticate(Some(&auth), &HashMap::new(), None, None),
+            Err(403)
+        );
+        assert_eq!(
+            authenticate(Some(&auth), &HashMap::new(), Some("demo"), Some("wrong")),
+            Err(403)
+        );
+        assert_eq!(
+            authenticate(None, &HashMap::new(), Some("demo"), Some("demo")),
+            Err(403)
+        );
+        assert_eq!(
+            authenticate(Some(&auth), &HashMap::new(), Some("demo"), Some("demo")),
+            Ok("demo".into())
+        );
+    }
+
+    /// `031` FR-017: a wire request with no credentials is refused `403` + `516`
+    /// and executes no statement.
+    #[tokio::test]
+    async fn http_anonymous_request_is_refused_before_query_execution() {
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let handler = ClickHouseHttpHandler::with_demo(cat);
+        let (mut client, server) = tokio::io::duplex(8192);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move { handler.serve(server, c2).await });
+
+        let req = "POST /?database=demo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.read(&mut resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let s = String::from_utf8_lossy(&resp[..n]);
+        assert!(s.starts_with("HTTP/1.1 403"), "{s}");
+        assert!(s.contains("X-ClickHouse-Exception-Code: 516"), "{s}");
+        cancel.cancel();
+    }
 
     /// `FR-CH-021`: every `?param_<name>=<value>` becomes one binding with the
     /// decoded value, and an empty name is a named `36` refusal.
@@ -952,7 +1187,11 @@ mod tests {
             .lock()
             .create(Verb::CLUSTER_ADMIN.bits(), "acme")
             .unwrap();
-        let handler = ClickHouseHttpHandler::with_demo(Arc::clone(&cat)).with_tenancy(tenancy);
+        let handler = ClickHouseHttpHandler::with_demo(Arc::clone(&cat))
+            .with_tenancy(tenancy)
+            .with_auth(Arc::new(crate::auth::ClickHouseAuth::bootstrap(
+                "demo", "demo", "acme",
+            )));
         let (mut client, server) = tokio::io::duplex(8192);
         let cancel = CancellationToken::new();
         let c2 = cancel.clone();
@@ -960,7 +1199,7 @@ mod tests {
 
         let body = "CREATE TABLE u (id String)";
         let req = format!(
-            "POST /?database=acme HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            "POST /?database=acme HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
             body.len()
         );
         client.write_all(req.as_bytes()).await.unwrap();
@@ -976,6 +1215,44 @@ mod tests {
         assert!(s.contains("200"), "{s}");
         assert!(!s.contains("X-ClickHouse-Exception-Code"), "{s}");
         assert!(s.ends_with("\r\n\r\n"), "{s}");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn idle_closes_after_authenticated_handshake() {
+        use spacestorage_authz::Verb;
+        use spacestorage_tenancy::Tenancy;
+
+        let cat = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let tenancy = Arc::new(Tenancy::new());
+        tenancy
+            .registry
+            .lock()
+            .create(Verb::CLUSTER_ADMIN.bits(), "acme")
+            .unwrap();
+        let handler = ClickHouseHttpHandler::with_demo(Arc::clone(&cat))
+            .with_tenancy(tenancy)
+            .with_auth(Arc::new(crate::auth::ClickHouseAuth::bootstrap(
+                "demo", "demo", "acme",
+            )))
+            .with_body_limits(64 * 1024 * 1024, std::time::Duration::from_millis(50));
+        let (mut client, server) = tokio::io::duplex(8192);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move { handler.serve(server, c2).await });
+        let req = "POST /?database=acme&query=SELECT%201 HTTP/1.1\r\n\
+                   Host: localhost\r\n\
+                   X-ClickHouse-User: demo\r\n\
+                   X-ClickHouse-Key: demo\r\n\
+                   Content-Length: 0\r\n\
+                   Connection: keep-alive\r\n\r\n";
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 512];
+        let n = client.read(&mut resp).await.expect("first response");
+        assert!(n > 0, "expected HTTP response");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let n2 = client.read(&mut resp).await.unwrap_or(0);
+        assert_eq!(n2, 0, "expected idle close after handshake");
         cancel.cancel();
     }
 
@@ -1290,7 +1567,7 @@ mod tests {
 
         let body = "CREATE TABLE u (id String)";
         let req = format!(
-            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
             body.len()
         );
         client.write_all(req.as_bytes()).await.unwrap();

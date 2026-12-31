@@ -19,7 +19,7 @@ use std::sync::{Arc, RwLock};
 
 use bytes::BytesMut;
 use serde_json::Value;
-use spacestorage_authz::Verb;
+use spacestorage_authz::{AccessKeyStore, PrincipalStore, Verb};
 use spacestorage_protocol_core::{
     NAMESPACE_HEADER, ProtocolFamily, bind_credential_namespace, default_timeout,
     parse_http_request_line, peek_signature, split_target,
@@ -43,6 +43,10 @@ use crate::{
 
 /// The largest request body this entrypoint accepts (headers and body).
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+/// Header section bound before parse (`031` FR-027).
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Default idle close after handshake.
+pub const DEFAULT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The OTLP metric endpoints. OTLP is a different wire protocol, not a version of
 /// the Prometheus one, so it is refused by **protocol** name before any body is
@@ -87,8 +91,13 @@ pub enum ParseOutcome {
 impl HttpRequest {
     /// Parse one HTTP/1.1 request from the front of `buf`.
     pub fn parse(buf: &[u8]) -> ParseOutcome {
+        Self::parse_limited(buf, MAX_REQUEST_BYTES)
+    }
+
+    /// Parse one request, refusing a declared body above `max_request_bytes`.
+    pub fn parse_limited(buf: &[u8], max_request_bytes: usize) -> ParseOutcome {
         let Some(header_end) = find(buf, b"\r\n\r\n") else {
-            if buf.len() > MAX_REQUEST_BYTES {
+            if buf.len() > MAX_HEADER_BYTES {
                 return ParseOutcome::Invalid {
                     status: 413,
                     message: "request_headers: too large".into(),
@@ -139,11 +148,11 @@ impl HttpRequest {
             headers.insert(name, value);
         }
         let total = header_end + 4 + content_length;
-        if total > MAX_REQUEST_BYTES {
+        if total > max_request_bytes {
             return ParseOutcome::Invalid {
                 status: 413,
                 message: format!(
-                    "request_body: {content_length} bytes exceeds {MAX_REQUEST_BYTES}"
+                    "request_body: {content_length} bytes exceeds {max_request_bytes}"
                 ),
             };
         }
@@ -358,7 +367,22 @@ pub struct PrometheusHandler {
     /// [`Verb::CLUSTER_ADMIN`]; the default is the full admin grant so an
     /// embedded handler keeps working (`021` T161).
     admin_grants: Verb,
+    /// When true, remote write/read/query require projected tenant credentials (`031`).
+    tenant_auth: bool,
+    access_keys: Option<Arc<AccessKeyStore>>,
+    principals: Option<Arc<PrincipalStore>>,
+    identity_refresh: Option<IdentityRefresh>,
+    idle_timeout: std::time::Duration,
+    max_request_bytes: usize,
 }
+
+/// Awaited before each request so a disabled owning principal is refused on
+/// the next request (`031` FR-009).
+pub type IdentityRefresh = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl PrometheusHandler {
     pub fn new(
@@ -373,7 +397,45 @@ impl PrometheusHandler {
             metadata: MetadataStore::new(),
             clock: Arc::new(WallClock),
             admin_grants: Verb::CLUSTER_ADMIN,
+            tenant_auth: false,
+            access_keys: None,
+            principals: None,
+            identity_refresh: None,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_request_bytes: MAX_REQUEST_BYTES,
         }
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn with_max_request_bytes(mut self, max_request_bytes: u64) -> Self {
+        self.max_request_bytes = usize::try_from(max_request_bytes).unwrap_or(MAX_REQUEST_BYTES);
+        self
+    }
+
+    /// Arm fail-closed credential checks for every listener (`031` FR-016).
+    ///
+    /// The node wires this unconditionally; embedded/in-process conformance
+    /// handlers that do not call it keep the `021` unauthenticated seam.
+    pub fn with_tenant_auth(mut self, access_keys: Arc<AccessKeyStore>) -> Self {
+        self.tenant_auth = true;
+        self.access_keys = Some(access_keys);
+        self
+    }
+
+    /// Owning principals for projected access keys (`031` FR-009).
+    pub fn with_principals(mut self, principals: Arc<PrincipalStore>) -> Self {
+        self.principals = Some(principals);
+        self
+    }
+
+    /// Project cluster identity before each authenticated request.
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
     }
 
     /// A handler with a declared default container and no rules.
@@ -429,6 +491,26 @@ impl PrometheusHandler {
     }
 
     async fn dispatch(&self, request: HttpRequest) -> Result<HttpResponse, PrometheusError> {
+        if let Some(refresh) = self.identity_refresh.as_ref() {
+            refresh().await;
+        }
+        let path = request.path.as_str();
+        crate::auth::authorize_tenant_request(
+            self.tenant_auth,
+            self.access_keys.as_ref(),
+            self.principals.as_deref(),
+            &self.namespace,
+            &request,
+            path,
+        )?;
+        crate::auth::authorize_admin_request(
+            self.tenant_auth,
+            self.access_keys.as_ref(),
+            self.principals.as_deref(),
+            &self.namespace,
+            &request,
+            path,
+        )?;
         // Namespace is bound to the credential before anything else runs.
         let (presented_in_query, presented_in_header) = request.presented_namespace();
         bind_credential_namespace(
@@ -439,7 +521,6 @@ impl PrometheusHandler {
         )
         .map_err(|error| PrometheusError::bad_data(error.to_string()))?;
 
-        let path = request.path.as_str();
         if admin::is_admin_path(path) {
             return self.admin_tsdb(&request).await;
         }
@@ -858,12 +939,15 @@ impl PrometheusHandler {
 
         let mut buffer = BytesMut::from(peeked.as_slice());
         let mut keep_alive = true;
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
         while keep_alive {
             let mut chunk = [0u8; 8192];
             let request = loop {
-                match HttpRequest::parse(&buffer) {
+                match HttpRequest::parse_limited(&buffer, self.max_request_bytes) {
                     ParseOutcome::Complete(request, used) => {
                         let _ = buffer.split_to(used);
+                        idle_deadline = tokio::time::Instant::now() + idle_timeout;
                         break Some(request);
                     }
                     ParseOutcome::Invalid { status, message } => {
@@ -876,6 +960,7 @@ impl PrometheusHandler {
                     ParseOutcome::Incomplete => {
                         let read = tokio::select! {
                             _ = cancel.cancelled() => return,
+                            _ = tokio::time::sleep_until(idle_deadline) => return,
                             read = stream.read(&mut chunk) => read,
                         };
                         match read {

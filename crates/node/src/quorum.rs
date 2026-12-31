@@ -147,6 +147,17 @@ pub(crate) fn replica_targets_for_placement(
             continue;
         }
         let Some(member) = snapshot.members.get(member_id) else {
+            // A pinned replica whose member record is missing still counts in
+            // the pinned denominator (INV-003); it is simply not dialable.
+            replicas.push(ReplicaTarget {
+                node_id: member_id.to_string(),
+                address: String::new(),
+                local: false,
+                admitted: false,
+                domain: default_domain.to_string(),
+                pinned: true,
+                durable_eligible: true,
+            });
             continue;
         };
         let admitted = matches!(
@@ -202,6 +213,33 @@ fn conditional_apply_locks(
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+async fn applied_container_generation(node: &Node, container_id: Uuid) -> Option<u64> {
+    node.controlplane
+        .read()
+        .await
+        .as_ref()
+        .and_then(|cp| {
+            cp.cluster_snapshot()
+                .placements
+                .get(&container_id)
+                .map(|p| p.generation)
+        })
+}
+
+/// Replica apply may arrive before this node's Raft snapshot has the
+/// container placement (CREATE TABLE then immediate INSERT). Wait briefly
+/// for the placement to appear; a dropped container stays absent and is
+/// still refused (`INV-001`).
+async fn wait_for_applied_container_generation(node: &Node, container_id: Uuid) -> Option<u64> {
+    for _ in 0..50 {
+        if let Some(generation) = applied_container_generation(node, container_id).await {
+            return Some(generation);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    None
+}
+
 async fn lock_conditional_key(
     container_id: Uuid,
     key: &[u8],
@@ -250,6 +288,17 @@ async fn apply_on_node(
                 return Ok(serde_json::to_vec(&ack)
                     .map_err(|error| error.to_string())?);
             }
+        }
+        let record_generation = record.placement_generation();
+        let Some(applied_generation) =
+            wait_for_applied_container_generation(node, record.container_id()).await
+        else {
+            let ack = ReplicaAck::named_conflict("placement_generation_changed");
+            return Ok(serde_json::to_vec(&ack).map_err(|error| error.to_string())?);
+        };
+        if record_generation < applied_generation {
+            let ack = ReplicaAck::named_conflict("placement_generation_changed");
+            return Ok(serde_json::to_vec(&ack).map_err(|error| error.to_string())?);
         }
         let outcome = apply_record(stored.as_ref(), &record).map_err(|err| match err {
             ApplyError::CrossDomain => "cross_domain".to_string(),
@@ -317,18 +366,14 @@ async fn apply_on_node(
         placement_generation,
     } = frame
     {
-        let applied = node
-            .controlplane
-            .read()
-            .await
-            .as_ref()
-            .and_then(|cp| {
-                cp.cluster_snapshot()
-                    .placements
-                    .get(container_id)
-                    .map(|p| p.generation)
-            })
-            .unwrap_or(0);
+        let Some(applied) = wait_for_applied_container_generation(node, *container_id).await else {
+            let resp = spacestorage_replication::InventoryResponse {
+                ok: false,
+                error: Some("placement_generation_changed".into()),
+                rows: Vec::new(),
+            };
+            return serde_json::to_vec(&resp).map_err(|e| e.to_string());
+        };
         if applied != *placement_generation {
             let resp = spacestorage_replication::InventoryResponse {
                 ok: false,
@@ -372,6 +417,16 @@ async fn apply_on_node(
     else {
         return Err("empty replication frame".into());
     };
+    let Some(applied_generation) =
+        wait_for_applied_container_generation(node, *container_id).await
+    else {
+        let ack = ReplicaAck::named_conflict("placement_generation_changed");
+        return Ok(serde_json::to_vec(&ack).map_err(|error| error.to_string())?);
+    };
+    if *placement_generation < applied_generation {
+        let ack = ReplicaAck::named_conflict("placement_generation_changed");
+        return Ok(serde_json::to_vec(&ack).map_err(|error| error.to_string())?);
+    }
     let stored = engine.stored_version(*container_id, key);
     let ack = match stored {
         None => ReplicaAck {
@@ -413,16 +468,14 @@ async fn apply_on_node(
 /// and a production catalog would refuse `put` here. `apply_on_node` is the only
 /// caller (`update_catalog = true`).
 fn note_catalog(node: &Node, version: &VersionedValue) {
-    let Ok(key) = std::str::from_utf8(&version.key) else {
-        return;
-    };
+    let key = String::from_utf8_lossy(&version.key).into_owned();
     let Ok(mut catalog) = node.catalog.write() else {
         return;
     };
     if version.tombstone {
-        catalog.delete_applied(version.container_id, key);
+        catalog.delete_applied(version.container_id, &key);
     } else {
-        catalog.put_applied(version.container_id, key, version.value.clone());
+        catalog.put_applied(version.container_id, &key, version.value.clone());
     }
 }
 
@@ -517,5 +570,172 @@ fn stored_from_versioned(v: &VersionedValue) -> StoredVersion {
         placement_generation: v.placement_generation,
         token: v.idempotency,
         format_major: spacestorage_storage::version_log::VERSION_LOG_FORMAT_MAJOR,
+    }
+}
+
+#[cfg(test)]
+mod apply_generation_tests {
+    use super::*;
+    use spacestorage_config::model::{ClusterDecl, NodeConfig, QueryDefaults};
+    use spacestorage_controlplane::ContainerPlacement;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    fn test_config(data_dir: &Path) -> NodeConfig {
+        NodeConfig {
+            node_name: "gen-test".into(),
+            threads: Some(2),
+            drain_timeout: Duration::from_secs(3),
+            log_level: "info".into(),
+            log_format: "text".into(),
+            admin_token_file: None,
+            disable_admin: true,
+            disable_admin_http: true,
+            entrypoints: Vec::new(),
+            buffers: BTreeMap::new(),
+            cluster: ClusterDecl::default(),
+            keys: Default::default(),
+            query_defaults: QueryDefaults::default(),
+            labels: BTreeMap::new(),
+            storage_data_dir: Some(data_dir.to_string_lossy().into_owned()),
+            storage: Default::default(),
+            limits: spacestorage_config::model::EffectiveLimits::built_in(),
+            query: Default::default(),
+            metrics: Default::default(),
+            log_kafka: None,
+            log_syslog: None,
+            jobs: spacestorage_config::model::JobsDecl::default(),
+            kafka_ingests: Vec::new(),
+            namespaces: Vec::new(),
+            protocols: Default::default(),
+            clickhouse: Default::default(),
+            mongodb: Default::default(),
+        }
+    }
+
+    async fn harness(
+        applied_generation: u64,
+        record_generation: u64,
+    ) -> (Arc<Node>, Uuid, ReplicationFrame) {
+        let dir = tempdir().unwrap();
+        let cp_dir = dir.path().join("cp");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        let conf = dir.path().join("node.conf");
+        std::fs::write(&conf, "#\n").unwrap();
+
+        let cfg = test_config(dir.path());
+        let (threads, source) = crate::runtime::resolve_worker_threads(cfg.threads);
+        let node = Node::boot(conf, cfg, threads, source);
+
+        let node_id = Uuid::from_u128(0x100);
+        let cluster_id = Uuid::from_u128(0x200);
+        let secret = Arc::new(b"join-secret".to_vec());
+        let cp = spacestorage_controlplane::ControlPlane::bootstrap(
+            &cp_dir,
+            node_id,
+            "gen-test",
+            cluster_id,
+            "lab",
+            secret,
+            "",
+        )
+        .await
+        .expect("control plane bootstrap");
+
+        let container_id = {
+            let mut catalog = node.catalog.write().unwrap();
+            catalog
+                .create(
+                    "demo",
+                    "kv",
+                    spacestorage_types::L3Model::KvStore,
+                    false,
+                    None,
+                    StorageModeChoice::Memory,
+                )
+                .expect("catalog container")
+        };
+        {
+            let mut eng = cp.apply.lock();
+            let mut replicas = BTreeSet::new();
+            replicas.insert(node_id);
+            eng.cluster.placements.insert(
+                container_id,
+                ContainerPlacement {
+                    container_id,
+                    namespace: "demo".into(),
+                    container: "kv".into(),
+                    quorum_domain: "default".into(),
+                    replication_factor: 1,
+                    generation: applied_generation,
+                    replicas,
+                },
+            );
+        }
+        *node.controlplane.write().await = Some(Arc::new(cp));
+
+        let metrics = Arc::new(spacestorage_storage::WalMetrics::default());
+        let engine = Arc::new(spacestorage_storage::StorageEngine::new(metrics));
+        engine
+            .open_drives(
+                Some(dir.path()),
+                &[],
+                spacestorage_storage::SyncMode::Fdatasync,
+                Duration::from_millis(2),
+                1024 * 1024,
+                "gen-test",
+            )
+            .await
+            .expect("open storage");
+        *node.storage.write().await = Some(engine);
+
+        let hlc = HlcStamp {
+            domain_id: "default".into(),
+            physical_micros: 1,
+            logical: 0,
+            node_id,
+        };
+        let frame = ReplicationFrame::Put {
+            op_id: Uuid::from_u128(0x400),
+            container_id,
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+            hlc,
+            storage_mode: StorageModeChoice::Memory,
+            domain: "default".into(),
+            placement_generation: record_generation,
+            idempotency: None,
+            expected: None,
+        };
+        (node, container_id, frame)
+    }
+
+    /// `031` T012 / INV-001: stale replication apply refuses before catalog mutation.
+    #[tokio::test]
+    async fn stale_placement_generation_returns_conflict_without_catalog_mutation() {
+        let (node, container_id, frame) = harness(2, 1).await;
+        let apply = NodeReplicationApply {
+            node: Arc::downgrade(&node),
+        };
+        let bytes = apply.handle(&frame).await.expect("apply returns json ack");
+        let ack: ReplicaAck = serde_json::from_slice(&bytes).expect("ack json");
+        assert_eq!(ack.error.as_deref(), Some("placement_generation_changed"));
+        assert!(!ack.ok);
+        assert!(
+            node.catalog
+                .read()
+                .unwrap()
+                .get(container_id, "k")
+                .unwrap()
+                .is_none(),
+            "catalog must not be mutated on stale generation"
+        );
+        let engine = node.storage.read().await.clone().expect("storage open");
+        assert!(
+            engine.stored_version(container_id, b"k").is_none(),
+            "storage must not record the stale apply"
+        );
     }
 }

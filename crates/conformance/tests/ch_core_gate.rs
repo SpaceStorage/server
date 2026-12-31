@@ -421,7 +421,7 @@ impl HttpReply {
 async fn http_query(addr: SocketAddr, sql: &str) -> HttpReply {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let request = format!(
-        "POST /?database=default HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
+        "POST /?database=demo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic ZGVtbzpkZW1v\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
         sql.len()
     );
     stream.write_all(request.as_bytes()).await.expect("write");

@@ -283,7 +283,7 @@ async fn os_http_body_too_large() {
     let lab = OsLab::boot().await;
     let request = format!(
         "POST /_bulk HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {}\r\n\
-         Content-Length: 3000000\r\nConnection: close\r\n\r\n",
+         Content-Length: 16777217\r\nConnection: close\r\n\r\n",
         support::os_live::AUTH
     );
     let reply = lab.raw(request.as_bytes()).await;

@@ -17,6 +17,8 @@ use spacestorage_search::index::IndexEngine;
 use spacestorage_search::security::Principal;
 use spacestorage_types::ContainerCatalog;
 
+use crate::http::request::DEFAULT_BODY_LIMIT;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EsReply {
     Ok(Value),
@@ -52,6 +54,8 @@ pub struct SessionState {
     /// The in-flight task this request registered (`T186`); dropped after the
     /// route returns, which removes it from `_tasks`.
     pub current_task: Option<TaskHandle>,
+    /// Configured HTTP body cap after decode (`031` FR-027).
+    pub max_body_bytes: usize,
 }
 
 impl SessionState {
@@ -71,6 +75,7 @@ impl SessionState {
             security: None,
             security_principal: None,
             current_task: None,
+            max_body_bytes: DEFAULT_BODY_LIMIT,
         }
     }
 

@@ -14,7 +14,8 @@
 //! the SSTables, dropping shadowed cells and expired tombstones after
 //! `gc_grace_seconds`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,10 @@ use spacestorage_commit::{
     Mutation as CommitMutation, QuorumLevel,
 };
 use spacestorage_storage::{DriveWal, StorageError, SyncMode, WalMetrics, WalRecordType};
+
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use memmap2::{Mmap, MmapOptions};
 use spacestorage_types::ExpectedVersion;
 
 use crate::error::CassandraError;
@@ -110,7 +115,16 @@ pub(crate) fn map_commit_error(error: CommitError) -> CassandraError {
 
 /// SSTable magic: `SSCQL1` + format byte.
 const MAGIC: &[u8; 8] = b"SSCQL1\0\0";
-const FORMAT_VERSION: u16 = 1;
+/// v2 index blocks carry per-partition max write timestamps for bounded recovery.
+const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION_V1: u16 = 1;
+
+#[derive(Debug, Clone, Copy)]
+struct SstableIndexEntry {
+    offset: u64,
+    /// Present for format v2 on-disk indexes; v1 entries are resolved on demand.
+    max_write_ts: Option<i64>,
+}
 pub const DEFAULT_MEMTABLE_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Storage-level tuning.
@@ -217,6 +231,8 @@ pub struct Partition {
     pub static_cells: BTreeMap<(String, Vec<u8>), Cell>,
     pub partition_tombstone: Option<Cell>,
     pub range_tombstones: Vec<RangeTombstone>,
+    /// When `true`, reads must merge the on-disk SSTable layer (cell-level UPDATE).
+    pub(crate) merge_sstable_required: bool,
 }
 
 impl Partition {
@@ -319,6 +335,10 @@ pub struct CellOp {
 }
 
 /// A single row mutation, durable as one commit-log record.
+const MUTATION_FORMAT_V1: u8 = 1;
+/// Adds [`Mutation::cell_overlay`] after the coordinator timestamp.
+const MUTATION_FORMAT_V2: u8 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mutation {
     pub keyspace: String,
@@ -329,6 +349,9 @@ pub struct Mutation {
     pub ops: Vec<CellOp>,
     /// Timestamp the coordinator applied (for diagnostics / tracing).
     pub timestamp: i64,
+    /// `true` for partial `INSERT`/`UPDATE`/delete-column writes; memtable rows
+    /// then still need their on-disk SSTable layer merged on read.
+    pub cell_overlay: bool,
 }
 
 impl Mutation {
@@ -341,6 +364,7 @@ impl Mutation {
             range_tombstones: Vec::new(),
             ops: Vec::new(),
             timestamp,
+            cell_overlay: false,
         }
     }
 
@@ -352,14 +376,39 @@ impl Mutation {
         });
     }
 
+    /// Apply this mutation onto an already-materialized partition (memtable overlay).
+    pub fn apply_to_partition(&self, partition: &mut Partition) {
+        if let Some(t) = &self.partition_tombstone {
+            match &partition.partition_tombstone {
+                Some(existing) if !t.supersedes(existing) => {}
+                _ => partition.partition_tombstone = Some(t.clone()),
+            }
+        }
+        for rt in &self.range_tombstones {
+            if !partition.range_tombstones.contains(rt) {
+                partition.range_tombstones.push(rt.clone());
+            }
+        }
+        for op in &self.ops {
+            if op.is_static {
+                partition.merge_static((op.key.column.clone(), op.key.path.clone()), op.cell.clone());
+            } else {
+                partition.merge_cell(op.key.clone(), op.cell.clone());
+            }
+        }
+        partition.merge_sstable_required =
+            partition.merge_sstable_required || self.cell_overlay;
+    }
+
     /// Compact binary encoding used by the commit log.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.ops.len() * 48);
-        out.push(1u8);
+        out.push(MUTATION_FORMAT_V2);
         put_str(&mut out, &self.keyspace);
         put_str(&mut out, &self.table);
         put_bytes(&mut out, &self.partition);
         out.extend_from_slice(&self.timestamp.to_be_bytes());
+        out.push(u8::from(self.cell_overlay));
         match &self.partition_tombstone {
             Some(c) => {
                 out.push(1);
@@ -385,10 +434,43 @@ impl Mutation {
         out
     }
 
+    /// Partition key bytes without decoding cell payloads.
+    pub fn peek_partition(bytes: &[u8]) -> Result<&[u8], CassandraError> {
+        let mut r = Reader::new(bytes);
+        let version = r.u8()?;
+        if version != MUTATION_FORMAT_V1 && version != MUTATION_FORMAT_V2 {
+            return Err(CassandraError::Storage(format!(
+                "unsupported mutation format {version}"
+            )));
+        }
+        let _keyspace = r.string()?;
+        let _table = r.string()?;
+        r.bytes()
+    }
+
+    /// Read the coordinator timestamp without decoding cell payloads.
+    pub fn peek_timestamp(bytes: &[u8]) -> Result<i64, CassandraError> {
+        let mut r = Reader::new(bytes);
+        let version = r.u8()?;
+        if version != MUTATION_FORMAT_V1 && version != MUTATION_FORMAT_V2 {
+            return Err(CassandraError::Storage(format!(
+                "unsupported mutation format {version}"
+            )));
+        }
+        let _keyspace = r.string()?;
+        let _table = r.string()?;
+        let _partition = r.bytes()?;
+        let ts = r.i64()?;
+        if version == MUTATION_FORMAT_V2 {
+            let _ = r.u8()?;
+        }
+        Ok(ts)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, CassandraError> {
         let mut r = Reader::new(bytes);
         let version = r.u8()?;
-        if version != 1 {
+        if version != MUTATION_FORMAT_V1 && version != MUTATION_FORMAT_V2 {
             return Err(CassandraError::Storage(format!(
                 "unsupported mutation format {version}"
             )));
@@ -397,6 +479,12 @@ impl Mutation {
         let table = r.string()?;
         let partition = r.bytes()?.to_vec();
         let timestamp = r.i64()?;
+        let cell_overlay = if version == MUTATION_FORMAT_V2 {
+            r.u8()? == 1
+        } else {
+            // Legacy WAL records may be partial; never treat them as full-row replacement.
+            true
+        };
         let partition_tombstone = if r.u8()? == 1 {
             Some(decode_cell(&mut r)?)
         } else {
@@ -435,6 +523,7 @@ impl Mutation {
             range_tombstones,
             ops,
             timestamp,
+            cell_overlay,
         })
     }
 }
@@ -605,74 +694,100 @@ impl BloomFilter {
 #[derive(Debug)]
 pub struct SSTable {
     pub path: PathBuf,
-    data: Vec<u8>,
-    index: BTreeMap<Vec<u8>, u64>,
+    /// Keeps the mmap mapping valid.
+    _file: File,
+    mmap: Mmap,
+    index: BTreeMap<Vec<u8>, SstableIndexEntry>,
+    /// Byte offset where the partition data region ends (start of the index block).
+    data_end: usize,
     bloom: BloomFilter,
+    /// Catalog keys (`String::from_utf8_lossy(partition)`) for index entries.
+    catalog_projection_keys: HashSet<String>,
     pub created_at_ms: i64,
     pub size_bytes: u64,
 }
 
 impl SSTable {
+    /// Open an on-disk SSTable, loading only index metadata and validating CRC.
     pub fn open(path: &Path) -> Result<Self, CassandraError> {
-        let data = std::fs::read(path)
-            .map_err(|e| CassandraError::Storage(format!("read {}: {e}", path.display())))?;
-        Self::from_bytes(path.to_path_buf(), data)
+        Self::open_inner(path, true)
     }
 
-    fn from_bytes(path: PathBuf, data: Vec<u8>) -> Result<Self, CassandraError> {
-        if data.len() < 8 + 2 + 4 + 4 + 4 {
-            return Err(CassandraError::Storage("SSTable is too short".into()));
+    /// Open a freshly flushed SSTable without re-scanning for CRC (writer verified).
+    pub fn open_after_flush(path: &Path) -> Result<Self, CassandraError> {
+        Self::open_inner(path, false)
+    }
+
+    fn open_inner(path: &Path, verify_crc: bool) -> Result<Self, CassandraError> {
+        let size_bytes = std::fs::metadata(path)
+            .map_err(|e| CassandraError::Storage(format!("metadata {}: {e}", path.display())))?
+            .len();
+        let file = File::open(path)
+            .map_err(|e| CassandraError::Storage(format!("open {}: {e}", path.display())))?;
+        disable_readahead(&file);
+        set_sstable_nocache(&file);
+        let mmap = unsafe { MmapOptions::new().map(&file) }.map_err(|e| {
+            CassandraError::Storage(format!("mmap {}: {e}", path.display()))
+        })?;
+        advise_sstable_random(&mmap);
+        if verify_crc {
+            verify_sstable_crc_mmap(&mmap, path, size_bytes)?;
         }
-        if &data[..8] != MAGIC {
-            return Err(CassandraError::Storage("bad SSTable magic".into()));
-        }
-        let mut r = Reader::new(&data);
-        r.take(8)?;
-        let version = u16::from_be_bytes(r.take(2)?.try_into().unwrap());
-        if version != FORMAT_VERSION {
-            return Err(CassandraError::Storage(format!(
-                "unsupported SSTable format {version}"
-            )));
-        }
-        // Footer: index_offset (8) + bloom_offset (8) + created_at (8) + crc (4).
-        let footer_pos = data.len() - 8 - 8 - 8 - 4;
-        let expected_crc = u32::from_be_bytes(data[data.len() - 4..].try_into().unwrap());
-        let actual_crc = crc32(&data[..data.len() - 4]);
-        if expected_crc != actual_crc {
-            return Err(CassandraError::Storage(format!(
-                "SSTable checksum mismatch for {}",
-                path.display()
-            )));
-        }
-        let index_offset =
-            u64::from_be_bytes(data[footer_pos..footer_pos + 8].try_into().unwrap()) as usize;
-        let bloom_offset =
-            u64::from_be_bytes(data[footer_pos + 8..footer_pos + 16].try_into().unwrap()) as usize;
-        let created_at_ms =
-            i64::from_be_bytes(data[footer_pos + 16..footer_pos + 24].try_into().unwrap());
-        let mut r = Reader::new(&data);
-        r.pos = index_offset;
-        let count = r.u32()? as usize;
-        let mut index = BTreeMap::new();
-        for _ in 0..count {
-            let key = r.bytes()?.to_vec();
-            let offset = u64::from_be_bytes(r.take(8)?.try_into().unwrap());
-            index.insert(key, offset);
-        }
-        r.pos = bloom_offset;
-        let bloom = BloomFilter::decode(&mut r)?;
+        let (index, data_end, bloom, created_at_ms) = load_sstable_index(&mmap, path)?;
+        let catalog_projection_keys = index
+            .keys()
+            .map(|key| String::from_utf8_lossy(key).into_owned())
+            .collect();
         Ok(Self {
-            path,
-            data,
+            path: path.to_path_buf(),
+            _file: file,
+            mmap,
             index,
+            data_end,
             bloom,
+            catalog_projection_keys,
             created_at_ms,
-            size_bytes: 0,
+            size_bytes,
         })
+    }
+
+    fn partition_byte_len(&self, offset: u64) -> Result<usize, CassandraError> {
+        let next = self
+            .index
+            .values()
+            .map(|entry| entry.offset)
+            .filter(|o| *o > offset)
+            .min()
+            .unwrap_or(self.data_end as u64);
+        let len = next.saturating_sub(offset);
+        usize::try_from(len).map_err(|_| CassandraError::Storage("partition span overflow".into()))
+    }
+
+    fn partition_bytes(&self, offset: u64) -> Result<&[u8], CassandraError> {
+        let len = self.partition_byte_len(offset)?;
+        let start = usize::try_from(offset).map_err(|_| CassandraError::Storage("bad offset".into()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| CassandraError::Storage("partition span overflow".into()))?;
+        if end > self.mmap.len() {
+            return Err(CassandraError::Storage(format!(
+                "partition read past EOF for {}",
+                self.path.display()
+            )));
+        }
+        Ok(&self.mmap[start..end])
     }
 
     pub fn partition_count(&self) -> usize {
         self.index.len()
+    }
+
+    pub fn indexes_key(&self, key: &[u8]) -> bool {
+        self.bloom.might_contain(key) && self.index.contains_key(key)
+    }
+
+    fn indexes_catalog_key(&self, catalog_key: &str) -> bool {
+        self.catalog_projection_keys.contains(catalog_key)
     }
 
     pub fn contains_key(&self, key: &[u8]) -> bool {
@@ -683,31 +798,254 @@ impl SSTable {
         if !self.bloom.might_contain(key) {
             return Ok(None);
         }
-        let Some(offset) = self.index.get(key) else {
+        let Some(entry) = self.index.get(key) else {
             return Ok(None);
         };
-        let mut r = Reader::new(&self.data);
-        r.pos = *offset as usize;
+        let offset = entry.offset;
+        let bytes = self.partition_bytes(offset)?;
+        let mut r = Reader::new(bytes);
         let mut partition = Partition::default();
         decode_partition_body(&mut r, &mut partition)?;
+        release_sstable_mmap_range(&self.mmap, offset, bytes.len());
         Ok(Some(partition))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Vec<u8>, u64)> {
-        self.index.iter().map(|(k, v)| (k, *v))
+        self.index
+            .iter()
+            .map(|(k, entry)| (k, entry.offset))
+    }
+
+    /// Max cell timestamp for a catalog projection key without reading the partition body
+    /// when the on-disk index records it (format v2).
+    /// Max cell timestamp for a partition key from the index block (format v2).
+    pub fn max_write_ts_for_key(&self, key: &[u8]) -> Option<i64> {
+        let entry = self.index.get(key)?;
+        if let Some(ts) = entry.max_write_ts {
+            return Some(ts);
+        }
+        let Ok(bytes) = self.partition_bytes(entry.offset) else {
+            return None;
+        };
+        let mut r = Reader::new(bytes);
+        let mut partition = Partition::default();
+        decode_partition_body(&mut r, &mut partition).ok()?;
+        Some(partition_write_ts(&partition))
+    }
+
+    pub fn max_write_ts_for_catalog_key(&self, catalog_key: &str) -> Option<i64> {
+        let partition_key = self
+            .index
+            .keys()
+            .find(|key| String::from_utf8_lossy(key) == catalog_key)?;
+        let entry = self.index.get(partition_key)?;
+        if let Some(ts) = entry.max_write_ts {
+            return Some(ts);
+        }
+        let Ok(bytes) = self.partition_bytes(entry.offset) else {
+            return None;
+        };
+        let mut r = Reader::new(bytes);
+        let mut partition = Partition::default();
+        decode_partition_body(&mut r, &mut partition).ok()?;
+        Some(partition_write_ts(&partition))
     }
 
     pub fn partitions(&self) -> Result<Vec<(Vec<u8>, Partition)>, CassandraError> {
         let mut out = Vec::with_capacity(self.index.len());
-        for (key, offset) in &self.index {
-            let mut r = Reader::new(&self.data);
-            r.pos = *offset as usize;
+        for (key, entry) in &self.index {
+            let bytes = self.partition_bytes(entry.offset)?;
+            let mut r = Reader::new(bytes);
             let mut partition = Partition::default();
             decode_partition_body(&mut r, &mut partition)?;
             out.push((key.clone(), partition));
         }
         Ok(out)
     }
+}
+
+fn advise_sstable_random(mmap: &Mmap) {
+    #[cfg(unix)]
+    let _ = mmap.advise(memmap2::Advice::Random);
+}
+
+/// Drop decoded partition pages so sequential LIMIT scans do not retain the SSTable.
+fn release_sstable_mmap_range(mmap: &Mmap, offset: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let start = offset as usize;
+        let end = start.saturating_add(len);
+        if end > mmap.len() {
+            return;
+        }
+        // SAFETY: `madvise` operates only inside the live mmap span we own.
+        unsafe {
+            let _ = libc::madvise(
+                mmap.as_ptr().add(start) as *mut libc::c_void,
+                len,
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
+}
+
+/// Avoid OS readahead/cache pollution while verifying or reading sparse SSTable spans.
+fn disable_readahead(file: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: F_RDAHEAD is a defined macOS fcntl on an open FD we own.
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let _ = unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                0,
+                0,
+                libc::POSIX_FADV_RANDOM,
+            )
+        };
+    }
+}
+
+const SSTABLE_CRC_CHUNK: usize = 64 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SstableVerifiedMarker {
+    size_bytes: u64,
+    footer_crc: u32,
+}
+
+fn sstable_verified_marker_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("table.sst");
+    path.with_file_name(format!("{name}.verified"))
+}
+
+fn read_sstable_footer_crc(path: &Path, size_bytes: u64) -> Result<u32, CassandraError> {
+    let file = File::open(path)
+        .map_err(|e| CassandraError::Storage(format!("open {}: {e}", path.display())))?;
+    let mut tail = [0u8; 4];
+    file.read_exact_at(&mut tail, size_bytes.saturating_sub(4))
+        .map_err(|e| CassandraError::Storage(format!("read crc {}: {e}", path.display())))?;
+    Ok(u32::from_be_bytes(tail))
+}
+
+fn write_sstable_verified_marker(path: &Path, size_bytes: u64) -> Result<(), CassandraError> {
+    let footer_crc = read_sstable_footer_crc(path, size_bytes)?;
+    let marker = SstableVerifiedMarker {
+        size_bytes,
+        footer_crc,
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(|e| {
+        CassandraError::Storage(format!("serialize verified marker: {e}"))
+    })?;
+    let marker_path = sstable_verified_marker_path(path);
+    std::fs::write(&marker_path, bytes).map_err(|e| {
+        CassandraError::Storage(format!(
+            "write verified marker {}: {e}",
+            marker_path.display()
+        ))
+    })
+}
+
+fn verify_sstable_crc_mmap(
+    mmap: &[u8],
+    path: &Path,
+    size_bytes: u64,
+) -> Result<(), CassandraError> {
+    if size_bytes < 28 {
+        return Err(CassandraError::Storage("SSTable is too short".into()));
+    }
+    let len = usize::try_from(size_bytes)
+        .map_err(|_| CassandraError::Storage("SSTable size overflow".into()))?;
+    if mmap.len() < len {
+        return Err(CassandraError::Storage(format!(
+            "mmap shorter than SSTable for {}",
+            path.display()
+        )));
+    }
+    let expected_crc = u32::from_be_bytes(mmap[len - 4..len].try_into().unwrap());
+    let body = &mmap[..len - 4];
+    let mut crc = 0xFFFF_FFFFu32;
+    for chunk in body.chunks(SSTABLE_CRC_CHUNK) {
+        crc = crc32_update(crc, chunk);
+    }
+    let actual_crc = !crc;
+    if expected_crc != actual_crc {
+        return Err(CassandraError::Storage(format!(
+            "SSTable checksum mismatch for {}",
+            path.display()
+        )));
+    }
+    write_sstable_verified_marker(path, size_bytes)?;
+    Ok(())
+}
+
+/// Keep data-region reads out of the page cache (macOS RSS counts cached file pages).
+fn set_sstable_nocache(file: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: F_NOCACHE is a defined macOS fcntl on an open FD we own.
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    }
+}
+
+fn load_sstable_index(
+    mmap: &[u8],
+    path: &Path,
+) -> Result<(BTreeMap<Vec<u8>, SstableIndexEntry>, usize, BloomFilter, i64), CassandraError> {
+    let len = mmap.len();
+    if len < 8 + 2 + 4 + 4 + 4 + 28 {
+        return Err(CassandraError::Storage("SSTable is too short".into()));
+    }
+    let footer_pos = len - 8 - 8 - 8 - 4;
+    if &mmap[..8] != MAGIC {
+        return Err(CassandraError::Storage("bad SSTable magic".into()));
+    }
+    let version = u16::from_be_bytes(mmap[8..10].try_into().unwrap());
+    if version != FORMAT_VERSION && version != FORMAT_VERSION_V1 {
+        return Err(CassandraError::Storage(format!(
+            "unsupported SSTable format {version}"
+        )));
+    }
+    let footer = &mmap[footer_pos..footer_pos + 28];
+    let index_offset = u64::from_be_bytes(footer[..8].try_into().unwrap()) as usize;
+    let bloom_offset = u64::from_be_bytes(footer[8..16].try_into().unwrap()) as usize;
+    let created_at_ms = i64::from_be_bytes(footer[16..24].try_into().unwrap());
+    if index_offset > footer_pos || bloom_offset > footer_pos || bloom_offset < index_offset {
+        return Err(CassandraError::Storage(format!(
+            "SSTable has invalid index/bloom offsets for {}",
+            path.display()
+        )));
+    }
+    let index_bytes = &mmap[index_offset..bloom_offset];
+    let mut index = BTreeMap::new();
+    let mut r = Reader::new(index_bytes);
+    let count = r.u32()? as usize;
+    for _ in 0..count {
+        let key = r.bytes()?.to_vec();
+        let offset = u64::from_be_bytes(r.take(8)?.try_into().unwrap());
+        let max_write_ts = if version == FORMAT_VERSION {
+            Some(i64::from_be_bytes(r.take(8)?.try_into().unwrap()))
+        } else {
+            None
+        };
+        index.insert(key, SstableIndexEntry { offset, max_write_ts });
+    }
+    let bloom_bytes = &mmap[bloom_offset..footer_pos];
+    let mut r = Reader::new(bloom_bytes);
+    let bloom = BloomFilter::decode(&mut r)?;
+    Ok((index, index_offset, bloom, created_at_ms))
 }
 
 fn decode_partition_body(
@@ -779,9 +1117,7 @@ fn encode_partition(out: &mut Vec<u8>, key: &[u8], p: &Partition) {
     }
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    // Small table-free CRC32 (IEEE).
-    let mut crc = 0xFFFF_FFFFu32;
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for byte in data {
         crc ^= *byte as u32;
         for _ in 0..8 {
@@ -789,7 +1125,11 @@ fn crc32(data: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
         }
     }
-    !crc
+    crc
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, data)
 }
 
 /// Write an SSTable from already-merged partitions (sorted by key).
@@ -804,16 +1144,21 @@ pub fn write_sstable(
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
-    let mut index = Vec::with_capacity(partitions.len());
+    let mut index: Vec<(Vec<u8>, u64, i64)> = Vec::with_capacity(partitions.len());
     for (key, partition) in partitions {
-        index.push((key.clone(), out.len() as u64));
+        index.push((
+            key.clone(),
+            out.len() as u64,
+            partition_write_ts(partition),
+        ));
         encode_partition(&mut out, key, partition);
     }
     let index_offset = out.len() as u64;
     out.extend_from_slice(&(index.len() as u32).to_be_bytes());
-    for (key, offset) in &index {
+    for (key, offset, max_ts) in &index {
         put_bytes(&mut out, key);
         out.extend_from_slice(&offset.to_be_bytes());
+        out.extend_from_slice(&max_ts.to_be_bytes());
     }
     let bloom_offset = out.len() as u64;
     bloom.encode(&mut out);
@@ -862,6 +1207,7 @@ impl Memtable {
                 p.merge_cell(op.key.clone(), op.cell.clone());
             }
         }
+        p.merge_sstable_required = p.merge_sstable_required || mutation.cell_overlay;
         self.bytes += mutation.encode().len();
     }
 
@@ -869,6 +1215,17 @@ impl Memtable {
         self.bytes = 0;
         std::mem::take(&mut self.partitions)
     }
+}
+
+fn partition_write_ts(partition: &Partition) -> i64 {
+    partition
+        .cells
+        .values()
+        .map(|cell| cell.ts)
+        .chain(partition.static_cells.values().map(|cell| cell.ts))
+        .chain(partition.partition_tombstone.iter().map(|cell| cell.ts))
+        .max()
+        .unwrap_or(i64::MIN)
 }
 
 // ---------------------------------------------------------------------------
@@ -956,6 +1313,56 @@ impl TableStore {
 
     pub fn memtable_bytes(&self) -> usize {
         self.memtable.read().expect("memtable").bytes
+    }
+
+    /// Whether any on-disk SSTable index already owns this partition key.
+    pub fn has_sstable_key(&self, key: &[u8]) -> bool {
+        let sstables = self.sstables.read().expect("sstables");
+        sstables.iter().any(|sstable| sstable.indexes_key(key))
+    }
+
+    /// Whether any SSTable index owns a partition whose catalog projection key
+    /// matches (`put_committed` stores `String::from_utf8_lossy(partition)`).
+    pub fn has_sstable_catalog_key(&self, catalog_key: &str) -> bool {
+        let sstables = self.sstables.read().expect("sstables");
+        for sstable in sstables.iter() {
+            if sstable.indexes_catalog_key(catalog_key) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Max write timestamp among on-disk SSTable layers for a catalog projection key.
+    pub fn sstable_partition_write_ts_for_catalog_key(&self, catalog_key: &str) -> Option<i64> {
+        let sstables = self.sstables.read().expect("sstables");
+        let mut best: Option<i64> = None;
+        for sstable in sstables.iter() {
+            if !sstable.indexes_catalog_key(catalog_key) {
+                continue;
+            }
+            let Some(ts) = sstable.max_write_ts_for_catalog_key(catalog_key) else {
+                continue;
+            };
+            best = Some(best.map(|b| b.max(ts)).unwrap_or(ts));
+        }
+        best
+    }
+
+    /// Max on-disk write timestamp for a partition key across SSTable layers.
+    pub fn sstable_max_write_ts_for_key(&self, key: &[u8]) -> Option<i64> {
+        let sstables = self.sstables.read().expect("sstables");
+        let mut best: Option<i64> = None;
+        for sstable in sstables.iter() {
+            if !sstable.indexes_key(key) {
+                continue;
+            }
+            let Some(ts) = sstable.max_write_ts_for_key(key) else {
+                continue;
+            };
+            best = Some(best.map(|b| b.max(ts)).unwrap_or(ts));
+        }
+        best
     }
 
     /// Apply a mutation locally (memtable), returning the WAL payload size.
@@ -1061,6 +1468,17 @@ impl TableStore {
         }
     }
 
+    /// Apply one committed catalog mutation into the live memtable (post-restart writes).
+    pub fn apply_committed_mutation(&self, mutation: &Mutation) {
+        if !mutation.keyspace.eq_ignore_ascii_case(&self.keyspace)
+            || !mutation.table.eq_ignore_ascii_case(&self.table)
+        {
+            return;
+        }
+        let mut mt = self.memtable.write().expect("memtable");
+        mt.apply(mutation);
+    }
+
     /// Flush the memtable when it crossed the configured threshold.
     pub fn maybe_flush(&self) -> Result<Option<PathBuf>, CassandraError> {
         if self.needs_flush() {
@@ -1089,7 +1507,8 @@ impl TableStore {
             .dir
             .join(format!("{}-{seq:08}-{now}.sst", self.id));
         let size = write_sstable(&path, &partitions, self.config.bloom_fp_chance, now)?;
-        let mut sstable = SSTable::open(&path)?;
+        write_sstable_verified_marker(&path, size)?;
+        let mut sstable = SSTable::open_after_flush(&path)?;
         sstable.size_bytes = size;
         self.sstables
             .write()
@@ -1127,14 +1546,16 @@ impl TableStore {
         let path = self
             .dir
             .join(format!("{}-{seq:08}-{now}.sst", self.id));
-        write_sstable(&path, &partitions, self.config.bloom_fp_chance, now)?;
+        let size = write_sstable(&path, &partitions, self.config.bloom_fp_chance, now)?;
+        write_sstable_verified_marker(&path, size)?;
         // Swap atomically only after the new file is durable.
         let mut guard = self.sstables.write().expect("sstables");
         let old: Vec<PathBuf> = guard.iter().map(|s| s.path.clone()).collect();
-        *guard = vec![Arc::new(SSTable::open(&path)?)];
+        *guard = vec![Arc::new(SSTable::open_after_flush(&path)?)];
         drop(guard);
-        for path in old {
-            let _ = std::fs::remove_file(path);
+        for old_path in old {
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::remove_file(sstable_verified_marker_path(&old_path));
         }
         {
             let mut stats = self.stats.write().expect("stats");
@@ -1144,27 +1565,34 @@ impl TableStore {
         Ok(Some(path))
     }
 
-    /// Read and merge one partition from every source.
-    pub fn read_partition(
-        &self,
-        key: &[u8],
-        now: i64,
-        include_tombstones: bool,
-    ) -> Result<Option<Partition>, CassandraError> {
+    /// Merge memtable and on-disk SSTable layers for one partition key (no TTL filter).
+    pub fn read_partition_merged(&self, key: &[u8]) -> Result<Option<Partition>, CassandraError> {
         let mut found = false;
         let mut merged = Partition::default();
+        let mut skip_sstable_merge = false;
         {
             let mt = self.memtable.read().expect("memtable");
             if let Some(p) = mt.partitions.get(key) {
                 merged.merge(p);
                 found = true;
+                if !p.merge_sstable_required {
+                    let mt_ts = partition_write_ts(p);
+                    skip_sstable_merge = self
+                        .sstable_max_write_ts_for_key(key)
+                        .map_or(true, |st_ts| mt_ts >= st_ts);
+                }
             }
         }
-        let sstables = self.sstables.read().expect("sstables").clone();
-        for sstable in &sstables {
-            if let Some(p) = sstable.get(key)? {
-                merged.merge(&p);
-                found = true;
+        // Cell-level `UPDATE` overlays must still merge flushed cells from SSTables.
+        let need_sstable =
+            self.sstable_max_write_ts_for_key(key).is_some() && !skip_sstable_merge;
+        if need_sstable {
+            let sstables = self.sstables.read().expect("sstables").clone();
+            for sstable in &sstables {
+                if let Some(p) = sstable.get(key)? {
+                    merged.merge(&p);
+                    found = true;
+                }
             }
         }
         if !found {
@@ -1174,6 +1602,19 @@ impl TableStore {
             let mut stats = self.stats.write().expect("stats");
             stats.read_count += 1;
         }
+        Ok(Some(merged))
+    }
+
+    /// Read and merge one partition from every source.
+    pub fn read_partition(
+        &self,
+        key: &[u8],
+        now: i64,
+        include_tombstones: bool,
+    ) -> Result<Option<Partition>, CassandraError> {
+        let Some(merged) = self.read_partition_merged(key)? else {
+            return Ok(None);
+        };
         let visible = merged.visible(now, include_tombstones);
         if visible.cells.is_empty()
             && visible.static_cells.is_empty()
@@ -1183,6 +1624,95 @@ impl TableStore {
             return Ok(None);
         }
         Ok(Some(visible))
+    }
+
+    /// Next `limit` partition keys strictly after `after`, without collecting the
+    /// full key set (`031` INV-006).
+    pub fn partition_keys_after(&self, after: Option<&[u8]>, limit: usize) -> Vec<Vec<u8>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut keys = BTreeSet::new();
+        {
+            let mt = self.memtable.read().expect("memtable");
+            for key in mt.partitions.keys() {
+                if after.is_some_and(|cursor| key.as_slice() <= cursor) {
+                    continue;
+                }
+                keys.insert(key.clone());
+                if keys.len() > limit {
+                    keys.pop_last();
+                }
+            }
+        }
+        let sstables = self.sstables.read().expect("sstables").clone();
+        for sstable in &sstables {
+            for (key, _) in sstable.iter() {
+                if after.is_some_and(|cursor| key.as_slice() <= cursor) {
+                    continue;
+                }
+                if keys.contains(key) {
+                    continue;
+                }
+                keys.insert(key.clone());
+                if keys.len() > limit {
+                    keys.pop_last();
+                }
+            }
+        }
+        keys.into_iter().collect()
+    }
+
+    /// Previous `limit` partition keys strictly before `before`, returned in
+    /// descending order, without collecting the full key set (`031` INV-006).
+    pub fn partition_keys_before(&self, before: Option<&[u8]>, limit: usize) -> Vec<Vec<u8>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut keys = BTreeSet::new();
+        let consider = |keys: &mut BTreeSet<Vec<u8>>, key: &Vec<u8>| {
+            if before.is_some_and(|cursor| key.as_slice() >= cursor) {
+                return;
+            }
+            if keys.contains(key) {
+                return;
+            }
+            keys.insert(key.clone());
+            if keys.len() > limit {
+                keys.pop_first();
+            }
+        };
+        {
+            let mt = self.memtable.read().expect("memtable");
+            for key in mt.partitions.keys() {
+                consider(&mut keys, key);
+            }
+        }
+        let sstables = self.sstables.read().expect("sstables").clone();
+        for sstable in &sstables {
+            for (key, _) in sstable.iter() {
+                consider(&mut keys, key);
+            }
+        }
+        keys.into_iter().rev().collect()
+    }
+
+    /// Sorted partition keys across memtable and SSTable indices without loading bodies.
+    pub fn partition_keys_in_order(&self) -> Vec<Vec<u8>> {
+        let mut keys = BTreeSet::new();
+        {
+            let mt = self.memtable.read().expect("memtable");
+            for k in mt.partitions.keys() {
+                keys.insert(k.clone());
+            }
+        }
+        let sstables = self.sstables.read().expect("sstables").clone();
+        for sstable in &sstables {
+            for (key, _) in sstable.iter() {
+                keys.insert(key.clone());
+            }
+        }
+        keys.into_iter().collect()
     }
 
     /// All partitions in key order, merged across sources.
@@ -1408,6 +1938,7 @@ mod tests {
 
     fn mutation(key: &[u8], column: &str, value: &[u8], ts: i64) -> Mutation {
         let mut m = Mutation::new("ks", "t", key.to_vec(), ts);
+        m.cell_overlay = true;
         m.push(
             CellKey {
                 clustering: vec![],
@@ -1502,6 +2033,111 @@ mod tests {
     }
 
     #[test]
+    fn wal_replayed_full_row_skips_sstable_layer_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let s = TableStore::open(dir.path(), "ks", "t", id, StoreConfig::default(), temp_wal(dir.path()))
+            .block()
+            .unwrap();
+        let mut insert = Mutation::new("ks", "t", b"k0".to_vec(), 10);
+        insert.push(
+            CellKey {
+                clustering: vec![],
+                column: "a".into(),
+                path: vec![],
+            },
+            Cell::value(b"flushed".to_vec(), 10, None),
+            false,
+        );
+        s.apply_local(&insert);
+        s.flush().unwrap();
+        assert_eq!(s.memtable_bytes(), 0);
+        drop(s);
+        let s2 = TableStore::open(dir.path(), "ks", "t", id, StoreConfig::default(), temp_wal(dir.path()))
+            .block()
+            .unwrap();
+        s2.replay(std::slice::from_ref(&insert));
+        let reads_before = s2.stats().read_count;
+        let p = s2.read_partition(b"k0", now_ms(), false).unwrap().unwrap();
+        let reads_after = s2.stats().read_count;
+        assert_eq!(reads_after.saturating_sub(reads_before), 1);
+        assert_eq!(
+            p.cells
+                .get(&CellKey {
+                    clustering: vec![],
+                    column: "a".into(),
+                    path: vec![],
+                })
+                .and_then(|c| c.value.as_deref()),
+            Some(b"flushed".as_slice())
+        );
+    }
+
+    #[test]
+    fn partial_insert_after_flush_merges_flushed_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let mut full = Mutation::new("ks", "t", b"k".to_vec(), 10);
+        full.push(
+            CellKey {
+                clustering: vec![],
+                column: "a".into(),
+                path: vec![],
+            },
+            Cell::value(b"a-old".to_vec(), 10, None),
+            false,
+        );
+        full.push(
+            CellKey {
+                clustering: vec![],
+                column: "b".into(),
+                path: vec![],
+            },
+            Cell::value(b"b-keep".to_vec(), 10, None),
+            false,
+        );
+        s.apply_local(&full);
+        s.flush().unwrap();
+        s.apply_local(&mutation(b"k", "a", b"a-new", 20));
+        let p = s.read_partition(b"k", now_ms(), false).unwrap().unwrap();
+        let key_a = CellKey {
+            clustering: vec![],
+            column: "a".into(),
+            path: vec![],
+        };
+        let key_b = CellKey {
+            clustering: vec![],
+            column: "b".into(),
+            path: vec![],
+        };
+        assert_eq!(p.cells[&key_a].value.as_deref(), Some(b"a-new".as_slice()));
+        assert_eq!(p.cells[&key_b].value.as_deref(), Some(b"b-keep".as_slice()));
+    }
+
+    #[test]
+    fn partial_memtable_update_merges_flushed_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.apply_local(&mutation(b"k", "a", b"a-old", 10));
+        s.apply_local(&mutation(b"k", "b", b"b-keep", 10));
+        s.flush().unwrap();
+        s.apply_local(&mutation(b"k", "a", b"a-new", 20));
+        let p = s.read_partition(b"k", now_ms(), false).unwrap().unwrap();
+        let key_a = CellKey {
+            clustering: vec![],
+            column: "a".into(),
+            path: vec![],
+        };
+        let key_b = CellKey {
+            clustering: vec![],
+            column: "b".into(),
+            path: vec![],
+        };
+        assert_eq!(p.cells[&key_a].value.as_deref(), Some(b"a-new".as_slice()));
+        assert_eq!(p.cells[&key_b].value.as_deref(), Some(b"b-keep".as_slice()));
+    }
+
+    #[test]
     fn flush_and_reopen_survives() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
@@ -1565,6 +2201,38 @@ mod tests {
     }
 
     #[test]
+    fn sstable_v2_index_records_partition_max_write_ts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexed.sst");
+        let mut partition = Partition::default();
+        let key = CellKey {
+            clustering: vec![],
+            column: "v".into(),
+            path: vec![],
+        };
+        partition.cells.insert(
+            key,
+            Cell::value(b"payload".to_vec(), 99, None),
+        );
+        write_sstable(
+            &path,
+            &[(b"partition-key".to_vec(), partition.clone())],
+            0.01,
+            now_ms(),
+        )
+        .unwrap();
+        let sstable = SSTable::open(&path).unwrap();
+        let catalog_key = "partition-key";
+        assert_eq!(
+            sstable.max_write_ts_for_catalog_key(catalog_key),
+            Some(99),
+            "format v2 recovery must resolve ts from index metadata alone"
+        );
+        let body_ts = partition_write_ts(&sstable.get(b"partition-key").unwrap().unwrap());
+        assert_eq!(body_ts, 99);
+    }
+
+    #[test]
     fn checksum_rejects_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.sst");
@@ -1575,6 +2243,25 @@ mod tests {
             now_ms(),
         )
         .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(SSTable::open(&path).is_err());
+    }
+
+    #[test]
+    fn verified_marker_does_not_skip_body_crc_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.sst");
+        let size = write_sstable(
+            &path,
+            &[(b"k".to_vec(), Partition::default())],
+            0.01,
+            now_ms(),
+        )
+        .unwrap();
+        write_sstable_verified_marker(&path, size).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0xFF;

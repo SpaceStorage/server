@@ -81,6 +81,153 @@ impl Default for NodeStateMachine {
     }
 }
 
+/// Seed a cluster principal record matching a conformance-minted session so
+/// fail-closed session validation resolves a live, enabled principal (`031` FR-013).
+pub async fn seed_session_principal(
+    node: &crate::Node,
+    principal_id: uuid::Uuid,
+    login: &str,
+    generation: u64,
+) {
+    use spacestorage_authz::PrincipalRecord;
+    use spacestorage_controlplane::ClusterOp;
+    let cp = node
+        .controlplane
+        .read()
+        .await
+        .clone()
+        .expect("controlplane for principal seed");
+    let record = PrincipalRecord {
+        id: principal_id,
+        login: spacestorage_authz::LoginName::parse(login).expect("valid login"),
+        scram: spacestorage_authz::principal::ScramVerifier {
+            salt: vec![1, 2, 3],
+            iterations: spacestorage_authz::SCRAM_ITERATIONS_DEFAULT,
+            stored_key: vec![0; 32],
+            server_key: vec![0; 32],
+        },
+        basic: None,
+        digest_ha1: Default::default(),
+        credential_generation: generation,
+        enabled: true,
+        bootstrap: false,
+        namespace_binding: None,
+        cluster_admin: false,
+    };
+    let index = cp
+        .append_cluster(ClusterOp::UpsertPrincipal { record })
+        .await
+        .expect("UpsertPrincipal");
+    cp.wait_cluster_applied_at_least(index)
+        .await
+        .expect("principal applied");
+    let snapshot = cp.cluster_snapshot();
+    sync_from_cluster(node, &snapshot).expect("sync principal");
+}
+
+/// Refuse plaintext internode/replication when `production_profile` is armed (`031` FR-020).
+///
+/// Checks **every** `internode` and `replication` entrypoint, and rejects any
+/// transport that is not `tls` (including `Undeclared`), so a second plaintext
+/// listener or an omitted transport cannot bypass the fence.
+pub fn validate_transport_security(cfg: &spacestorage_config::model::NodeConfig) -> Result<(), String> {
+    use spacestorage_config::model::Transport;
+    if !crate::production_profile(cfg) {
+        return Ok(());
+    }
+    if cfg.cluster.allow_plaintext_internode_lab_override {
+        return Ok(());
+    }
+    for handler in ["internode", "replication"] {
+        for ep in cfg.entrypoints.iter().filter(|ep| ep.handler == handler) {
+            if ep.transport != Transport::Tls {
+                return Err(format!(
+                    "plaintext_internode_refused:{}:{}",
+                    handler, ep.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dial address for a fabric entrypoint (`tls://` when the listener uses TLS).
+pub fn fabric_dial_addr(ep: &spacestorage_config::model::EntrypointDecl) -> String {
+    use spacestorage_config::model::Transport;
+    let base = format!("{}:{}", ep.address, ep.port);
+    if ep.transport == Transport::Tls {
+        format!("tls://{base}")
+    } else {
+        base
+    }
+}
+
+/// Install reconciled durable rows into the catalog projection after boot
+/// hydration. The version log is authoritative when present; content export
+/// covers WAL-only rows that never reached the log.
+async fn project_durable_content_into_catalog(
+    node: &crate::Node,
+    engine: &std::sync::Arc<spacestorage_storage::StorageEngine>,
+) -> Result<(), String> {
+    use spacestorage_types::StorageModeChoice;
+    let content = engine.content.read().await;
+    let containers: Vec<_> = {
+        let cat = node.catalog.read().map_err(|e| e.to_string())?;
+        cat.list()
+            .filter(|c| !matches!(c.mode, StorageModeChoice::Memory))
+            .map(|c| c.id)
+            .collect()
+    };
+    let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
+    let container_count = containers.len();
+    let mut projected_keys = 0usize;
+    for container_id in containers {
+        let mut seen = std::collections::HashSet::new();
+        for version in engine.inventory_for_container(container_id) {
+            if version.tombstone {
+                continue;
+            }
+            if !seen.insert(version.key.clone()) {
+                continue;
+            }
+            if let Err(error) = cat.project_hydrated_row(
+                container_id,
+                &version.key,
+                &version.value,
+            ) {
+                warn!(
+                    container_id = %container_id,
+                    %error,
+                    "version-log row could not be projected into catalog"
+                );
+                continue;
+            }
+            projected_keys += 1;
+        }
+        for (key, value) in content.export_durable(container_id) {
+            if !seen.contains(&key) {
+                if let Err(error) = cat.project_hydrated_row(container_id, &key, &value) {
+                    warn!(
+                        container_id = %container_id,
+                        %error,
+                        "WAL row could not be projected into catalog"
+                    );
+                    continue;
+                }
+                projected_keys += 1;
+            }
+        }
+    }
+    if projected_keys > 0 {
+        info!(
+            containers = container_count,
+            projected_keys,
+            "catalog row projection after storage restore"
+        );
+    }
+    Ok(())
+}
+
 fn storage_mode_from_choice(
     mode: spacestorage_types::StorageModeChoice,
 ) -> spacestorage_storage::StorageMode {
@@ -161,6 +308,11 @@ pub fn sync_from_cluster(
             );
         }
     }
+    // Release the catalog write guard before taking the tenancy registry lock.
+    // `reconcile_tenancy_usage_from_catalog` and the admin UI lock the registry
+    // first and then read the catalog, so holding catalog -> registry here is an
+    // ABBA deadlock that hangs startup recovery (and leaves the node unready).
+    drop(cat);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let engine_slot = node.cassandra.clone();
         let records = records.clone();
@@ -172,7 +324,114 @@ pub fn sync_from_cluster(
             }
         });
     }
+    sync_identity_from_cluster(node, state);
     Ok(())
+}
+
+/// Project cluster principals, access keys, namespace bindings, session
+/// revocations, and MongoDB bindings. Called on full catalog sync and whenever
+/// the applied cluster index advances so a disabled principal cannot keep
+/// authenticating from a stale local store (`031` FR-009).
+pub fn sync_identity_from_cluster(
+    node: &Node,
+    state: &spacestorage_controlplane::ClusterState,
+) {
+    let _projection = node
+        .identity_projection
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let installed = node
+        .identity_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if state.projection_generation < installed {
+        // A newer disable (or key rotation) is already projected. Installing
+        // this older snapshot would re-enable the credential on the next request.
+        return;
+    }
+    node.principals.replace_all(state.principals.values().cloned());
+    node.access_keys
+        .replace_all(state.access_keys.values().cloned());
+    node.identity_generation.store(
+        state.projection_generation,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    node.tenancy
+        .registry
+        .lock()
+        .replace_applied(state.tenancy_namespaces.values().cloned());
+    if let Ok(mut sessions) = node.sessions.write() {
+        for hash in state.session_revocations.keys() {
+            sessions.revoke_hash(hash);
+        }
+    }
+    sync_mongodb_principal_bindings(node);
+}
+
+/// Refresh projected identity from the live cluster snapshot. Awaits the
+/// control-plane lock; a busy writer must not skip the refresh.
+pub async fn refresh_projected_identity(node: &Node) {
+    if !crate::production_profile(&node.config.load()) {
+        return;
+    }
+    if let Some(cp) = node.controlplane.read().await.as_ref() {
+        let snapshot = cp.cluster_snapshot();
+        sync_identity_from_cluster(node, &snapshot);
+    }
+}
+
+/// Keep every node's projected identity aligned with the applied cluster log
+/// so an already-open connection sees disable on the next request.
+pub fn spawn_identity_projection(node: Arc<Node>) {
+    let cancel = node.cancel.clone();
+    let weak = Arc::downgrade(&node);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            let Some(node) = weak.upgrade() else {
+                break;
+            };
+            if !crate::production_profile(&node.config.load()) {
+                continue;
+            }
+            let cp = node.controlplane.read().await.clone();
+            let Some(cp) = cp else {
+                continue;
+            };
+            // Identity maps are small. Re-project on a short tick so an open
+            // connection observes disable without waiting for reconnect.
+            let snapshot = cp.cluster_snapshot();
+            sync_identity_from_cluster(node.as_ref(), &snapshot);
+        }
+    });
+}
+
+fn sync_mongodb_principal_bindings(node: &crate::Node) {
+    use std::collections::HashMap;
+    // Lock order: tenancy registry before the projected bindings map.
+    let registry = node.tenancy.registry.lock();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for record in node.principals.list() {
+        if !record.enabled {
+            continue;
+        }
+        let Some(ns_id) = record.namespace_binding else {
+            continue;
+        };
+        let Some(ns) = registry.get_by_id(ns_id) else {
+            continue;
+        };
+        map.insert(
+            record.login.as_str().to_string(),
+            vec![ns.name.clone()],
+        );
+    }
+    drop(registry);
+    if let Ok(mut guard) = node.mongodb_projected_bindings.write() {
+        *guard = map;
+    }
 }
 
 /// Open drive WALs, restore catalog + content, retain engine on the node (013 US2 / T061).
@@ -291,7 +550,6 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
     // `030` T043: project committed container definitions into the local catalog.
     // `definitions.jsonl` is only a fast-start cache and has no authority here.
     if !committed_records.is_empty() {
-        let content = engine.content.read().await;
         let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
         for record in &committed_records {
             if let Err(error) = cat.restore_committed(record) {
@@ -302,23 +560,6 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
                 );
                 continue;
             }
-            if matches!(
-                record.mode(),
-                spacestorage_types::StorageModeChoice::Memory
-            ) {
-                continue;
-            }
-            let exported = content.export_durable(record.container_id);
-            let mut rows = std::collections::HashMap::new();
-            for (k, v) in exported {
-                let key = String::from_utf8_lossy(&k).into_owned();
-                rows.insert(key, v);
-            }
-            let _ = cat.replace_rows(
-                record.container_id,
-                rows,
-                spacestorage_types::RowMaterialization::Hydration,
-            );
         }
     }
 
@@ -336,32 +577,15 @@ pub async fn restore_storage(node: &Node) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
         engine.hydrate_content_from_version_log().await;
-        // Version-log rows are the commit-path authority. Re-project them onto
-        // the catalog after hydration so a crash between the WAL fsync and the
-        // version-log fsync cannot leave catalog rows ahead of the log.
-        if !committed_records.is_empty() {
-            let content = engine.content.read().await;
-            let mut cat = node.catalog.write().map_err(|e| e.to_string())?;
-            for record in &committed_records {
-                if matches!(
-                    record.mode(),
-                    spacestorage_types::StorageModeChoice::Memory
-                ) {
-                    continue;
-                }
-                let exported = content.export_durable(record.container_id);
-                let mut rows = std::collections::HashMap::new();
-                for (k, v) in exported {
-                    let key = String::from_utf8_lossy(&k).into_owned();
-                    rows.insert(key, v);
-                }
-                let _ = cat.replace_rows(
-                    record.container_id,
-                    rows,
-                    spacestorage_types::RowMaterialization::Hydration,
-                );
-            }
-        }
+    }
+    // Version-log rows are the commit-path authority when present. Project
+    // reconciled durable content into every non-memory catalog container after
+    // WAL replay and optional hydration so local SQL reads match storage
+    // (`030` T117).
+    project_durable_content_into_catalog(node, &engine)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(dir) = clock_dir.as_ref() {
         floor_domain_clock(node, &engine, dir, &cfg).await?;
     }
 
@@ -613,7 +837,7 @@ fn internode_local_addr(cfg: &spacestorage_config::NodeConfig) -> Result<String,
         .iter()
         .find(|ep| ep.handler == "internode")
         .ok_or_else(|| "controlplane: entrypoint handler internode is required".to_string())?;
-    Ok(format!("{}:{}", ep.address, ep.port))
+    Ok(fabric_dial_addr(ep))
 }
 
 /// 006: mount `RaftClusterStore` when membership/internodes is live (T061 / T070).
@@ -655,6 +879,7 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
         .map(|v| v.cluster_name.clone())
         .unwrap_or_else(|| cfg.cluster.name.clone().unwrap_or_else(|| "cluster".into()));
     let is_member = svc.is_admitted();
+    let fresh_bootstrap = !raft_cluster.exists() && cfg.cluster.bootstrap && is_member;
 
     // T070: discover/open raft dirs before ready.
     let _plan = spacestorage_controlplane::restore::RestorePlan::discover(&data_dir)
@@ -753,11 +978,14 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
     // instead of bypassing it. Gated on the feature so a build without
     // ClickHouse is unchanged.
     #[cfg(feature = "clickhouse")]
-    bootstrap_clickhouse_tenant(&cp, is_cluster_leader).await?;
+    if !crate::production_profile(&cfg) {
+        bootstrap_clickhouse_tenant(&cp, is_cluster_leader).await?;
+    }
     node.tenancy
         .registry
         .lock()
         .replace_applied(cp.tenancy_namespaces());
+    seed_lab_tenant_principals(node.as_ref(), &cfg);
     *node.tenancy.roles.lock() = cp.cluster_snapshot().tenancy_roles.clone();
     reconcile_tenancy_usage_from_catalog(node.as_ref());
     wire_quota_delta_fanout(Arc::clone(&node));
@@ -790,7 +1018,7 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
             .entrypoints
             .iter()
             .find(|e| e.handler == "replication")
-            .map(|e| format!("{}:{}", e.address, e.port))
+            .map(fabric_dial_addr)
             .unwrap_or_default();
         let domain = cfg.cluster.quorum_domain.clone();
         if let Some(member) = cp.apply.lock().cluster.members.get_mut(&node_id) {
@@ -809,6 +1037,24 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
             }
         }
     }
+    // `031` INV-003: the bootstrap member record must be committed to the
+    // cluster log, not only seeded into this node's local snapshot. Without a
+    // log op, followers replaying the log see the bootstrap pin as a missing
+    // member and cannot admit it when a read/write denominator includes it.
+    // Fresh bootstrap is the singleton leader, so the append commits at once.
+    if fresh_bootstrap {
+        let record = cp
+            .apply
+            .lock()
+            .cluster
+            .members
+            .get(&node_id)
+            .cloned()
+            .ok_or_else(|| "controlplane: bootstrap member record missing".to_string())?;
+        cp.append_cluster_forward(spacestorage_controlplane::ClusterOp::AdmitMember { record })
+            .await
+            .map_err(|e| format!("controlplane: commit bootstrap member: {e}"))?;
+    }
     // Roster from control plane → membership view.
     if is_member {
         let roster = cp.membership_roster();
@@ -821,7 +1067,6 @@ pub async fn start_controlplane(node: Arc<Node>) -> Result<(), String> {
         *cp.is_member.lock() = false;
     }
     *node.controlplane.write().await = Some(Arc::new(cp));
-    crate::replica_plan::spawn_supervisor(Arc::clone(&node));
     info!("controlplane: RaftClusterStore selected");
     Ok(())
 }
@@ -927,13 +1172,13 @@ pub async fn drive_first_join(
         .entrypoints
         .iter()
         .find(|e| e.handler == "internode")
-        .map(|e| format!("{}:{}", e.address, e.port))
+        .map(fabric_dial_addr)
         .unwrap_or_else(|| "127.0.0.1:0".into());
     let replication_address = cfg
         .entrypoints
         .iter()
         .find(|e| e.handler == "replication")
-        .map(|e| format!("{}:{}", e.address, e.port))
+        .map(fabric_dial_addr)
         .unwrap_or_default();
     let mut join_labels = cfg.labels.clone();
     if !replication_address.is_empty() {
@@ -1106,6 +1351,52 @@ pub async fn watch_os_signals(node: Arc<Node>) {
             handle_signal(&node);
         }
     }
+}
+
+/// Install lab `demo` tenant credentials into the shared `014` store when
+/// `production_profile` is off (`031` FR-009). Parent `028`/`029`/`030` suites
+/// keep the lab matrix (`CC-007`); production fail-closed paths skip this.
+pub fn seed_lab_tenant_principals(node: &crate::Node, cfg: &spacestorage_config::model::NodeConfig) {
+    if crate::production_profile(cfg) {
+        return;
+    }
+    let Some(ns_name) = cfg.cluster.starter_namespace.as_deref() else {
+        return;
+    };
+    let registry = node.tenancy.registry.lock();
+    let Some(ns) = registry.get_by_name(ns_name) else {
+        return;
+    };
+    let ns_id = ns.id;
+    drop(registry);
+    if node.principals.get("demo").is_some() {
+        return;
+    }
+    let id = uuid::Uuid::new_v4();
+    let login = match spacestorage_authz::LoginName::parse("demo") {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    let realm = cfg.protocols.webdav.realm.as_str();
+    let mut record = spacestorage_authz::PrincipalRecord {
+        id,
+        login,
+        scram: spacestorage_authz::principal::ScramVerifier {
+            salt: id.as_bytes().to_vec(),
+            iterations: spacestorage_authz::SCRAM_ITERATIONS_DEFAULT,
+            stored_key: vec![0; 32],
+            server_key: vec![0; 32],
+        },
+        basic: None,
+        digest_ha1: Default::default(),
+        credential_generation: 1,
+        enabled: true,
+        bootstrap: true,
+        namespace_binding: Some(ns_id),
+        cluster_admin: false,
+    };
+    record.set_password("demo", &[realm], id.as_bytes().to_vec(), 4096);
+    node.principals.insert(record);
 }
 
 /// `025` T252: create-if-absent the namespace-scoped role the ClickHouse

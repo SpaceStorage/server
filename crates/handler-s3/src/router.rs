@@ -68,7 +68,13 @@ pub fn route_http(
         "GET" if bucket.is_some() && key.is_none() && query.contains_key("uploads") => {
             Ok(RoutedOp {
                 verb: "LISTMULTIPARTUPLOADS".into(),
-                args: vec![bucket.unwrap()],
+                args: vec![
+                    bucket.unwrap(),
+                    query.get("prefix").cloned().unwrap_or_default(),
+                    query.get("max-uploads").cloned().unwrap_or_default(),
+                    query.get("key-marker").cloned().unwrap_or_default(),
+                    query.get("upload-id-marker").cloned().unwrap_or_default(),
+                ],
             })
         }
         "GET" if query.contains_key("uploadId") && key.is_some() => Ok(RoutedOp {

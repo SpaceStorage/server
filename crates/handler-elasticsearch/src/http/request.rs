@@ -15,8 +15,9 @@ use crate::http::errors::HttpError;
 
 /// The default header-section ceiling (`contracts/http-surface-increment1.md` §1).
 pub const DEFAULT_HEADER_LIMIT: usize = 16 * 1024;
-/// The default request-body ceiling (`opensearch.http.max_content_length`).
-pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// The default request-body ceiling. Must stay at least the `015` `max_value`
+/// floor (16 MiB) so a legitimate document is not refused by the listener.
+pub const DEFAULT_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Framing limits for one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

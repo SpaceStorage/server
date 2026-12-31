@@ -1,14 +1,19 @@
 //! Async PostgreSQL `Handler::serve` (Constitution II) — simple + extended.
 
 use crate::NamespaceControl;
-use crate::auth::{ScramExchange, UserStore, begin_scram, finish_scram, refuse_database_open};
+use crate::auth::{
+    ScramExchange, UserStore, begin_scram, finish_scram, refuse_database_open_with_admin,
+};
 use crate::cancel_registry;
 use crate::sql::{
     ExecResult, NamespaceCommand, SharedCatalog, SqlSessionSettings, drop_session_portals,
     execute_sql, execute_sql_vector_async, parse_namespace_command,
 };
+use std::time::Duration;
+
 use crate::wire::{
-    FEATURE_NOT_SUPPORTED, FrontendMessage, try_read_message, try_read_startup, write_auth_ok,
+    FEATURE_NOT_SUPPORTED, FrontendMessage, PG_PROTOCOL_LIMIT_MSG, try_read_message_limited,
+    try_read_startup_limited, write_auth_ok,
     write_auth_sasl, write_auth_sasl_continue, write_auth_sasl_final, write_backend_key_data,
     write_bind_complete, write_command_complete, write_data_row, write_error, write_no_data,
     write_parameter_status, write_parse_complete, write_ready, write_row_description, write_ssl_no,
@@ -24,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 struct PgSession {
     namespace: String,
     login: String,
+    principal_id: Option<uuid::Uuid>,
+    credential_generation: Option<u64>,
     statements: HashMap<String, String>,
     portals: HashMap<String, String>,
     /// Stable session id for txn/portal registry (BackendKeyData.pid based).
@@ -36,6 +43,8 @@ struct PgSession {
     connection_quota: Option<spacestorage_tenancy::ConnectionQuotaHold>,
     /// `030` T061: session-local `SET LOCAL spacestorage.*` settings.
     settings: SqlSessionSettings,
+    /// Explicit authenticated cluster-admin grant (`031` FR-017).
+    admin_granted: bool,
 }
 
 impl Default for PgSession {
@@ -45,6 +54,8 @@ impl Default for PgSession {
         Self {
             namespace: "default".into(),
             login: String::new(),
+            principal_id: None,
+            credential_generation: None,
             statements: HashMap::new(),
             portals: HashMap::new(),
             session_id: format!("pg-{pid}"),
@@ -54,6 +65,7 @@ impl Default for PgSession {
             principal_hold: None,
             connection_quota: None,
             settings: SqlSessionSettings::default(),
+            admin_granted: false,
         }
     }
 }
@@ -78,6 +90,16 @@ enum StartupAuth {
     Done,
 }
 
+fn postgresql_session_still_valid(users: &UserStore, session: &PgSession) -> bool {
+    if !users.is_production() {
+        return users.principal_still_enabled(&session.login);
+    }
+    match (session.principal_id, session.credential_generation) {
+        (Some(id), Some(generation)) => users.principal_session_still_valid(id, generation),
+        _ => false,
+    }
+}
+
 /// Serve one PostgreSQL client connection (wire 3.0 + SCRAM-SHA-256, auto-commit dialect).
 pub async fn serve<S>(
     mut stream: S,
@@ -90,6 +112,9 @@ pub async fn serve<S>(
     tenancy: Option<Arc<spacestorage_tenancy::Tenancy>>,
     vector: Option<spacestorage_query::capability::SharedVectorCapability>,
     commit: Option<Arc<dyn spacestorage_commit::CommitService>>,
+    max_message_bytes: u64,
+    idle_timeout: Duration,
+    identity_refresh: Option<crate::IdentityRefresh>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -113,13 +138,16 @@ pub async fn serve<S>(
     let mut read_buf = vec![0u8; 8192];
     let mut auth = StartupAuth::Negotiating;
     let mut session = PgSession::default();
+    let mut startup_idle_deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut startup_idle_sleep = Box::pin(tokio::time::sleep_until(startup_idle_deadline));
 
     while !matches!(auth, StartupAuth::Done) {
+        let mut reset_startup_idle = false;
         // Drain peeked / previously read bytes before blocking on the socket.
         loop {
             let progressed = match &auth {
                 StartupAuth::Negotiating => {
-                    match try_read_startup(&mut buf) {
+                    match try_read_startup_limited(&mut buf, max_message_bytes) {
                         Ok(None) => break,
                         Err(e) => {
                             let mut out = BytesMut::new();
@@ -160,10 +188,22 @@ pub async fn serve<S>(
                         },
                     }
                 }
-                StartupAuth::WaitSaslInitial { namespace } => match try_read_message(&mut buf) {
-                    Ok(None) => break,
-                    Err(_) => return,
-                    Ok(Some(FrontendMessage::PasswordMsg(raw))) => {
+                StartupAuth::WaitSaslInitial { namespace } => {
+                    match try_read_message_limited(&mut buf, max_message_bytes) {
+                        Ok(None) => break,
+                        Err(crate::wire::WireError::Protocol(msg))
+                            if msg == PG_PROTOCOL_LIMIT_MSG =>
+                        {
+                            let mut out = BytesMut::new();
+                            write_error(&mut out, "54000", PG_PROTOCOL_LIMIT_MSG);
+                            let _ = stream.write_all(&out).await;
+                            return;
+                        }
+                        Err(_) => return,
+                        Ok(Some(FrontendMessage::PasswordMsg(raw))) => {
+                        if let Some(refresh) = identity_refresh.as_ref() {
+                            refresh().await;
+                        }
                         let Some((mech, data)) = parse_sasl_initial(&raw) else {
                             return;
                         };
@@ -197,14 +237,26 @@ pub async fn serve<S>(
                             }
                         }
                         true
+                        }
+                        Ok(Some(_)) => return,
                     }
-                    Ok(Some(_)) => return,
-                },
+                }
                 StartupAuth::WaitSaslFinal { .. } => {
-                    match try_read_message(&mut buf) {
+                    match try_read_message_limited(&mut buf, max_message_bytes) {
                         Ok(None) => break,
+                        Err(crate::wire::WireError::Protocol(msg))
+                            if msg == PG_PROTOCOL_LIMIT_MSG =>
+                        {
+                            let mut out = BytesMut::new();
+                            write_error(&mut out, "54000", PG_PROTOCOL_LIMIT_MSG);
+                            let _ = stream.write_all(&out).await;
+                            return;
+                        }
                         Err(_) => return,
                         Ok(Some(FrontendMessage::PasswordMsg(raw))) => {
+                            if let Some(refresh) = identity_refresh.as_ref() {
+                                refresh().await;
+                            }
                             let StartupAuth::WaitSaslFinal { namespace, exch } =
                                 std::mem::replace(&mut auth, StartupAuth::Negotiating)
                             else {
@@ -216,9 +268,11 @@ pub async fn serve<S>(
                             };
                             match finish_scram(&exch, client_final) {
                                 Ok(server_final) => {
-                                    if let Err((code, msg)) = refuse_database_open(
+                                    let admin_granted = users.is_cluster_admin(&exch.username);
+                                    if let Err((code, msg)) = refuse_database_open_with_admin(
+                                        admin_granted,
                                         &exch.username,
-                                        users.namespace_of(&exch.username),
+                                        users.namespace_of(&exch.username).as_deref(),
                                         &namespace,
                                     ) {
                                         let mut out = BytesMut::new();
@@ -268,6 +322,14 @@ pub async fn serve<S>(
                                     }
                                     session.namespace = namespace;
                                     session.login = exch.username.clone();
+                                    if let Some((id, generation)) =
+                                        users.principal_session(&exch.username)
+                                    {
+                                        session.principal_id = Some(id);
+                                        session.credential_generation = Some(generation);
+                                    }
+                                    session.admin_granted = admin_granted;
+                                    session.settings.cluster_admin = admin_granted;
                                     let mut out = BytesMut::new();
                                     write_auth_sasl_final(&mut out, &server_final);
                                     write_auth_ok(&mut out);
@@ -302,6 +364,9 @@ pub async fn serve<S>(
                 }
                 StartupAuth::Done => break,
             };
+            if progressed {
+                reset_startup_idle = true;
+            }
             if !progressed {
                 break;
             }
@@ -309,26 +374,49 @@ pub async fn serve<S>(
                 break;
             }
         }
+        if reset_startup_idle {
+            startup_idle_deadline = tokio::time::Instant::now() + idle_timeout;
+            startup_idle_sleep.as_mut().reset(startup_idle_deadline);
+        }
         if matches!(auth, StartupAuth::Done) {
             break;
         }
 
         tokio::select! {
             _ = cancel.cancelled() => return,
+            _ = startup_idle_sleep.as_mut() => return,
             r = stream.read(&mut read_buf) => {
                 match r {
                     Ok(0) | Err(_) => return,
-                    Ok(n) => buf.extend_from_slice(&read_buf[..n]),
+                    Ok(n) => {
+                        buf.extend_from_slice(&read_buf[..n]);
+                        if buf.len() as u64 > max_message_bytes.saturating_add(16) {
+                            let mut out = BytesMut::new();
+                            write_error(&mut out, "08P01", "protocol limit exceeded");
+                            let _ = stream.write_all(&out).await;
+                            return;
+                        }
+                    }
                 }
             }
         }
     }
 
+    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut idle_sleep = Box::pin(tokio::time::sleep_until(idle_deadline));
+
     // Message loop — drain buffer before each blocking read.
     loop {
         loop {
-            match try_read_message(&mut buf) {
+            match try_read_message_limited(&mut buf, max_message_bytes) {
                 Ok(None) => break,
+                Err(crate::wire::WireError::Protocol(msg)) if msg == PG_PROTOCOL_LIMIT_MSG => {
+                    let mut out = BytesMut::new();
+                    write_error(&mut out, "54000", PG_PROTOCOL_LIMIT_MSG);
+                    write_ready(&mut out, b'I');
+                    let _ = stream.write_all(&out).await;
+                    return;
+                }
                 Err(e) => {
                     let mut out = BytesMut::new();
                     write_error(&mut out, "08P01", &e.to_string());
@@ -337,6 +425,19 @@ pub async fn serve<S>(
                     return;
                 }
                 Ok(Some(msg)) => {
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    idle_sleep.as_mut().reset(idle_deadline);
+                    if let Some(refresh) = identity_refresh.as_ref() {
+                        refresh().await;
+                    }
+                    if !session.login.is_empty()
+                        && !postgresql_session_still_valid(&users, &session)
+                    {
+                        let mut out = BytesMut::new();
+                        write_error(&mut out, "28000", "principal disabled");
+                        let _ = stream.write_all(&out).await;
+                        return;
+                    }
                     if handle_msg(
                         &mut stream,
                         &catalog,
@@ -363,6 +464,10 @@ pub async fn serve<S>(
                 session.cancel.cancel();
                 break;
             }
+            _ = &mut idle_sleep => {
+                session.cancel.cancel();
+                break;
+            }
             r = stream.read(&mut read_buf) => {
                 match r {
                     Ok(0) | Err(_) => {
@@ -370,7 +475,16 @@ pub async fn serve<S>(
                         session.cancel.cancel();
                         break;
                     }
-                    Ok(n) => buf.extend_from_slice(&read_buf[..n]),
+                    Ok(n) => {
+                        buf.extend_from_slice(&read_buf[..n]);
+                        if buf.len() as u64 > max_message_bytes.saturating_add(16) {
+                            let mut out = BytesMut::new();
+                            write_error(&mut out, "08P01", "protocol limit exceeded");
+                            let _ = stream.write_all(&out).await;
+                            session.cancel.cancel();
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -413,7 +527,7 @@ where
                 if render_namespace_command(
                     &mut out,
                     namespace_control.as_ref(),
-                    &session.login,
+                    session.admin_granted,
                     &stmt,
                 )
                 .await
@@ -496,7 +610,7 @@ where
                 if render_namespace_command(
                     &mut out,
                     namespace_control.as_ref(),
-                    &session.login,
+                    session.admin_granted,
                     &sql,
                 )
                 .await
@@ -551,13 +665,13 @@ where
 async fn render_namespace_command(
     out: &mut BytesMut,
     control: &dyn NamespaceControl,
-    login: &str,
+    admin_granted: bool,
     sql: &str,
 ) -> bool {
     let Some(command) = parse_namespace_command(sql) else {
         return false;
     };
-    if login != "admin" {
+    if !admin_granted {
         write_error(out, "42501", "NotClusterAdmin");
         return true;
     }

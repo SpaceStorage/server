@@ -1215,6 +1215,137 @@ fn bind_select_with_as<R: TableResolver>(
     bind_select_env(select, &env)
 }
 
+/// `SELECT <expr> [, …]` with no `FROM`: one synthetic row of constants.
+fn bind_constant_select<R: TableResolver>(
+    select: &Select,
+    parent: &MultiEnv<'_, R>,
+) -> Result<BoundStatement, ClickHouseError> {
+    if !select.ctes.is_empty()
+        || !select.joins.is_empty()
+        || select.array_join.is_some()
+        || !select.set_ops.is_empty()
+        || select.prewhere.is_some()
+        || select.filter.is_some()
+        || !select.group_by.is_empty()
+        || select.group_all
+        || select.having.is_some()
+        || !matches!(select.group_sets, GroupSet::None)
+        || select.with_totals
+    {
+        return Err(ClickHouseError::syntax(
+            "a constant SELECT may only list expressions",
+            select.span,
+        ));
+    }
+    let descriptor = descriptor_with_columns(&[]);
+    let mut projection = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard
+            | SelectItem::WildcardExcept(_)
+            | SelectItem::WildcardReplace(_)
+            | SelectItem::Columns(_) => {
+                return Err(ClickHouseError::syntax(
+                    "SELECT * requires a FROM clause",
+                    select.span,
+                ));
+            }
+            SelectItem::Column { name, .. } => {
+                return Err(ClickHouseError::unknown_identifier(&name.name, name.span));
+            }
+            SelectItem::Expression { expr, alias } => {
+                if expr_has_subquery(expr) {
+                    return Err(ClickHouseError::not_implemented(
+                        "a subquery in a constant SELECT",
+                        expr.span(),
+                    ));
+                }
+                if projection_contains_aggregate(item) {
+                    return Err(ClickHouseError::not_implemented(
+                        "an aggregate in a constant SELECT without FROM",
+                        select.span,
+                    ));
+                }
+                let bound = bind_expr(expr, &descriptor)?;
+                projection.push(BoundOutput {
+                    expr: bound,
+                    alias: alias.as_ref().map(|alias| alias.name.clone()),
+                });
+            }
+        }
+    }
+    if projection.is_empty() {
+        return Err(ClickHouseError::syntax(
+            "a SELECT needs at least one column",
+            select.span,
+        ));
+    }
+    let mut order = Vec::new();
+    for item in &select.order_by {
+        let expr = match &item.expr {
+            Expr::Literal(Literal::Integer(value), span) => {
+                let position = usize::try_from(*value).unwrap_or(usize::MAX);
+                if position == 0 || position > projection.len() {
+                    return Err(ClickHouseError::bad_arguments(
+                        format!("ORDER BY position {value} is out of range"),
+                        *span,
+                    ));
+                }
+                projection[position - 1].expr.clone()
+            }
+            _ => bind_expr(&item.expr, &descriptor)?,
+        };
+        order.push(BoundOrder::Source {
+            expr,
+            descending: item.direction == Direction::Desc,
+        });
+    }
+    if select.offset.is_some() && select.limit.is_none() {
+        return Err(ClickHouseError::bad_arguments(
+            "OFFSET requires LIMIT",
+            select.span,
+        ));
+    }
+    let (_, settings) = validate_settings(&select.settings, false)?;
+    let output_schema =
+        legacy_output_schema(&projection, &[], &[], &descriptor);
+    let bound = BoundSelect {
+        projection,
+        wildcard: false,
+        distinct: false,
+        prewhere: None,
+        filter: None,
+        group_by: Vec::new(),
+        group_sets: GroupSet::None,
+        with_totals: false,
+        aggregates: Vec::new(),
+        having: None,
+        order,
+        limit: select.limit,
+        offset: select.offset.unwrap_or(0),
+        with_ties: select.with_ties,
+        settings,
+        windows: Vec::new(),
+        final_state: false,
+        sample: None,
+        source: None,
+        joins: Vec::new(),
+        semi_joins: Vec::new(),
+        array_join: None,
+        set_ops: Vec::new(),
+        output_schema,
+        table: descriptor.clone(),
+    };
+    Ok(BoundStatement {
+        kind: BoundKind::Select(bound),
+        table: descriptor,
+        referenced_columns: Vec::new(),
+        format: select.format,
+        namespace: parent.namespace.to_string(),
+        database: parent.database.to_string(),
+    })
+}
+
 fn bind_select_env<R: TableResolver>(
     select: &Select,
     parent: &MultiEnv<'_, R>,
@@ -1222,6 +1353,10 @@ fn bind_select_env<R: TableResolver>(
     let resolver = parent.resolver;
     let namespace = parent.namespace;
     let database = parent.database;
+
+    if matches!(select.from, FromSource::None) {
+        return bind_constant_select(select, parent);
+    }
 
     // A plain single-table SELECT with no CTE/join/union keeps the W1 binder,
     // but a view source always expands through the general path.

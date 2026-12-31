@@ -26,6 +26,7 @@ use crate::membership::{MembershipOp, VoterSet};
 use crate::metrics_agg::MetricsAggregator;
 use crate::openraft_adapter::{
     RaftAppRequest, app_request_to_record, client_write_registered, forward_cluster_client_write,
+    map_client_write_error,
 };
 use crate::openraft_store::SharedApplyEngine;
 use crate::raft_net::{InProcessRaftNet, RaftAppend, RaftRpc, RaftVote};
@@ -116,11 +117,40 @@ impl RaftGroup {
         })
     }
 
+    /// Live openraft leadership check. Never consult cached harness fields:
+    /// after a step-down an ex-leader MUST stop authorizing metadata writes.
     pub fn is_leader(&self) -> bool {
-        if self.raft.metrics().borrow_watched().state == ServerState::Leader {
-            return true;
+        self.raft.is_leader()
+    }
+
+    /// Live role from openraft's published metrics.
+    pub fn live_role(&self) -> RaftRole {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        match m.state {
+            ServerState::Leader => RaftRole::Leader,
+            ServerState::Candidate => RaftRole::Candidate,
+            _ => RaftRole::Follower,
         }
-        self.role == RaftRole::Leader
+    }
+
+    /// Live leader id from openraft's published metrics.
+    pub fn live_leader(&self) -> Option<Uuid> {
+        let metrics = self.raft.metrics();
+        metrics.borrow_watched().current_leader
+    }
+
+    /// Live term from openraft's published metrics.
+    pub fn live_term(&self) -> u64 {
+        let metrics = self.raft.metrics();
+        metrics.borrow_watched().current_term
+    }
+
+    /// Live last-applied index from openraft's published metrics.
+    pub fn live_applied_index(&self) -> u64 {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        m.last_applied.map(|id| id.index()).unwrap_or(0)
     }
 
     pub fn read_index(&self) -> ReadIndex {
@@ -128,7 +158,7 @@ impl RaftGroup {
             group: self.group,
             applied_index: self.store.commit_index,
             commit_index: self.store.commit_index,
-            leader: self.leader,
+            leader: self.live_leader(),
             is_leader: self.is_leader(),
         }
     }
@@ -137,9 +167,13 @@ impl RaftGroup {
     pub async fn become_leader(&mut self) -> Result<()> {
         let started = Instant::now();
         bootstrap_single_voter(&self.raft, self.node_id, self.local_addr.clone()).await?;
-        self.role = RaftRole::Leader;
-        self.leader = Some(self.node_id);
         let m = self.raft.metrics().borrow_watched().clone();
+        self.role = match m.state {
+            ServerState::Leader => RaftRole::Leader,
+            ServerState::Candidate => RaftRole::Candidate,
+            _ => RaftRole::Follower,
+        };
+        self.leader = m.current_leader;
         self.store.current_term = m.current_term.max(1);
         self.elections_total.fetch_add(1, Ordering::Relaxed);
         let _ = started;
@@ -177,7 +211,7 @@ impl RaftGroup {
         if !self.is_leader() {
             return Err(ControlPlaneError::NotLeader {
                 group: self.group,
-                leader: self.leader,
+                leader: self.live_leader(),
             });
         }
         if !self.voter_set.is_voter(&self.node_id) {
@@ -197,7 +231,7 @@ impl RaftGroup {
                 .raft
                 .client_write(req.clone())
                 .await
-                .map_err(|e| ControlPlaneError::Msg(format!("client_write: {e}")))?;
+                .map_err(|e| map_client_write_error(self.group, e))?;
             let index = resp.log_id.index();
             let term = self.store.current_term.max(1);
             let rec = app_request_to_record(self.group, term, index, req, hlc);
@@ -574,13 +608,25 @@ impl ControlPlane {
     }
 
     pub fn cluster_snapshot(&self) -> ClusterState {
-        self.apply.lock().cluster.clone()
+        let apply = self.apply.lock();
+        let mut state = apply.cluster.clone();
+        state.projection_generation = apply.cluster_generation;
+        state
     }
 
     pub async fn controllers_view(&self) -> ControllersView {
         let g = self.cluster_group.lock().await;
         let (primary, term, commit) = if let Some(ref cg) = *g {
-            (cg.leader, cg.store.current_term, cg.store.commit_index)
+            let metrics = cg.raft.metrics();
+            let m = metrics.borrow_watched();
+            (
+                m.current_leader,
+                m.current_term.max(cg.store.current_term),
+                m.last_applied
+                    .map(|id| id.index())
+                    .unwrap_or(0)
+                    .max(cg.store.commit_index),
+            )
         } else {
             (None, 0, 0)
         };
@@ -757,6 +803,44 @@ impl ControlPlane {
                 Ok(())
             }
             ClusterOp::ReleaseKeyLease { .. } => Ok(()),
+            ClusterOp::UpsertPrincipal { record } => {
+                if record.cluster_admin && record.namespace_binding.is_some() {
+                    return Err(ControlPlaneError::Msg(
+                        "cluster_admin cannot carry namespace_binding".into(),
+                    ));
+                }
+                if let Some(ns) = record.namespace_binding {
+                    for (existing_id, existing) in &snapshot.principals {
+                        if *existing_id == record.id {
+                            continue;
+                        }
+                        if existing.enabled
+                            && !existing.cluster_admin
+                            && existing.namespace_binding == Some(ns)
+                        {
+                            return Err(ControlPlaneError::Msg(
+                                "namespace_binding_conflict".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ClusterOp::DisablePrincipal { .. } | ClusterOp::RevokeSession { .. } => Ok(()),
+            ClusterOp::DeletePrincipal { .. } => Ok(()),
+            ClusterOp::UpsertAccessKey { record } => {
+                if record.access_key_id.is_empty() {
+                    return Err(ControlPlaneError::Msg("access_key_id_required".into()));
+                }
+                if record.secret.is_empty() {
+                    return Err(ControlPlaneError::Msg("access_key_secret_required".into()));
+                }
+                if record.login.is_empty() {
+                    return Err(ControlPlaneError::Msg("access_key_login_required".into()));
+                }
+                Ok(())
+            }
+            ClusterOp::RevokeAccessKey { .. } | ClusterOp::DeleteAccessKey { .. } => Ok(()),
             _ => Ok(()),
         }
     }
@@ -831,8 +915,8 @@ impl ControlPlane {
     async fn cluster_raft_leader(&self) -> Option<Uuid> {
         let g = self.cluster_group.lock().await;
         let cg = g.as_ref()?;
-        let m = cg.raft.metrics().borrow_watched().clone();
-        m.current_leader.or(cg.leader)
+        let metrics = cg.raft.metrics();
+        metrics.borrow_watched().current_leader
     }
 
     async fn leader_internode_addr(&self, leader_id: Uuid) -> Option<String> {
@@ -868,7 +952,7 @@ impl ControlPlane {
                 .raft
                 .client_write(req)
                 .await
-                .map_err(|e| ControlPlaneError::Msg(format!("client_write: {e}")))?;
+                .map_err(|e| map_client_write_error(GroupId::Cluster, e))?;
             return Ok(resp.log_id.index());
         }
         if self.raft_registry.get(leader).is_some() {
@@ -901,7 +985,7 @@ impl ControlPlane {
             if !cg.is_leader() {
                 return Err(ControlPlaneError::NotLeader {
                     group: GroupId::Cluster,
-                    leader: cg.leader,
+                    leader: cg.live_leader(),
                 });
             }
         }
@@ -935,6 +1019,7 @@ impl ControlPlane {
         {
             let mut apply = self.apply.lock();
             apply.cluster.apply(op.clone(), hlc);
+            apply.note_cluster_mutation();
             if let Some(id) = created_ns {
                 let mut vs = apply.cluster.voter_set.clone();
                 vs.group = GroupId::Namespace(id);
@@ -1092,7 +1177,7 @@ impl ControlPlane {
             if !ng.is_leader() {
                 return Err(ControlPlaneError::NotLeader {
                     group: GroupId::Namespace(namespace_id),
-                    leader: ng.leader,
+                    leader: ng.live_leader(),
                 });
             }
             ng.append_as_leader(body, hlc.clone(), None).await?
@@ -1213,15 +1298,19 @@ impl ControlPlane {
                     ServerState::Candidate => "Candidate",
                     ServerState::Follower => "Follower",
                     ServerState::Learner => "Learner",
-                    _ => &format!("{:?}", cg.role),
+                    _ => "Follower",
                 };
                 let voter_set = self.apply.lock().cluster.voter_set.clone();
                 Ok(RaftStatusView {
                     group,
                     term: m.current_term.max(cg.store.current_term),
-                    commit_index: cg.store.commit_index,
+                    commit_index: m
+                        .last_applied
+                        .map(|id| id.index())
+                        .unwrap_or(0)
+                        .max(cg.store.commit_index),
                     role: role.to_string(),
-                    leader: m.current_leader.or(cg.leader),
+                    leader: m.current_leader,
                     voters: voter_set.voters.iter().copied().collect(),
                     learners: voter_set.learners.iter().copied().collect(),
                 })
@@ -1231,12 +1320,25 @@ impl ControlPlane {
                 let ng = g.get(&id).ok_or_else(|| {
                     ControlPlaneError::Msg(format!("namespace group {id} missing"))
                 })?;
+                let metrics = ng.raft.metrics();
+                let m = metrics.borrow_watched().clone();
+                let role = match m.state {
+                    ServerState::Leader => "Leader",
+                    ServerState::Candidate => "Candidate",
+                    ServerState::Follower => "Follower",
+                    ServerState::Learner => "Learner",
+                    _ => "Follower",
+                };
                 Ok(RaftStatusView {
                     group,
-                    term: ng.store.current_term,
-                    commit_index: ng.store.commit_index,
-                    role: format!("{:?}", ng.role),
-                    leader: ng.leader,
+                    term: m.current_term.max(ng.store.current_term),
+                    commit_index: m
+                        .last_applied
+                        .map(|id| id.index())
+                        .unwrap_or(0)
+                        .max(ng.store.commit_index),
+                    role: role.to_string(),
+                    leader: m.current_leader,
                     voters: ng.voter_set.voters.iter().copied().collect(),
                     learners: ng.voter_set.learners.iter().copied().collect(),
                 })
@@ -1379,7 +1481,7 @@ impl ControlPlane {
             if !cg.is_leader() {
                 return Err(ControlPlaneError::NotLeader {
                     group: GroupId::Cluster,
-                    leader: cg.leader,
+                    leader: cg.live_leader(),
                 });
             }
             for id in &next.voters {

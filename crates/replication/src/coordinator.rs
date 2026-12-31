@@ -13,7 +13,6 @@ use std::cmp::Ordering;
 use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use uuid::Uuid;
 
 /// One replica the coordinator may contact. `local` is applied in-process.
@@ -76,6 +75,32 @@ impl ReplicaAck {
             key: None,
             idempotency: None,
         }
+    }
+
+    /// Stable replication-apply refusal (`031` safety-fences contract).
+    pub fn named_conflict(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            durable: false,
+            outcome: "conflict".into(),
+            error: Some(error.into()),
+            found: false,
+            op_id: None,
+            hlc: None,
+            tombstone: false,
+            value: Vec::new(),
+            node_id: String::new(),
+            storage_mode: None,
+            domain: None,
+            placement_generation: None,
+            container_id: None,
+            key: None,
+            idempotency: None,
+        }
+    }
+
+    pub fn is_generation_changed(&self) -> bool {
+        self.error.as_deref() == Some("placement_generation_changed")
     }
 
     pub fn is_conflict(&self) -> bool {
@@ -209,6 +234,7 @@ impl QuorumCoordinator {
             frame,
             replicas,
             level,
+            None,
             source_domain,
             local_apply,
             move |target, frame| {
@@ -238,6 +264,7 @@ pub async fn coordinate_write_pinned<G, L, LF, D, DF>(
     frame: &ReplicationFrame,
     replicas: &[ReplicaTarget],
     level: QuorumLevel,
+    required: u32,
     source_domain: &str,
     pinned_generation: u64,
     mut read_applied_generation: G,
@@ -259,6 +286,7 @@ where
         frame,
         replicas,
         level,
+        Some(required),
         source_domain,
         local_apply,
         dial,
@@ -275,6 +303,7 @@ pub async fn coordinate_write<L, LF, D, DF>(
     frame: &ReplicationFrame,
     replicas: &[ReplicaTarget],
     level: QuorumLevel,
+    pinned_required: Option<u32>,
     source_domain: &str,
     local_apply: L,
     dial: D,
@@ -288,13 +317,25 @@ where
     let eligible = owned_eligible(replicas, source_domain);
     let live = eligible.len() as u32;
     let durable_live = eligible.iter().filter(|r| r.durable_eligible).count() as u32;
+    // Full pinned denominator regardless of `admitted`: a missing/unavailable
+    // pin counts as unavailable but never leaves the denominator (INV-003).
+    let pinned_total = replicas
+        .iter()
+        .filter(|r| r.pinned && r.domain == source_domain)
+        .count() as u32;
+    let durable_pinned = replicas
+        .iter()
+        .filter(|r| r.pinned && r.domain == source_domain && r.durable_eligible)
+        .count() as u32;
     let memory = is_memory_frame(frame);
     let conditional = frame_has_expected_compare(frame);
     // A compare must be unanimous on every durable pin (`030` FR-009).
     let required = if conditional && !memory {
-        durable_live
+        durable_pinned
+    } else if let Some(required) = pinned_required {
+        required
     } else {
-        level.required_acks(live)
+        level.required_acks(pinned_total)
     };
     if required == 0 || live < required || (!memory && durable_live < required) {
         return Err(QuorumError::Unsatisfiable {
@@ -433,6 +474,9 @@ where
             break;
         }
         let ack = contact(timeout, frame, &target, local_apply, dial).await?;
+        if ack.is_generation_changed() {
+            return Err(QuorumError::GenerationChanged);
+        }
         if ack.is_conflict() {
             return Ok(Attempt::Conflict);
         }
@@ -565,6 +609,7 @@ pub async fn coordinate_read_pinned<G, L, LF, D, DF>(
     frame: &ReplicationFrame,
     replicas: &[ReplicaTarget],
     level: QuorumLevel,
+    required: u32,
     source_domain: &str,
     pinned_generation: u64,
     mut read_applied_generation: G,
@@ -582,7 +627,14 @@ where
         return Err(QuorumError::GenerationChanged);
     }
     let report = coordinate_read(
-        timeout, frame, replicas, level, source_domain, local_apply, dial,
+        timeout,
+        frame,
+        replicas,
+        level,
+        Some(required),
+        source_domain,
+        local_apply,
+        dial,
     )
     .await?;
     if read_applied_generation() != pinned_generation {
@@ -596,6 +648,7 @@ pub async fn coordinate_read<L, LF, D, DF>(
     frame: &ReplicationFrame,
     replicas: &[ReplicaTarget],
     level: QuorumLevel,
+    pinned_required: Option<u32>,
     source_domain: &str,
     local_apply: L,
     dial: D,
@@ -608,7 +661,11 @@ where
 {
     let eligible = owned_eligible(replicas, source_domain);
     let live = eligible.len() as u32;
-    let required = level.required_acks(live);
+    let pinned_total = replicas
+        .iter()
+        .filter(|r| r.pinned && r.domain == source_domain)
+        .count() as u32;
+    let required = pinned_required.unwrap_or_else(|| level.required_acks(pinned_total));
     if required == 0 || live < required {
         return Err(QuorumError::Unsatisfiable {
             required,
@@ -835,10 +892,8 @@ pub async fn dial_replica(
         return Err(format!("not a tcp replication addr: {addr}"));
     }
     let payload = serde_json::to_vec(frame).map_err(|e| e.to_string())?;
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("connect_timeout:{addr}"))?
-        .map_err(|e| e.to_string())?;
+    let mut stream =
+        spacestorage_internode::connect::connect_peer(addr, timeout).await?;
     write_framed(&mut stream, 0, secret, timeout).await?;
     let auth = read_framed(&mut stream, timeout).await?;
     if auth.0 != registry::MSG_ACK {
@@ -864,10 +919,8 @@ pub async fn dial_replica_raw(
         return Err(format!("not a tcp replication addr: {addr}"));
     }
     let payload = serde_json::to_vec(frame).map_err(|e| e.to_string())?;
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("connect_timeout:{addr}"))?
-        .map_err(|e| e.to_string())?;
+    let mut stream =
+        spacestorage_internode::connect::connect_peer(addr, timeout).await?;
     write_framed(&mut stream, 0, secret, timeout).await?;
     let auth = read_framed(&mut stream, timeout).await?;
     if auth.0 != registry::MSG_ACK {
@@ -882,7 +935,7 @@ pub async fn dial_replica_raw(
 }
 
 async fn write_framed(
-    stream: &mut TcpStream,
+    stream: &mut dyn spacestorage_internode::connect::AsyncReadWrite,
     msg_type: u16,
     payload: &[u8],
     timeout: Duration,
@@ -894,7 +947,10 @@ async fn write_framed(
         .map_err(|e| e.to_string())
 }
 
-async fn read_framed(stream: &mut TcpStream, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+async fn read_framed(
+    stream: &mut dyn spacestorage_internode::connect::AsyncReadWrite,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     loop {
@@ -1061,6 +1117,7 @@ mod tests {
             &put(1, 10, b"v"),
             &[target("local", true, true)],
             QuorumLevel::One,
+            None,
             "lab",
             move |frame| {
                 let store = Arc::clone(&store_l);
@@ -1092,6 +1149,7 @@ mod tests {
             &put(7, 10, b"v"),
             &[target("local", true, true), target("peer", false, true)],
             QuorumLevel::Two,
+            None,
             "lab",
             |_frame| async {
                 Ok(ReplicaAck {
@@ -1155,6 +1213,7 @@ mod tests {
             &put(1, 10, b"v"),
             &[target("local", true, true), target("mem", false, false)],
             QuorumLevel::Two,
+            None,
             "lab",
             |_frame| async { Err("should not apply".into()) },
             |_t, _f| async { Err("should not dial".into()) },
@@ -1184,6 +1243,7 @@ mod tests {
                 target("mem", false, false),
             ],
             QuorumLevel::Quorum,
+            None,
             "lab",
             move |frame| {
                 let store = Arc::clone(&store_l);
@@ -1232,6 +1292,7 @@ mod tests {
             &read,
             &[target("a", false, true), target("b", true, true)],
             QuorumLevel::Quorum,
+            None,
             "lab",
             move |frame| {
                 let store = Arc::clone(&store_l);
@@ -1299,6 +1360,7 @@ mod tests {
                 target("b", false, true),
             ],
             QuorumLevel::One,
+            None,
             "lab",
             move |frame| {
                 let store = Arc::clone(&store_one);
@@ -1325,6 +1387,7 @@ mod tests {
                 target("b", false, true),
             ],
             QuorumLevel::Quorum,
+            None,
             "lab",
             move |frame| {
                 let store = Arc::clone(&store_q);
@@ -1371,6 +1434,7 @@ mod tests {
             &put(1, 5, b"v"),
             &[target("local", true, true), other],
             QuorumLevel::One,
+            None,
             "lab",
             |_frame| async {
                 Ok(ReplicaAck {
@@ -1411,6 +1475,75 @@ mod tests {
         );
     }
 
+    /// `031` INV-003: pinned `required` must not shrink when `live < pinned_in_domain`.
+    #[tokio::test]
+    async fn pinned_required_all_does_not_use_live_denominator() {
+        let err = coordinate_write(
+            Duration::from_millis(30),
+            &put(1, 10, b"v"),
+            &[target("a", true, true), target("b", true, true)],
+            QuorumLevel::All,
+            Some(3),
+            "lab",
+            |_frame| async {
+                Ok(ReplicaAck {
+                    ok: true,
+                    durable: true,
+                    outcome: "applied".into(),
+                    error: None,
+                    found: true,
+                    op_id: Some(Uuid::from_u128(1)),
+                    hlc: Some(stamp(10)),
+                    tombstone: false,
+                    value: b"v".to_vec(),
+                    node_id: "a".into(),
+                    storage_mode: Some(StorageModeChoice::Persistent),
+                    domain: Some("lab".into()),
+                    placement_generation: Some(3),
+                    container_id: Some(Uuid::from_u128(9)),
+                    key: Some(b"k".to_vec()),
+                    idempotency: None,
+                })
+            },
+            move |_t, _f| async { Err("no dial".into()) },
+        )
+        .await
+        .unwrap_err();
+        match err {
+            QuorumError::Unsatisfiable { required, .. } => assert_eq!(required, 3),
+            other => panic!("expected unsatisfiable with required 3, got {other:?}"),
+        }
+    }
+
+    /// `031` INV-003: the denominator is every pinned replica in the source
+    /// domain even when a pin is not admitted (missing member / killed). An
+    /// `ALL` write over three pins with only two admitted is unsatisfiable with
+    /// `required = 3`, not `required = 2`.
+    #[tokio::test]
+    async fn non_admitted_pin_stays_in_denominator_without_pinned_required() {
+        let mut dead = target("c", false, true);
+        dead.admitted = false;
+        let err = coordinate_write(
+            Duration::from_millis(30),
+            &put(1, 10, b"v"),
+            &[target("a", true, true), target("b", true, true), dead],
+            QuorumLevel::All,
+            None,
+            "lab",
+            |_frame| async { Err("local must not be dialed".into()) },
+            move |_t, _f| async { Err("no dial".into()) },
+        )
+        .await
+        .unwrap_err();
+        match err {
+            QuorumError::Unsatisfiable { required, eligible } => {
+                assert_eq!(required, 3, "ALL denominator must be full pin");
+                assert_eq!(eligible, 2, "only admitted pins are live");
+            }
+            other => panic!("expected unsatisfiable required 3, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn coordinate_write_pinned_rereads_generation() {
         use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -1424,6 +1557,7 @@ mod tests {
             &put(1, 10, b"v"),
             &[target("local", true, true)],
             QuorumLevel::One,
+            1,
             "lab",
             3,
             move || gen_before.load(AtomicOrdering::SeqCst),
@@ -1447,6 +1581,7 @@ mod tests {
             &put(2, 11, b"v2"),
             &[target("local", true, true)],
             QuorumLevel::One,
+            1,
             "lab",
             3,
             move || gen_check.load(AtomicOrdering::SeqCst),
@@ -1455,6 +1590,108 @@ mod tests {
                 async move {
                     let record = frame.record().unwrap();
                     Ok(apply_store(&store, "local", &record, true))
+                }
+            },
+            move |_t, _f| async { Err("no dial".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, QuorumError::GenerationChanged);
+    }
+
+    fn delete(op: u128, physical: u64) -> ReplicationFrame {
+        ReplicationFrame::Delete {
+            op_id: Uuid::from_u128(op),
+            container_id: Uuid::from_u128(9),
+            key: b"k".to_vec(),
+            hlc: stamp(physical),
+            storage_mode: StorageModeChoice::Persistent,
+            domain: "lab".into(),
+            placement_generation: 3,
+            idempotency: None,
+            expected: None,
+        }
+    }
+
+    /// `031` INV-001: a generation change while a Delete write is in flight
+    /// fails the request even though the pinned generation matched at start.
+    #[tokio::test]
+    async fn coordinate_write_pinned_rejects_midflight_generation_change_for_delete() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        let store = Store::default();
+        let generation = Arc::new(AtomicU64::new(3));
+        let read_gen = Arc::clone(&generation);
+        let apply_gen = Arc::clone(&generation);
+        let store_l = Arc::clone(&store);
+        let err = coordinate_write_pinned(
+            Duration::from_millis(50),
+            &delete(5, 20),
+            &[target("local", true, true)],
+            QuorumLevel::One,
+            1,
+            "lab",
+            3,
+            move || read_gen.load(AtomicOrdering::SeqCst),
+            move |frame| {
+                let store = Arc::clone(&store_l);
+                let gen_state = Arc::clone(&apply_gen);
+                async move {
+                    let record = frame.record().unwrap();
+                    let ack = apply_store(&store, "local", &record, true);
+                    // Placement generation advances while the write is in
+                    // flight (the post-apply re-read must catch it).
+                    gen_state.store(4, AtomicOrdering::SeqCst);
+                    Ok(ack)
+                }
+            },
+            move |_t, _f| async { Err("no dial".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, QuorumError::GenerationChanged);
+        assert!(
+            store.lock().unwrap().get("local:k").is_some(),
+            "local apply occurred, but the caller must still see a failed fence"
+        );
+    }
+
+    /// `031` INV-001: a generation change while a read is in flight fails the
+    /// pinned read and returns no value.
+    #[tokio::test]
+    async fn coordinate_read_pinned_rejects_midflight_generation_change() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        let store = Store::default();
+        {
+            let mut guard = store.lock().unwrap();
+            let deleted = delete(6, 21).record().unwrap();
+            guard.insert("local:k".into(), VersionedValue::from_record(&deleted));
+        }
+        let generation = Arc::new(AtomicU64::new(3));
+        let read_gen = Arc::clone(&generation);
+        let read_frame = ReplicationFrame::Read {
+            container_id: Uuid::from_u128(9),
+            key: b"k".to_vec(),
+            domain: "lab".into(),
+            placement_generation: 3,
+        };
+        let store_l = Arc::clone(&store);
+        let gen_apply = Arc::clone(&generation);
+        let err = coordinate_read_pinned(
+            Duration::from_millis(50),
+            &read_frame,
+            &[target("local", true, true)],
+            QuorumLevel::One,
+            1,
+            "lab",
+            3,
+            move || read_gen.load(AtomicOrdering::SeqCst),
+            move |frame| {
+                let store = Arc::clone(&store_l);
+                let gen_state = Arc::clone(&gen_apply);
+                async move {
+                    let ack = read_store(&store, "local", &frame);
+                    gen_state.store(4, AtomicOrdering::SeqCst);
+                    Ok(ack)
                 }
             },
             move |_t, _f| async { Err("no dial".into()) },

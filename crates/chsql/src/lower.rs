@@ -446,6 +446,20 @@ fn select_node(
     select: BoundSelect,
     referenced_columns: &[u16],
 ) -> RelationalNode {
+    if select.source.is_none()
+        && select.joins.is_empty()
+        && select.semi_joins.is_empty()
+        && select.array_join.is_none()
+        && select.set_ops.is_empty()
+        && select.table.columns.is_empty()
+        && select.table.name.is_empty()
+    {
+        let input = RelationalNode::Values(ValuesNode {
+            rows: vec![vec![]],
+            width: 0,
+        });
+        return finish_select(table.clone(), select, input);
+    }
     if has_multi_sources(&select) {
         return multi_select_node(select);
     }

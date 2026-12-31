@@ -6,7 +6,7 @@
 //! mechanisms are refused by the exact string the client sent.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use spacestorage_authz::principal::ScramVerifier;
 use spacestorage_authz::{
@@ -20,10 +20,18 @@ use crate::error::MongoError;
 pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 
 /// Product credential store plus the namespace binding per login.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MongoDbAuth {
     principals: Arc<PrincipalStore>,
     bindings: HashMap<String, Vec<String>>,
+    /// Cluster-projected tenant bindings (production profile); lab bootstrap uses `bindings` only.
+    projected_bindings: Option<Arc<RwLock<HashMap<String, Vec<String>>>>>,
+}
+
+impl Default for MongoDbAuth {
+    fn default() -> Self {
+        Self::new(Arc::new(PrincipalStore::new()))
+    }
 }
 
 impl std::fmt::Debug for MongoDbAuth {
@@ -36,10 +44,38 @@ impl std::fmt::Debug for MongoDbAuth {
 
 impl MongoDbAuth {
     pub fn new(principals: Arc<PrincipalStore>) -> Self {
+        Self::with_projected_bindings(principals, None)
+    }
+
+    pub fn with_projected_bindings(
+        principals: Arc<PrincipalStore>,
+        projected_bindings: Option<Arc<RwLock<HashMap<String, Vec<String>>>>>,
+    ) -> Self {
         Self {
             principals,
             bindings: HashMap::new(),
+            projected_bindings,
         }
+    }
+
+    pub fn projected_bindings_handle(&self) -> Option<Arc<RwLock<HashMap<String, Vec<String>>>>> {
+        self.projected_bindings.clone()
+    }
+
+    pub fn namespaces_for_login(&self, login: &str) -> Vec<String> {
+        if let Some(ns) = self.bindings.get(login) {
+            if !ns.is_empty() {
+                return ns.clone();
+            }
+        }
+        if let Some(proj) = &self.projected_bindings {
+            if let Ok(guard) = proj.read() {
+                if let Some(ns) = guard.get(login) {
+                    return ns.clone();
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// A bootstrap identity in the shared `014` store, bound to `namespaces`.
@@ -60,11 +96,13 @@ impl MongoDbAuth {
             credential_generation: 1,
             enabled: true,
             bootstrap: true,
+            namespace_binding: None,
+            cluster_admin: false,
         };
         record.set_password(password, &[], id.as_bytes().to_vec(), 4096);
         let principals = Arc::new(PrincipalStore::new());
         principals.insert(record);
-        let mut auth = Self::new(principals);
+        let mut auth = Self::with_projected_bindings(principals, None);
         auth.bind(login, namespaces);
         auth
     }
@@ -102,11 +140,16 @@ impl MongoDbAuth {
     }
 
     pub fn has_binding(&self, login: &str) -> bool {
-        !self.namespaces_of(login).is_empty()
+        !self.namespaces_for_login(login).is_empty()
     }
 
     pub fn authorizes(&self, login: &str, database: &str) -> bool {
-        self.namespaces_of(login).iter().any(|ns| ns == database)
+        if self.record(login).is_none() {
+            return false;
+        }
+        self.namespaces_for_login(login)
+            .iter()
+            .any(|ns| ns == database)
     }
 }
 

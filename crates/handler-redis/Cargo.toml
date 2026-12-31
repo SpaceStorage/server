@@ -14,6 +14,8 @@ spacestorage-tenancy = { path = "../tenancy" }
 spacestorage-protocol-core = { path = "../protocol-core" }
 spacestorage-query = { path = "../query" }
 spacestorage-commit = { path = "../commit" }
+spacestorage-authz = { path = "../authz" }
+uuid = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }

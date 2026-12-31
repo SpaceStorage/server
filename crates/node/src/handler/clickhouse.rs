@@ -15,6 +15,8 @@ use crate::handler::{ClientStream, Handler};
 
 pub struct ClickHousePortHandler {
     inner: ClickHouseNativeHandler,
+    node: std::sync::Weak<crate::Node>,
+    production_profile: bool,
 }
 
 impl ClickHousePortHandler {
@@ -30,6 +32,39 @@ impl ClickHousePortHandler {
             catalog,
             limit_services,
         ))
+    }
+
+    /// `031` T101: refresh the projected principal store before serving a
+    /// production connection, like the other protocol adapters.
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.with_idle_timeout(idle_timeout);
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_body_bytes: u64) -> Self {
+        self.inner = self.inner.with_max_body_bytes(max_body_bytes);
+        self
+    }
+
+    /// `031` T101: fail closed if the daemon is in production profile without
+    /// a projected identity store wired.
+    pub fn with_production_profile(mut self, production_profile: bool) -> Self {
+        self.production_profile = production_profile;
+        self
     }
 
     pub fn with_tenancy(
@@ -111,6 +146,18 @@ pub fn bootstrap_clickhouse_auth() -> Arc<spacestorage_handler_clickhouse::Click
     ))
 }
 
+/// `031` T101: production ClickHouse auth backed by the projected cluster
+/// `PrincipalStore`; each principal's namespace binding is resolved dynamically
+/// through the tenancy registry. No demo/demo bootstrap login exists.
+pub fn production_clickhouse_auth(
+    principals: Arc<spacestorage_authz::PrincipalStore>,
+    tenancy: Arc<spacestorage_tenancy::Tenancy>,
+) -> Arc<spacestorage_handler_clickhouse::ClickHouseAuth> {
+    Arc::new(spacestorage_handler_clickhouse::ClickHouseAuth::production(
+        principals, tenancy,
+    ))
+}
+
 /// The identity the shipped daemon exposes until `014` can provision more.
 pub const BOOTSTRAP_LOGIN: &str = "demo";
 /// The bootstrap password (documented in `quickstart.md` §4/§5).
@@ -120,7 +167,11 @@ pub const BOOTSTRAP_NAMESPACE: &str = "demo";
 
 fn speak_native(mut inner: ClickHouseNativeHandler) -> ClickHousePortHandler {
     inner.profile = super::client_dialect();
-    ClickHousePortHandler { inner }
+    ClickHousePortHandler {
+        inner,
+        node: std::sync::Weak::new(),
+        production_profile: false,
+    }
 }
 
 #[async_trait]
@@ -138,6 +189,18 @@ impl Handler for ClickHousePortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
+        if self.production_profile && self.inner.auth.is_none() {
+            tracing::warn!("clickhouse native listener refused: production profile without projected auth");
+            return;
+        }
         self.inner.serve(stream, cancel).await;
     }
 
@@ -148,9 +211,20 @@ impl Handler for ClickHousePortHandler {
 
 pub struct ClickHouseHttpPortHandler {
     inner: ClickHouseHttpHandler,
+    node: std::sync::Weak<crate::Node>,
+    production_profile: bool,
 }
 
 impl ClickHouseHttpPortHandler {
+    pub fn with_body_limits(
+        mut self,
+        max_body_bytes: u64,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.inner = self.inner.with_body_limits(max_body_bytes, idle_timeout);
+        self
+    }
+
     pub fn new(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
         Self::with_limits(catalog, LimitServices::built_in())
     }
@@ -160,6 +234,27 @@ impl ClickHouseHttpPortHandler {
         limit_services: LimitServices,
     ) -> Self {
         speak_http(ClickHouseHttpHandler::with_limits(catalog, limit_services))
+    }
+
+    /// `031` T101: refresh projected principals before serving production HTTP.
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
+    }
+
+    /// `031` T101: fail closed if production profile has no projected auth.
+    pub fn with_production_profile(mut self, production_profile: bool) -> Self {
+        self.production_profile = production_profile;
+        self
     }
 
     pub fn with_tenancy(
@@ -230,7 +325,11 @@ impl ClickHouseHttpPortHandler {
 
 fn speak_http(mut inner: ClickHouseHttpHandler) -> ClickHouseHttpPortHandler {
     inner.profile = super::client_dialect();
-    ClickHouseHttpPortHandler { inner }
+    ClickHouseHttpPortHandler {
+        inner,
+        node: std::sync::Weak::new(),
+        production_profile: false,
+    }
 }
 
 #[async_trait]
@@ -248,6 +347,18 @@ impl Handler for ClickHouseHttpPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
+        if self.production_profile && self.inner.auth.is_none() {
+            tracing::warn!("clickhouse http listener refused: production profile without projected auth");
+            return;
+        }
         self.inner.serve(stream, cancel).await;
     }
 

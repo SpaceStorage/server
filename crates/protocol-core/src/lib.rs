@@ -17,7 +17,9 @@ pub mod timeseries;
 pub mod vector;
 
 pub use errors::{MismatchRefusal, ProtocolCoreError};
-pub use handshake::{default_timeout, peek_signature};
+pub use handshake::{
+    default_timeout, peek_signature, peek_signature_bounded, DEFAULT_HANDSHAKE_PEEK_BYTES,
+};
 pub use http::{HttpRequestLine, parse_http_request_line, split_target};
 pub use info::{NodeInfoProvider, NodeInfoSnapshot, StandaloneNodeInfo};
 pub use lease::{StreamLeaseError, StreamLeaseProvider};
@@ -27,7 +29,8 @@ pub use namespace::{
 };
 pub use session::{ClientSession, SessionCloseReason, SessionState};
 pub use signature::{
-    DEFAULT_HANDSHAKE_TIMEOUT, ProtocolFamily, SignatureMatch, detect_signature, expect_signature,
+    DEFAULT_HANDSHAKE_TIMEOUT, ProtocolFamily, SignatureError, SignatureMatch, detect_signature,
+    expect_signature,
 };
 pub use timeseries::{
     CassandraConsistency, LoweredTimeseriesOp, Matcher as TimeseriesMatcher, TimeseriesAppendArgs,

@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use bytes::BytesMut;
+use spacestorage_authz::PrincipalStore;
 use spacestorage_commit::CommitService;
 use spacestorage_compat::{DialectProfile, LimitServices};
 use spacestorage_protocol_core::{
-    ProtocolFamily, default_timeout, parse_http_request_line, peek_signature, split_target,
+    ProtocolFamily, default_timeout, parse_http_request_line, peek_signature_bounded, split_target,
 };
 use spacestorage_query::SharedTimeseriesOps;
 use spacestorage_types::ContainerCatalog;
@@ -49,6 +50,46 @@ pub struct S3Handler {
     pub timeseries: Option<SharedTimeseriesOps>,
     /// `030` T042: wired commit service for committed container creation.
     pub commit: Option<Arc<dyn CommitService>>,
+    pub production_profile: bool,
+    pub tenant_principals: Option<Arc<PrincipalStore>>,
+    /// `031` FR-021 aggregate HTTP request cap (headers + body).
+    pub max_request_bytes: u64,
+    /// `031` FR-022 idle close after protocol peek.
+    pub idle_timeout: std::time::Duration,
+    /// Production node hook: project cluster identity before each request.
+    pub identity_refresh: Option<IdentityRefresh>,
+    /// Suite A in-process labs may enable passwordless demo auth. The shipped
+    /// daemon never sets this, so a leaked `suite-a-demo-auth` feature cannot
+    /// open that path (`031` FR-009).
+    pub allow_demo_auth: bool,
+}
+
+/// Awaited before each production request so disable/rotation is visible
+/// without relying on a non-blocking control-plane read (`031` FR-009).
+pub type IdentityRefresh = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Bound the HTTP header section before parse (`031` FR-021). Matches the
+/// WebDAV request-head ceiling so a client cannot pin unbounded header RAM.
+pub const MAX_S3_HEADER_BYTES: usize = 64 * 1024;
+
+impl S3Handler {
+    pub fn with_production_tenants(
+        mut self,
+        principals: Arc<PrincipalStore>,
+        access_keys: Arc<spacestorage_authz::AccessKeyStore>,
+    ) -> Self {
+        self.production_profile = true;
+        self.tenant_principals = Some(principals);
+        // `031` T104: resolve SigV4 secrets and namespace bindings from the
+        // same projected cluster access-key store OpenSearch security uses.
+        // Rotation/revocation and namespace checks update in place.
+        self.credentials = crate::auth::CredentialStore::from_store(access_keys);
+        self
+    }
 }
 
 impl S3Handler {
@@ -77,7 +118,35 @@ impl S3Handler {
             )),
             timeseries: None,
             commit: None,
+            production_profile: false,
+            tenant_principals: None,
+            max_request_bytes: 64 * 1024 * 1024,
+            idle_timeout: std::time::Duration::from_secs(2 * 60),
+            identity_refresh: None,
+            allow_demo_auth: false,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    /// Enable Suite A passwordless demo auth for in-process conformance labs.
+    /// The shipped `spacestoraged` binary never calls this.
+    pub fn with_suite_a_demo_auth(mut self) -> Self {
+        self.allow_demo_auth = true;
+        self
+    }
+
+    pub fn with_request_limits(
+        mut self,
+        max_request_bytes: u64,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.max_request_bytes = max_request_bytes;
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
@@ -136,11 +205,56 @@ impl S3Handler {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let peeked = match peek_signature(&mut stream, ProtocolFamily::S3, default_timeout()).await
+        let peeked = match peek_signature_bounded(
+            &mut stream,
+            ProtocolFamily::S3,
+            default_timeout(),
+            MAX_S3_HEADER_BYTES,
+        )
+        .await
         {
-            Ok(buf) => buf,
-            Err((_err, refusal)) => {
-                let _ = stream.write_all(&refusal.body).await;
+            Ok(buf) if buf.len() <= MAX_S3_HEADER_BYTES => buf,
+            Ok(_) => {
+                let reply = protocol_limit_reply();
+                let mut session = SessionState::demo(Arc::clone(&self.catalog));
+                let request_id = next_request_id();
+                let _ = write_http_response(
+                    &mut stream,
+                    &mut session,
+                    &reply,
+                    &request_id,
+                    false,
+                    "/",
+                )
+                .await;
+                drain_after_limit_refusal(&mut stream).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+            Err((err, refusal)) => {
+                if matches!(
+                    err,
+                    spacestorage_protocol_core::signature::SignatureError::Mismatch {
+                        reason: "handshake_bytes",
+                        ..
+                    }
+                ) {
+                    let reply = protocol_limit_reply();
+                    let mut session = SessionState::demo(Arc::clone(&self.catalog));
+                    let request_id = next_request_id();
+                    let _ = write_http_response(
+                        &mut stream,
+                        &mut session,
+                        &reply,
+                        &request_id,
+                        false,
+                        "/",
+                    )
+                    .await;
+                    drain_after_limit_refusal(&mut stream).await;
+                } else {
+                    let _ = stream.write_all(&refusal.body).await;
+                }
                 let _ = stream.shutdown().await;
                 return;
             }
@@ -157,19 +271,35 @@ impl S3Handler {
         session.multipart_min_part = self.multipart_min_part;
         session.multipart_max_parts = self.multipart_max_parts;
         session.commit = self.commit.clone();
+        session.production_profile = self.production_profile;
+        session.allow_demo_auth = self.allow_demo_auth;
+        session.tenant_principals = self.tenant_principals.clone();
         if let Ok(mut reg) = self.multipart_registry.write() {
             reg.set_idle(self.multipart_idle);
         }
 
         let mut buf = BytesMut::from(peeked.as_slice());
+        let max_request = self.max_request_bytes;
+        let idle_timeout = self.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let mut idle_sleep = Box::pin(tokio::time::sleep_until(idle_deadline));
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = &mut idle_sleep => {
+                    let _ = stream.shutdown().await;
+                    break;
+                }
                 req = read_http_headers(&mut stream, &mut buf) => {
                     match req {
                         Ok(None) => break,
                         Ok(Some(mut parsed)) => {
+                            if let Some(refresh) = self.identity_refresh.as_ref() {
+                                refresh().await;
+                            }
+                            idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                            idle_sleep.as_mut().reset(idle_deadline);
                             let request_id = next_request_id();
                             if std::env::var_os("S3_TRACE").is_some() {
                                 eprintln!(
@@ -192,7 +322,13 @@ impl S3Handler {
                             let resource = parsed.path.clone();
                             let max_value = session.limit_services.limits().max_value;
                             let reply = if should_stream_put(&parsed) {
-                                if !parsed.chunked && (parsed.content_length as u64) > max_value {
+                                if request_exceeds_protocol_max(&parsed, max_request) {
+                                    parsed.keep_alive = false;
+                                    protocol_limit_reply()
+                                } else if !parsed.chunked
+                                    && !aws_streaming_request(&parsed)
+                                    && (parsed.content_length as u64) > max_value
+                                {
                                     parsed.keep_alive = false;
                                     value_limit_reply(parsed.content_length as u64, max_value)
                                 } else if is_upload_part(&parsed) {
@@ -203,6 +339,8 @@ impl S3Handler {
                                         &parsed,
                                         &self.credentials,
                                         self.virtual_host_suffix.as_deref(),
+                                        max_request,
+                                        idle_timeout,
                                     )
                                     .await
                                 } else {
@@ -213,14 +351,27 @@ impl S3Handler {
                                         &parsed,
                                         &self.credentials,
                                         self.virtual_host_suffix.as_deref(),
+                                        max_request,
+                                        idle_timeout,
                                     )
                                     .await
                                 }
+                            } else if request_exceeds_protocol_max(&parsed, max_request) {
+                                parsed.keep_alive = false;
+                                protocol_limit_reply()
                             } else if body_exceeds_value(&parsed, max_value) {
                                 parsed.keep_alive = false;
                                 value_limit_reply(parsed.content_length as u64, max_value)
                             } else {
-                                match read_request_body(&mut stream, &mut buf, &parsed).await {
+                                match read_request_body(
+                                    &mut stream,
+                                    &mut buf,
+                                    &parsed,
+                                    max_request,
+                                    idle_timeout,
+                                )
+                                .await
+                                {
                                     Ok(body) => {
                                         parsed.body = body;
                                         handle_http(
@@ -231,6 +382,11 @@ impl S3Handler {
                                         )
                                         .await
                                     }
+                                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                        parsed.keep_alive = false;
+                                        protocol_limit_reply()
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
                                     Err(_) => break,
                                 }
                             };
@@ -250,6 +406,25 @@ impl S3Handler {
                             if !parsed.keep_alive {
                                 break;
                             }
+                            idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                            idle_sleep.as_mut().reset(idle_deadline);
+                        }
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::InvalidData
+                                && err.to_string() == "protocol limit exceeded" =>
+                        {
+                            let request_id = next_request_id();
+                            let reply = protocol_limit_reply();
+                            let _ = write_http_response(
+                                &mut stream,
+                                &mut session,
+                                &reply,
+                                &request_id,
+                                false,
+                                "/",
+                            )
+                            .await;
+                            break;
                         }
                         Err(_) => break,
                     }
@@ -305,6 +480,22 @@ fn x_amz_id_2(request_id: &str) -> String {
     hex::encode(Sha256::digest(request_id.as_bytes()))
 }
 
+/// After a header-limit refusal, discard a bounded remainder so closing the
+/// socket does not reset the connection before the client reads the error.
+async fn drain_after_limit_refusal<S: AsyncRead + Unpin>(stream: &mut S) {
+    const MAX_DRAIN: usize = 256 * 1024;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut drained = 0usize;
+    let mut tmp = [0u8; 8192];
+    while drained < MAX_DRAIN {
+        match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => drained += n,
+            Ok(Err(_)) => break,
+        }
+    }
+}
+
 async fn read_http_headers<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
@@ -312,6 +503,12 @@ async fn read_http_headers<S: AsyncRead + Unpin>(
     loop {
         if let Some(req) = try_parse_headers(buf)? {
             return Ok(Some(req));
+        }
+        if buf.len() > MAX_S3_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "protocol limit exceeded",
+            ));
         }
         if !read_some(stream, buf).await? {
             return Ok(None);
@@ -323,6 +520,12 @@ fn try_parse_headers(buf: &mut BytesMut) -> std::io::Result<Option<ParsedHttpReq
     let Some(header_end) = find_header_end(buf) else {
         return Ok(None);
     };
+    if header_end > MAX_S3_HEADER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "protocol limit exceeded",
+        ));
+    }
     let header_bytes = buf[..header_end].to_vec();
     let headers_str = std::str::from_utf8(&header_bytes)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -391,18 +594,39 @@ async fn read_some<S: AsyncRead + Unpin>(
     Ok(true)
 }
 
+async fn read_some_idle<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut BytesMut,
+    idle_timeout: std::time::Duration,
+) -> std::io::Result<bool> {
+    match tokio::time::timeout(idle_timeout, read_some(stream, buf)).await {
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "idle timeout",
+        )),
+        Ok(inner) => inner,
+    }
+}
+
 async fn read_exact_buf<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
     dest: &mut [u8],
+    idle_timeout: Option<std::time::Duration>,
 ) -> std::io::Result<()> {
     let mut filled = 0;
     while filled < dest.len() {
-        if buf.is_empty() && !read_some(stream, buf).await? {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "short body",
-            ));
+        if buf.is_empty() {
+            let more = match idle_timeout {
+                Some(idle) => read_some_idle(stream, buf, idle).await?,
+                None => read_some(stream, buf).await?,
+            };
+            if !more {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short body",
+                ));
+            }
         }
         let n = (dest.len() - filled).min(buf.len());
         dest[filled..filled + n].copy_from_slice(&buf[..n]);
@@ -421,11 +645,17 @@ async fn read_crlf_line_limited<S: AsyncRead + Unpin>(
         let window = buf.len().min(*remain);
         if window >= 2 {
             if let Some(pos) = buf[..window].windows(2).position(|w| w == b"\r\n") {
+                if pos > MAX_S3_CHUNK_LINE_BYTES {
+                    return Err(protocol_limit_reply());
+                }
                 let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
                 let _ = buf.split_to(pos + 2);
                 *remain -= pos + 2;
                 return Ok(line);
             }
+        }
+        if window > MAX_S3_CHUNK_LINE_BYTES {
+            return Err(protocol_limit_reply());
         }
         if buf.len() >= *remain {
             return Err(S3Reply::Error {
@@ -454,7 +684,7 @@ async fn read_exact_limited<S: AsyncRead + Unpin>(
             message: "truncated chunk".into(),
         });
     }
-    read_exact_buf(stream, buf, dest).await.map_err(io_to_s3)?;
+    read_exact_buf(stream, buf, dest, None).await.map_err(io_to_s3)?;
     *remain -= dest.len();
     Ok(())
 }
@@ -516,6 +746,11 @@ fn prepare_chunk_signer(
     })
 }
 
+fn secret_bytes_equal(expected: &[u8], presented: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    expected.len() == presented.len() && expected.ct_eq(presented).unwrap_u8() == 1
+}
+
 fn verify_chunk_sig(
     signer: &mut ChunkSigner,
     presented: &str,
@@ -539,7 +774,7 @@ fn verify_chunk_sig(
         &signer.service,
         &sts,
     );
-    if expect != presented {
+    if !secret_bytes_equal(expect.as_bytes(), presented.as_bytes()) {
         return Err(S3Reply::Error {
             code: "SignatureDoesNotMatch".into(),
             message: "chunk signature mismatch".into(),
@@ -549,17 +784,41 @@ fn verify_chunk_sig(
     Ok(())
 }
 
+/// Chunk-size / AWS chunk-header lines are short. Bound them so a client
+/// cannot pin unbounded RAM before the decoded-byte cap is counted.
+const MAX_S3_CHUNK_LINE_BYTES: usize = 8 * 1024;
+/// Chunked trailer section cap. Each trailer line is already bounded; the
+/// sequence itself must not be unbounded (`031` FR-021).
+const MAX_S3_TRAILER_BYTES: usize = 64 * 1024;
+
 async fn read_crlf_line<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
+    idle_timeout: Option<std::time::Duration>,
 ) -> std::io::Result<String> {
     loop {
         if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            if pos > MAX_S3_CHUNK_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "protocol limit exceeded",
+                ));
+            }
             let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
             let _ = buf.split_to(pos + 2);
             return Ok(line);
         }
-        if !read_some(stream, buf).await? {
+        if buf.len() > MAX_S3_CHUNK_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "protocol limit exceeded",
+            ));
+        }
+        let more = match idle_timeout {
+            Some(idle) => read_some_idle(stream, buf, idle).await?,
+            None => read_some(stream, buf).await?,
+        };
+        if !more {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "short chunk header",
@@ -572,13 +831,22 @@ async fn read_request_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
     req: &ParsedHttpRequest,
+    max_request: u64,
+    idle_timeout: std::time::Duration,
 ) -> std::io::Result<Vec<u8>> {
+    let limit = max_request.min(usize::MAX as u64) as usize;
     if req.chunked {
-        return read_chunked_body(stream, buf, usize::MAX).await;
+        return read_chunked_body(stream, buf, limit, idle_timeout).await;
+    }
+    if (req.content_length as u64) > max_request {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "protocol limit exceeded",
+        ));
     }
     let mut body = vec![0u8; req.content_length];
     if !body.is_empty() {
-        read_exact_buf(stream, buf, &mut body).await?;
+        read_exact_buf(stream, buf, &mut body, Some(idle_timeout)).await?;
     }
     Ok(body)
 }
@@ -587,16 +855,26 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
     limit: usize,
+    idle_timeout: std::time::Duration,
 ) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let idle = Some(idle_timeout);
     loop {
-        let line = read_crlf_line(stream, buf).await?;
+        let line = read_crlf_line(stream, buf, idle).await?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         if size == 0 {
+            let mut trailer_bytes = 0usize;
             loop {
-                let trailer = read_crlf_line(stream, buf).await?;
+                let trailer = read_crlf_line(stream, buf, idle).await?;
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
+                if trailer_bytes > MAX_S3_TRAILER_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "protocol limit exceeded",
+                    ));
+                }
                 if trailer.is_empty() {
                     break;
                 }
@@ -606,13 +884,13 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
         if out.len().saturating_add(size) > limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "chunked body over limit",
+                "protocol limit exceeded",
             ));
         }
         let mut piece = vec![0u8; size];
-        read_exact_buf(stream, buf, &mut piece).await?;
+        read_exact_buf(stream, buf, &mut piece, idle).await?;
         let mut crlf = [0u8; 2];
-        read_exact_buf(stream, buf, &mut crlf).await?;
+        read_exact_buf(stream, buf, &mut crlf, idle).await?;
         out.extend_from_slice(&piece);
     }
     Ok(out)
@@ -630,6 +908,46 @@ fn value_limit_reply(current: u64, max: u64) -> S3Reply {
     S3Reply::Error {
         code: "limit_exceeded".into(),
         message: format!("limit_exceeded{{limit:value,current:{current},max:{max}}}"),
+    }
+}
+
+fn aws_streaming_request(req: &ParsedHttpRequest) -> bool {
+    is_aws_streaming_payload(header_lookup(&req.headers, "x-amz-content-sha256").unwrap_or(""))
+}
+
+/// AWS `Content-Length` counts chunk framing, not decoded payload bytes.
+/// The decoded cap stays `max_request` and is enforced incrementally.
+/// The wire bound admits the worst framing the chunk parser accepts: one
+/// decoded byte per chunk, a chunk line up to [`MAX_S3_CHUNK_LINE_BYTES`],
+/// CRLF framing, the terminating chunk, and a bounded trailer. A tighter
+/// multiple of `max_request` refuses a legal at-limit body sent in small
+/// signed chunks.
+fn aws_wire_ceiling(max_request: u64) -> u64 {
+    let per_decoded_byte = (MAX_S3_CHUNK_LINE_BYTES as u64)
+        .saturating_add(2) // chunk-header CRLF
+        .saturating_add(1) // one decoded byte
+        .saturating_add(2); // data CRLF
+    max_request
+        .saturating_mul(per_decoded_byte)
+        .saturating_add((MAX_S3_CHUNK_LINE_BYTES as u64) + 2) // final chunk line
+        .saturating_add(MAX_S3_TRAILER_BYTES as u64)
+        .saturating_add(2)
+}
+
+fn request_exceeds_protocol_max(req: &ParsedHttpRequest, max_request: u64) -> bool {
+    if req.chunked {
+        return false;
+    }
+    if aws_streaming_request(req) {
+        return (req.content_length as u64) > aws_wire_ceiling(max_request);
+    }
+    (req.content_length as u64) > max_request
+}
+
+fn protocol_limit_reply() -> S3Reply {
+    S3Reply::Error {
+        code: "InvalidRequest".into(),
+        message: "protocol limit exceeded".into(),
     }
 }
 
@@ -744,9 +1062,50 @@ fn auth_from_cred(
 }
 
 /// `x-spacestorage-demo-auth` resolves the key in the 014 store (Suite A only — FR-002).
+fn refuse_disabled_owner(
+    auth: AuthOk,
+    principals: Option<&PrincipalStore>,
+) -> Result<AuthOk, (String, String)> {
+    let Some(store) = principals else {
+        return Ok(auth);
+    };
+    match store.get(&auth.login) {
+        Some(record) if record.enabled => Ok(auth),
+        _ => Err((
+            "AccessDenied".into(),
+            "principal disabled".into(),
+        )),
+    }
+}
+
+fn demo_auth_enabled(allow_runtime: bool) -> bool {
+    #[cfg(test)]
+    {
+        let _ = allow_runtime;
+        true
+    }
+    #[cfg(not(test))]
+    {
+        allow_runtime && cfg!(feature = "suite-a-demo-auth")
+    }
+}
+
 fn authenticate(
     req: &ParsedHttpRequest,
     credentials: &CredentialStore,
+    principals: Option<&PrincipalStore>,
+    allow_demo_auth: bool,
+) -> Result<AuthOk, (String, String)> {
+    refuse_disabled_owner(
+        authenticate_credential(req, credentials, allow_demo_auth)?,
+        principals,
+    )
+}
+
+fn authenticate_credential(
+    req: &ParsedHttpRequest,
+    credentials: &CredentialStore,
+    allow_demo_auth: bool,
 ) -> Result<AuthOk, (String, String)> {
     let force_unbound = header_lookup(&req.headers, "x-spacestorage-unbound-test") == Some("1");
     let query = req.query.as_deref().map(parse_query).unwrap_or_default();
@@ -754,24 +1113,20 @@ fn authenticate(
         .or_else(|| query_get(&query, "X-Amz-Security-Token"));
 
     if header_lookup(&req.headers, "x-spacestorage-demo-auth").is_some() {
-        #[cfg(not(any(test, feature = "suite-a-demo-auth")))]
-        {
+        if !demo_auth_enabled(allow_demo_auth) {
             return Err((
                 "AccessDenied".into(),
                 "demo auth is not enabled in this build".into(),
             ));
         }
-        #[cfg(any(test, feature = "suite-a-demo-auth"))]
-        {
-            let key_id = header_lookup(&req.headers, "x-spacestorage-demo-auth").unwrap();
-            let Some(cred) = credentials.lookup(key_id) else {
-                return Err(("InvalidAccessKeyId".into(), "Unknown access key".into()));
-            };
-            if let Err((code, msg)) = check_session_token(&cred, session_tok) {
-                return Err((code.into(), msg.into()));
-            }
-            return Ok(auth_from_cred(key_id.into(), &cred, force_unbound));
+        let key_id = header_lookup(&req.headers, "x-spacestorage-demo-auth").unwrap();
+        let Some(cred) = credentials.lookup(key_id) else {
+            return Err(("InvalidAccessKeyId".into(), "Unknown access key".into()));
+        };
+        if let Err((code, msg)) = check_session_token(&cred, session_tok) {
+            return Err((code.into(), msg.into()));
         }
+        return Ok(auth_from_cred(key_id.into(), &cred, force_unbound));
     }
 
     if query_get(&query, "X-Amz-Algorithm").is_some() {
@@ -920,10 +1275,18 @@ struct BodyPump {
     aws_sig: String,
     chunk_left: usize,
     done: bool,
+    decoded: u64,
+    max_request: u64,
+    idle_timeout: std::time::Duration,
 }
 
 impl BodyPump {
-    fn start(req: &ParsedHttpRequest, credentials: &CredentialStore) -> Result<Self, S3Reply> {
+    fn start(
+        req: &ParsedHttpRequest,
+        credentials: &CredentialStore,
+        max_request: u64,
+        idle_timeout: std::time::Duration,
+    ) -> Result<Self, S3Reply> {
         let payload_mode = header_lookup(&req.headers, "x-amz-content-sha256").unwrap_or("");
         let aws_framed = is_aws_streaming_payload(payload_mode);
         let chunk_sig = if payload_mode == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
@@ -942,7 +1305,18 @@ impl BodyPump {
             aws_sig: String::new(),
             chunk_left: 0,
             done: false,
+            decoded: 0,
+            max_request,
+            idle_timeout,
         })
+    }
+
+    fn note_decoded(&mut self, n: usize) -> Result<(), S3Reply> {
+        self.decoded = self.decoded.saturating_add(n as u64);
+        if self.decoded > self.max_request {
+            return Err(protocol_limit_reply());
+        }
+        Ok(())
     }
 
     async fn next_piece<S: AsyncRead + Unpin>(
@@ -964,6 +1338,7 @@ impl BodyPump {
                         sha2::Digest::update(hasher, &piece);
                     }
                     self.aws_left -= n;
+                    self.note_decoded(n)?;
                     if self.aws_left == 0 {
                         let mut crlf = [0u8; 2];
                         read_exact_limited(stream, buf, &mut crlf, &mut self.remain).await?;
@@ -990,13 +1365,22 @@ impl BodyPump {
                     code: "InvalidArgument".into(),
                     message: e.to_string(),
                 })?;
+                if size as u64 > self.max_request {
+                    return Err(protocol_limit_reply());
+                }
                 if size == 0 {
                     if let Some(signer) = self.chunk_sig.as_mut() {
                         verify_chunk_sig(signer, &sig, crate::sigv4::sha256_hex_bytes(b""))?;
                     }
+                    let mut trailer_bytes = 0usize;
                     while self.remain > 0 {
                         let trailer =
                             read_crlf_line_limited(stream, buf, &mut self.remain).await?;
+                        trailer_bytes =
+                            trailer_bytes.saturating_add(trailer.len().saturating_add(2));
+                        if trailer_bytes > MAX_S3_TRAILER_BYTES {
+                            return Err(protocol_limit_reply());
+                        }
                         if trailer.is_empty() {
                             break;
                         }
@@ -1013,27 +1397,61 @@ impl BodyPump {
                 if self.chunk_left > 0 {
                     let n = self.chunk_left.min(crate::stream::CHUNK_WINDOW);
                     let mut piece = vec![0u8; n];
-                    read_exact_buf(stream, buf, &mut piece)
-                        .await
-                        .map_err(io_to_s3)?;
+                    read_exact_buf(
+                        stream,
+                        buf,
+                        &mut piece,
+                        Some(self.idle_timeout),
+                    )
+                    .await
+                    .map_err(io_to_s3)?;
                     self.chunk_left -= n;
+                    self.note_decoded(n)?;
                     if self.chunk_left == 0 {
                         let mut crlf = [0u8; 2];
-                        read_exact_buf(stream, buf, &mut crlf)
+                        read_exact_buf(stream, buf, &mut crlf, Some(self.idle_timeout))
                             .await
                             .map_err(io_to_s3)?;
                     }
                     return Ok(Some(piece));
                 }
-                let line = read_crlf_line(stream, buf).await.map_err(io_to_s3)?;
+                let line = match read_crlf_line(stream, buf, Some(self.idle_timeout)).await {
+                    Ok(line) => line,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::InvalidData
+                            && err.to_string() == "protocol limit exceeded" =>
+                    {
+                        return Err(protocol_limit_reply());
+                    }
+                    Err(err) => return Err(io_to_s3(err)),
+                };
                 let size_hex = line.split(';').next().unwrap_or("").trim();
                 let size = usize::from_str_radix(size_hex, 16).map_err(|e| S3Reply::Error {
                     code: "InvalidArgument".into(),
                     message: e.to_string(),
                 })?;
+                if size as u64 > self.max_request {
+                    return Err(protocol_limit_reply());
+                }
                 if size == 0 {
+                    let mut trailer_bytes = 0usize;
                     loop {
-                        let trailer = read_crlf_line(stream, buf).await.map_err(io_to_s3)?;
+                        let trailer =
+                            match read_crlf_line(stream, buf, Some(self.idle_timeout)).await {
+                            Ok(line) => line,
+                            Err(err)
+                                if err.kind() == std::io::ErrorKind::InvalidData
+                                    && err.to_string() == "protocol limit exceeded" =>
+                            {
+                                return Err(protocol_limit_reply());
+                            }
+                            Err(err) => return Err(io_to_s3(err)),
+                        };
+                        trailer_bytes =
+                            trailer_bytes.saturating_add(trailer.len().saturating_add(2));
+                        if trailer_bytes > MAX_S3_TRAILER_BYTES {
+                            return Err(protocol_limit_reply());
+                        }
                         if trailer.is_empty() {
                             break;
                         }
@@ -1046,10 +1464,11 @@ impl BodyPump {
         } else if self.left_plain > 0 {
             let n = self.left_plain.min(crate::stream::CHUNK_WINDOW);
             let mut piece = vec![0u8; n];
-            read_exact_buf(stream, buf, &mut piece)
+            read_exact_buf(stream, buf, &mut piece, Some(self.idle_timeout))
                 .await
                 .map_err(io_to_s3)?;
             self.left_plain -= n;
+            self.note_decoded(n)?;
             if self.left_plain == 0 {
                 self.done = true;
             }
@@ -1068,6 +1487,8 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
     req: &ParsedHttpRequest,
     credentials: &CredentialStore,
     vhost_suffix: Option<&str>,
+    max_request: u64,
+    idle_timeout: std::time::Duration,
 ) -> S3Reply {
     if let Err(e) = bind_auth(session, req, credentials) {
         return e;
@@ -1109,7 +1530,7 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
         .unwrap_or("")
         .to_string();
 
-    let mut pump = match BodyPump::start(req, credentials) {
+    let mut pump = match BodyPump::start(req, credentials, max_request, idle_timeout) {
         Ok(pump) => pump,
         Err(reply) => return reply,
     };
@@ -1120,6 +1541,9 @@ async fn stream_upload_part<S: AsyncRead + Unpin>(
             Err(reply) => return reply,
         };
         total += piece.len() as u64;
+        if total > max_request {
+            return protocol_limit_reply();
+        }
         if total > max_value {
             return value_limit_reply(total, max_value);
         }
@@ -1173,6 +1597,8 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
     req: &ParsedHttpRequest,
     credentials: &CredentialStore,
     vhost_suffix: Option<&str>,
+    max_request: u64,
+    idle_timeout: std::time::Duration,
 ) -> S3Reply {
     if let Err(e) = bind_auth(session, req, credentials) {
         return e;
@@ -1196,6 +1622,9 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         };
     };
     observe_s3("PUTOBJECT");
+    if let Some(reply) = crate::dispatch::refuse_client_hidden_bucket_http(&bucket) {
+        return reply;
+    }
     if let Err(e) = session.ensure_bucket_if_missing(&bucket, None).await {
         return e;
     }
@@ -1217,7 +1646,7 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
         .unwrap_or("")
         .to_string();
     let aws_framed = is_aws_streaming_payload(&payload_mode);
-    let mut pump = match BodyPump::start(req, credentials) {
+    let mut pump = match BodyPump::start(req, credentials, max_request, idle_timeout) {
         Ok(pump) => pump,
         Err(reply) => return reply,
     };
@@ -1245,6 +1674,7 @@ async fn stream_put_object<S: AsyncRead + Unpin>(
             &mut crc32,
             &mut crc32c,
             max_value,
+            max_request,
             piece,
         )
         .await
@@ -1319,10 +1749,14 @@ async fn accept_piece_async(
     crc32: &mut crc32fast::Hasher,
     crc32c: &mut crate::checksum::Crc32c,
     max_value: u64,
+    max_request: u64,
     piece: Vec<u8>,
 ) -> Result<(), S3Reply> {
     use md5::Digest as _;
     *total += piece.len() as u64;
+    if *total > max_request {
+        return Err(protocol_limit_reply());
+    }
     if *total > max_value {
         return Err(value_limit_reply(*total, max_value));
     }
@@ -1351,12 +1785,42 @@ async fn accept_piece_async(
     Ok(())
 }
 
+fn session_tenant_requires_provision(session: &SessionState) -> bool {
+    if !session.production_profile {
+        return false;
+    }
+    let Some(store) = session.tenant_principals.as_ref() else {
+        return true;
+    };
+    let Some(tenancy) = session.tenancy.as_ref() else {
+        return true;
+    };
+    let registry = tenancy.registry.lock();
+    let Some(ns) = registry.get_by_name(session.namespace.as_str()) else {
+        return true;
+    };
+    store.enabled_tenant_count_for_namespace(ns.id) == 0
+}
+
 fn bind_auth(
     session: &mut SessionState,
     req: &ParsedHttpRequest,
     credentials: &CredentialStore,
 ) -> Result<(), S3Reply> {
-    let auth = match authenticate(req, credentials) {
+    if session.production_profile
+        && header_lookup(&req.headers, "x-spacestorage-demo-auth").is_some()
+    {
+        return Err(S3Reply::Error {
+            code: "AccessDenied".into(),
+            message: "demo auth is not enabled in production".into(),
+        });
+    }
+    let auth = match authenticate(
+        req,
+        credentials,
+        session.tenant_principals.as_deref(),
+        session.allow_demo_auth,
+    ) {
         Ok(p) => p,
         Err((code, message)) => return Err(S3Reply::Error { code, message }),
     };
@@ -1367,7 +1831,15 @@ fn bind_auth(
     session.grants = auth.grants;
     let principal = auth.login;
     if session.connection_quota.is_none() {
-        match spacestorage_tenancy::bind_namespace_session(
+        let admin_granted = session
+            .tenant_principals
+            .as_ref()
+            .and_then(|store| store.get(&principal))
+            .filter(|record| record.enabled)
+            .map(|record| record.cluster_admin)
+            .unwrap_or(false);
+        match spacestorage_tenancy::bind_namespace_session_with_admin(
+            admin_granted,
             session.tenancy.as_ref(),
             &principal,
             session.namespace.as_str(),
@@ -1393,6 +1865,12 @@ fn bind_auth(
         }
     }
     session.principal = Some(auth.access_key);
+    if session_tenant_requires_provision(session) {
+        return Err(S3Reply::Error {
+            code: "AccessDenied".into(),
+            message: "namespace has no provisioned tenant principal".into(),
+        });
+    }
     if let Err(message) = apply_query_headers(
         session,
         header_lookup(&req.headers, "x-spacestorage-quorum"),
@@ -1450,9 +1928,15 @@ async fn handle_http(
         .await;
     }
 
-    if header_lookup(&req.headers, "x-amz-copy-source").is_some() && query.contains_key("uploadId")
-    {
-        return dispatch(session, "UPLOADPARTCOPY", &[]);
+    if let Some(copy_source) = header_lookup(&req.headers, "x-amz-copy-source") {
+        if query.contains_key("uploadId") {
+            if let Some(reply) =
+                crate::dispatch::refuse_client_hidden_copy_source_http(copy_source)
+            {
+                return reply;
+            }
+            return dispatch(session, "UPLOADPARTCOPY", &[]);
+        }
     }
     // SSE-KMS is refused by design (019 / `classify_s3`). Only the SSE header
     // routes here: a request-supplied `x-amz-checksum-crc64nvme` is an
@@ -1468,6 +1952,12 @@ async fn handle_http(
         let (bucket, key) = split_bucket_key(&path);
         let b = bucket.as_deref().unwrap_or("bucket");
         let k = key.as_deref().unwrap_or("key");
+        if let Some(reply) = crate::dispatch::refuse_client_hidden_copy_source_http(copy_source) {
+            return reply;
+        }
+        if let Some(reply) = crate::dispatch::refuse_client_hidden_bucket_http(b) {
+            return reply;
+        }
         if let Err(e) = session.ensure_bucket_if_missing(b, None).await {
             return e;
         }
@@ -1494,6 +1984,23 @@ async fn handle_http(
         }
     };
     observe_s3(&routed.verb);
+
+    if let Some(bucket) = routed
+        .args
+        .first()
+        .map(String::as_str)
+        .filter(|_| {
+            !matches!(
+                routed.verb.as_str(),
+                "LISTBUCKETS" | "UPLOADPART" | "LISTPARTS" | "COMPLETEMULTIPARTUPLOAD"
+                    | "ABORTMULTIPARTUPLOAD"
+            )
+        })
+    {
+        if let Some(reply) = crate::dispatch::refuse_client_hidden_bucket_http(bucket) {
+            return reply;
+        }
+    }
 
     match routed.verb.as_str() {
         "PUTOBJECT" => {
@@ -1638,7 +2145,7 @@ fn verify_stream_signatures(
             &parsed.service,
             &sts,
         );
-        if expect != *sig {
+        if !secret_bytes_equal(expect.as_bytes(), sig.as_bytes()) {
             return Err(S3Reply::Error {
                 code: "SignatureDoesNotMatch".into(),
                 message: "chunk signature mismatch".into(),
@@ -2278,6 +2785,12 @@ mod tests {
                         multipart_registry: Arc::clone(&handler.multipart_registry),
                         timeseries: handler.timeseries.clone(),
                         commit: handler.commit.clone(),
+                        production_profile: handler.production_profile,
+                        tenant_principals: handler.tenant_principals.clone(),
+                        max_request_bytes: handler.max_request_bytes,
+                        idle_timeout: handler.idle_timeout,
+                        identity_refresh: handler.identity_refresh.clone(),
+                        allow_demo_auth: handler.allow_demo_auth,
                     };
                         let c = cancel.child_token();
                         tokio::spawn(async move { h.serve(sock, c).await });
@@ -2286,6 +2799,104 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// `031` T095: body read at `max_request_bytes` succeeds; one byte over refuses.
+    #[tokio::test]
+    async fn request_at_protocol_cap_succeeds_one_byte_over_refuses() {
+        use bytes::BytesMut;
+        use tokio::io::AsyncWriteExt;
+
+        /// Contract default `protocols.s3.max_request_bytes` (`resource-limits.md`).
+        const CAP: u64 = 64 * 1024 * 1024;
+        let base = ParsedHttpRequest {
+            method: "PUT".into(),
+            path: "/demo/obj".into(),
+            query: None,
+            headers: Vec::new(),
+            body: Vec::new(),
+            keep_alive: false,
+            content_length: CAP as usize,
+            chunked: false,
+            expect_continue: false,
+        };
+        assert!(!request_exceeds_protocol_max(&base, CAP));
+        let payload = vec![0u8; CAP as usize];
+        let (mut client, mut server) = tokio::io::duplex(CAP as usize + 4096);
+        client.write_all(&payload).await.expect("write body");
+        let mut buf = BytesMut::new();
+        let body = read_request_body(
+            &mut server,
+            &mut buf,
+            &base,
+            CAP,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .expect("at-limit body read");
+        assert_eq!(body.len(), CAP as usize);
+
+        let over = ParsedHttpRequest {
+            content_length: CAP as usize + 1,
+            ..base
+        };
+        assert!(request_exceeds_protocol_max(&over, CAP));
+        let mut buf2 = BytesMut::new();
+        match read_request_body(
+            &mut server,
+            &mut buf2,
+            &over,
+            CAP,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                assert_eq!(e.to_string(), "protocol limit exceeded");
+            }
+            other => panic!("expected oversize refusal, got {other:?}"),
+        }
+    }
+
+    /// `031` FR-021: an AWS streaming body whose decoded size equals
+    /// `max_request_bytes` stays admissible when small signed chunks make the
+    /// framed `Content-Length` larger than four times the decoded cap.
+    #[test]
+    fn aws_streaming_at_limit_small_chunks_are_within_wire_ceiling() {
+        const CAP: u64 = 128 * 1024;
+        let chunks = (CAP as usize) / 16;
+        // `10;chunk-signature=` + 64 hex + CRLF + 16 data + CRLF.
+        let per_chunk = 2 + 17 + 64 + 2 + 16 + 2;
+        let final_chunk = 1 + 17 + 64 + 2 + 2;
+        let wire = (chunks * per_chunk + final_chunk) as u64;
+        assert!(
+            wire > CAP.saturating_mul(4).saturating_add(256 * 1024),
+            "fixture must exceed the old 4x wire heuristic: {wire}"
+        );
+        assert!(wire <= aws_wire_ceiling(CAP), "wire {wire}");
+        let req = ParsedHttpRequest {
+            method: "PUT".into(),
+            path: "/demo/obj".into(),
+            query: None,
+            headers: vec![(
+                "x-amz-content-sha256".into(),
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD".into(),
+            )],
+            body: Vec::new(),
+            keep_alive: false,
+            content_length: wire as usize,
+            chunked: false,
+            expect_continue: false,
+        };
+        assert!(
+            !request_exceeds_protocol_max(&req, CAP),
+            "at-limit decoded AWS body must not be refused for framing length {wire}"
+        );
+        let over = ParsedHttpRequest {
+            content_length: (aws_wire_ceiling(CAP) as usize).saturating_add(1),
+            ..req
+        };
+        assert!(request_exceeds_protocol_max(&over, CAP));
     }
 
     #[tokio::test]

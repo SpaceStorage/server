@@ -96,19 +96,22 @@ fn ns_names(list: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn mint_namespace_session_with_principal(
+async fn mint_namespace_session_with_principal(
     node: &std::sync::Arc<spacestorage_node::Node>,
     principal_id: uuid::Uuid,
 ) -> String {
+    spacestorage_conformance::seed_session_principal(node, principal_id, "ns_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
-    let (hex, _) = store.issue(principal_id, "ns-admin", false, 0, Duration::from_secs(3600));
+    let (hex, _) = store.issue(principal_id, "ns_admin", false, 0, Duration::from_secs(3600));
     format!("ss_session={hex}")
 }
 
-fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
+async fn mint_namespace_session(node: &std::sync::Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
     use uuid::Uuid;
+    let principal_id = Uuid::new_v4();
+    spacestorage_conformance::seed_session_principal(node, principal_id, "ns_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
-    let (hex, rec) = store.issue(Uuid::new_v4(), "ns-admin", false, 0, Duration::from_secs(3600));
+    let (hex, rec) = store.issue(principal_id, "ns_admin", false, 0, Duration::from_secs(3600));
     store.set_namespace_scopes(&rec.token_hash, scopes);
     format!("ss_session={hex}")
 }
@@ -243,7 +246,7 @@ async fn namespace_admin_foreign_detail_forbidden() {
     seed_namespace_role(&lab.node, "reader", Verb::READ.bits()).await;
     let principal_id = uuid::Uuid::new_v4();
     seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
-    let cookie = mint_namespace_session_with_principal(&lab.node, principal_id);
+    let cookie = mint_namespace_session_with_principal(&lab.node, principal_id).await;
     let (st, _) = http_get(port, &host, &cookie, "/v1/ui/namespaces/otherns").await;
     assert_eq!(st, 403);
     let (st2, list) = http_get(port, &host, &cookie, "/v1/ui/namespaces").await;

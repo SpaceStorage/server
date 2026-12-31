@@ -393,8 +393,8 @@ fn plan_conflict(plan: &ContainerPlan) -> ErrorBody {
 fn cp_replica_err(e: spacestorage_controlplane::Error) -> ErrorBody {
     match &e {
         spacestorage_controlplane::Error::NotLeader { .. } => ErrorBody {
-            code: "catalog_replicate_failed".into(),
-            message: "catalog_replicate_failed".into(),
+            code: "not_leader".into(),
+            message: "not_leader".into(),
             details: serde_json::json!({}),
         },
         spacestorage_controlplane::Error::Msg(msg) if msg == "placement_generation_changed" => {

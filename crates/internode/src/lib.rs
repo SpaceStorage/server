@@ -1,6 +1,7 @@
 //! Internode fabric (012) — frames, auth, heartbeat, leaderless fanout wire helpers.
 
 pub mod auth;
+pub mod connect;
 pub mod backpressure;
 pub mod fanout;
 pub mod quota;

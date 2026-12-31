@@ -18,7 +18,7 @@ pub use dispatch::{
     ObjectStream, SessionState, WebDavBody, WebDavReply, WebDavRequest, dispatch,
     dispatch_async,
 };
-pub use handler::{WebDavHandler, WebDavProtocol};
+pub use handler::{IdentityRefresh, WebDavHandler, WebDavProtocol};
 pub use report::CANONICAL_CONTENT_TYPE;
 pub use timeseries::emit_timeseries_type_op;
 pub use vector::emit_vector_type_op;

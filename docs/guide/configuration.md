@@ -110,6 +110,8 @@ Live. Each line is `name SIZE;`.
 | `product_version N` | Override the compiled product version. `0` is `product_version_zero`. Live for new work |
 | `controller_exclusive_data on;` | Voters hold no tenant replicas. `on` without the control-plane feature is `Slice7Required` |
 | `starter_namespace NAME;` | Create that namespace at bootstrap if the name is absent. Omitted means no implicit tenant |
+| `production_profile on;` | Fail-closed cluster operation: no lab tenant logins, authenticated Prometheus/ClickHouse when exposed, plaintext internode/replication refused unless the lab override is set. Default off. Lab examples leave this unset |
+| `allow_plaintext_internode_lab_override on;` | Lab-only escape hatch for plaintext internode/replication under `production_profile`. Default off. Do not enable in production packaging |
 | `seeds { name; address; port; }` or `peers { … }` | Other coordinators. Address and port are both required |
 | `raft { heartbeat 500ms; election_timeout 2s; }` | `election_timeout` must be greater than `heartbeat`, and both must be greater than 0 |
 
@@ -127,6 +129,30 @@ All optional. Missing fields use the built-in default. A zero value is `limits_z
 | `max_connections_per_principal` | 1000 |
 
 Oversize input is `limit_exceeded` with the limit name. It is not truncated.
+
+## `protocols`
+
+Listener frame, request, and idle knobs (`031`). Missing fields use the defaults below. Frame caps must stay between 1 KiB and 4 GiB. Idle timeouts must stay between 1s and 24h.
+
+| Key | Default |
+| --- | --- |
+| `protocols.redis.max_frame_bytes` | 512 MiB |
+| `protocols.redis.idle_timeout` | 5m |
+| `protocols.postgresql.max_message_bytes` | 64 MiB |
+| `protocols.postgresql.idle_timeout` | 5m |
+| `protocols.clickhouse.max_body_bytes` | 64 MiB |
+| `protocols.clickhouse.idle_timeout` | 2m |
+| `protocols.s3.max_request_bytes` | 64 MiB |
+| `protocols.s3.idle_timeout` | 2m |
+| `protocols.webdav.max_request_bytes` | 64 MiB |
+| `protocols.webdav.idle_timeout` | 2m |
+| `protocols.cassandra.max_frame_bytes` | 256 MiB |
+| `protocols.cassandra.idle_timeout` | 5m |
+| `protocols.mongodb.idle_timeout` | 5m |
+| `protocols.opensearch.max_body_bytes` | 16 MiB |
+| `protocols.opensearch.idle_timeout` | 2m |
+| `protocols.prometheus.max_request_bytes` | 64 MiB |
+| `protocols.prometheus.idle_timeout` | 2m |
 
 ## `query`
 

@@ -352,6 +352,8 @@ fn principal_record(login: &str, password: &str) -> PrincipalRecord {
         credential_generation: 1,
         enabled: true,
         bootstrap: false,
+        namespace_binding: None,
+        cluster_admin: false,
     };
     record.set_password(password, &[], id.as_bytes().to_vec(), 2048);
     record

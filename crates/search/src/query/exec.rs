@@ -115,29 +115,49 @@ impl<'a> ExecContext<'a> {
         limit: Option<u32>,
     ) -> Result<(Vec<Matched>, bool), SearchError> {
         let mut out = Vec::new();
-        let mut terminated = false;
+        let terminated = self.for_each_match(node, limit, |matched| {
+            out.push(matched);
+            Ok(())
+        })?;
+        Ok((out, terminated))
+    }
+
+    /// Visit matches in generation order without retaining them.
+    ///
+    /// `limit` is `terminate_after`: the scan stops once that many matches have
+    /// been delivered. The returned flag is true when a live document was left
+    /// unexamined.
+    pub fn for_each_match(
+        &self,
+        node: &QueryNode,
+        limit: Option<u32>,
+        mut visit: impl FnMut(Matched) -> Result<(), SearchError>,
+    ) -> Result<bool, SearchError> {
+        let mut seen = 0usize;
         if limit == Some(0) {
-            return Ok((out, true));
+            return Ok(true);
         }
-        'segments: for reader in &self.set.segments {
+        for reader in &self.set.segments {
             let segment = reader.segment_id();
             for doc in 0..reader.max_doc() {
                 if !self.set.is_live(segment, doc) {
                     continue;
                 }
-                if limit.is_some_and(|limit| out.len() >= limit as usize) {
-                    terminated = true;
-                    break 'segments;
+                // `terminate_after` stops only when a further live document
+                // would have been examined, matching the previous collector.
+                if limit.is_some_and(|limit| seen >= limit as usize) {
+                    return Ok(true);
                 }
                 if let Some(score) = self.matches(node, segment, doc)? {
-                    out.push(Matched {
+                    seen += 1;
+                    visit(Matched {
                         doc_ref: DocRef { segment, doc },
                         score,
-                    });
+                    })?;
                 }
             }
         }
-        Ok((out, terminated))
+        Ok(false)
     }
 
     /// Evaluate a node for one document. `None` means "no match".

@@ -54,11 +54,13 @@ async fn login_cluster_admin(port: u16) -> (String, String) {
     (host, cookie)
 }
 
-fn mint_namespace_session(node: &Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
+async fn mint_namespace_session(node: &Arc<spacestorage_node::Node>, scopes: Vec<String>) -> String {
+    let principal_id = Uuid::new_v4();
+    spacestorage_conformance::seed_session_principal(node, principal_id, "ns_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
     let (hex, rec) = store.issue(
-        Uuid::new_v4(),
-        "ns-admin",
+        principal_id,
+        "ns_admin",
         false,
         0,
         Duration::from_secs(3600),
@@ -210,8 +212,9 @@ async fn overview_namespace_admin_scoped_counts() {
     seed_namespace_binding(&lab.node, principal_id, "acme", "reader").await;
     let port = lab.ports.admin_http;
     let host = format!("127.0.0.1:{port}");
+    spacestorage_conformance::seed_session_principal(&lab.node, principal_id, "ns_admin", 0).await;
     let mut store = lab.node.sessions.write().unwrap();
-    let (hex, _) = store.issue(principal_id, "ns-admin", false, 0, Duration::from_secs(3600));
+    let (hex, _) = store.issue(principal_id, "ns_admin", false, 0, Duration::from_secs(3600));
     let cookie = format!("ss_session={hex}");
     drop(store);
     let (st, json) = get_overview(port, &host, &cookie).await;

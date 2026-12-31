@@ -10,6 +10,9 @@ pub const GSSENC_REQUEST: i32 = 80877104;
 
 pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
 
+/// `031` INV-008 / SC-011 native refusal text.
+pub const PG_PROTOCOL_LIMIT_MSG: &str = "protocol limit exceeded";
+
 #[derive(Debug, Error)]
 pub enum WireError {
     #[error("incomplete")]
@@ -60,12 +63,22 @@ pub enum FrontendMessage {
 }
 
 pub fn try_read_startup(buf: &mut BytesMut) -> Result<Option<FrontendMessage>, WireError> {
+    try_read_startup_limited(buf, u64::MAX)
+}
+
+pub fn try_read_startup_limited(
+    buf: &mut BytesMut,
+    max_message_bytes: u64,
+) -> Result<Option<FrontendMessage>, WireError> {
     if buf.len() < 8 {
         return Ok(None);
     }
     let len = i32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
-    if len < 8 || len > 10_000 {
+    if len < 8 {
         return Err(WireError::Protocol(format!("bad startup len {len}")));
+    }
+    if len as u64 > max_message_bytes {
+        return Err(WireError::Protocol(PG_PROTOCOL_LIMIT_MSG.into()));
     }
     if buf.len() < len {
         return Ok(None);
@@ -93,6 +106,13 @@ pub fn try_read_startup(buf: &mut BytesMut) -> Result<Option<FrontendMessage>, W
 }
 
 pub fn try_read_message(buf: &mut BytesMut) -> Result<Option<FrontendMessage>, WireError> {
+    try_read_message_limited(buf, u64::MAX)
+}
+
+pub fn try_read_message_limited(
+    buf: &mut BytesMut,
+    max_message_bytes: u64,
+) -> Result<Option<FrontendMessage>, WireError> {
     if buf.len() < 5 {
         return Ok(None);
     }
@@ -101,7 +121,11 @@ pub fn try_read_message(buf: &mut BytesMut) -> Result<Option<FrontendMessage>, W
     if len < 4 {
         return Err(WireError::Protocol("bad msg len".into()));
     }
-    if buf.len() < 1 + len {
+    let frame = 1usize.saturating_add(len);
+    if frame as u64 > max_message_bytes {
+        return Err(WireError::Protocol(PG_PROTOCOL_LIMIT_MSG.into()));
+    }
+    if buf.len() < frame {
         return Ok(None);
     }
     let _ = buf.split_to(1); // tag
@@ -390,6 +414,35 @@ mod tests {
                 assert!(params.iter().any(|(k, v)| k == "database" && v == "db"));
             }
             _ => panic!(),
+        }
+    }
+
+    /// `031` T095: startup at `max_message_bytes` parses; one byte over refuses.
+    #[test]
+    fn startup_at_cap_succeeds_one_byte_over_refuses() {
+        /// Contract default `protocols.postgresql.max_message_bytes` (`resource-limits.md`).
+        const CAP: u64 = 64 * 1024 * 1024;
+        let mut at_cap = BytesMut::with_capacity(CAP as usize);
+        at_cap.put_i32(CAP as i32);
+        at_cap.put_i32(PROTOCOL_VERSION);
+        at_cap.put_slice(b"user\0u\0\0");
+        while at_cap.len() < CAP as usize {
+            at_cap.put_u8(0);
+        }
+        assert!(matches!(
+            try_read_startup_limited(&mut at_cap, CAP),
+            Ok(Some(FrontendMessage::Startup { .. }))
+        ));
+        let mut over = BytesMut::with_capacity(CAP as usize + 1);
+        over.put_i32((CAP + 1) as i32);
+        over.put_i32(PROTOCOL_VERSION);
+        over.put_slice(b"user\0u\0\0");
+        while over.len() < (CAP + 1) as usize {
+            over.put_u8(0);
+        }
+        match try_read_startup_limited(&mut over, CAP) {
+            Err(WireError::Protocol(msg)) => assert_eq!(msg, PG_PROTOCOL_LIMIT_MSG),
+            other => panic!("expected oversize refusal, got {other:?}"),
         }
     }
 }

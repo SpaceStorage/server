@@ -191,6 +191,13 @@ impl ClusterLab {
         let mut session = SessionState::demo_http(Arc::new(RwLock::new(ContainerCatalog::new())))
             .with_columnar(ops);
         session.namespace = namespace.into();
+        // `031` FR-017: the lab session carries an explicit identity store and
+        // a principal bound to the addressed namespace.
+        session.auth = Some(Arc::new(
+            spacestorage_handler_clickhouse::ClickHouseAuth::bootstrap(
+                principal, "demo", namespace,
+            ),
+        ));
         session.principal = Some(principal.into());
         session
     }

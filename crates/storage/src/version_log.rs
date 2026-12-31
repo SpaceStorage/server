@@ -129,6 +129,54 @@ impl VersionLog {
         self.index.values().cloned().collect()
     }
 
+    /// Read one page of lines from the version log file without loading the
+    /// full file or rebuilding the index (`INV-005`).
+    pub fn read_file_page(
+        path: impl AsRef<Path>,
+        after_line: u64,
+        limit: usize,
+    ) -> Result<(Vec<StoredVersion>, Option<u64>), StorageError> {
+        use std::io::{BufRead, BufReader};
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok((Vec::new(), None));
+        }
+        let file = std::fs::File::open(path)?;
+        let reader = BufReader::new(file);
+        let limit = limit.max(1);
+        let mut out = Vec::new();
+        let mut next = None;
+        for (line_no, line) in reader.lines().enumerate() {
+            let line_no = line_no as u64;
+            // `after_line` is the index of the first unreturned line (0 starts
+            // at the first line; `next` is that same first-unreturned index).
+            if line_no < after_line {
+                continue;
+            }
+            let line = line.map_err(|e| StorageError::WalCorrupt(e.to_string()))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if out.len() == limit {
+                next = Some(line_no);
+                break;
+            }
+            let version = match serde_json::from_str::<StoredVersion>(trimmed) {
+                Ok(version) => version,
+                Err(_) => continue,
+            };
+            if version.format_major > VERSION_LOG_FORMAT_MAJOR {
+                return Err(StorageError::FormatTooNew {
+                    found: version.format_major,
+                    supported: VERSION_LOG_FORMAT_MAJOR,
+                });
+            }
+            out.push(version);
+        }
+        Ok((out, next))
+    }
+
     pub fn insert_memory(&mut self, version: StoredVersion) {
         self.index
             .insert((version.container_id, version.key.clone()), version);
@@ -286,6 +334,30 @@ mod tests {
         let got = loaded.get(row.container_id, &row.key).unwrap();
         assert_eq!(got.token, Some(token));
         assert_eq!(got.value, b"v");
+    }
+
+    #[test]
+    fn read_file_page_starts_at_line_zero_and_pages_without_gaps() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("versions.jsonl");
+        let mut log = VersionLog::load(&path).unwrap();
+        for i in 0..5u8 {
+            let mut row = version(i as u128 + 1, 10 + i as u64, &[b'v']);
+            row.key = vec![b'k', b'0' + i];
+            log.append_fsync(&row).unwrap();
+        }
+        let (first, next) = VersionLog::read_file_page(&path, 0, 2).unwrap();
+        let first_keys: Vec<Vec<u8>> = first.iter().map(|v| v.key.clone()).collect();
+        assert_eq!(first_keys, vec![b"k0".to_vec(), b"k1".to_vec()]);
+        assert_eq!(next, Some(2));
+        let (second, next) = VersionLog::read_file_page(&path, next.unwrap(), 2).unwrap();
+        let second_keys: Vec<Vec<u8>> = second.iter().map(|v| v.key.clone()).collect();
+        assert_eq!(second_keys, vec![b"k2".to_vec(), b"k3".to_vec()]);
+        assert_eq!(next, Some(4));
+        let (third, next) = VersionLog::read_file_page(&path, next.unwrap(), 2).unwrap();
+        let third_keys: Vec<Vec<u8>> = third.iter().map(|v| v.key.clone()).collect();
+        assert_eq!(third_keys, vec![b"k4".to_vec()]);
+        assert_eq!(next, None);
     }
 
     #[test]

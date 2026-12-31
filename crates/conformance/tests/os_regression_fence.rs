@@ -43,8 +43,12 @@ const SUITES: &[Suite] = &[
             ("_smoke_boot.rs", 0x3695_f134_7661_3074),
             ("first_binary.rs", 0x55b7_dd52_1373_50c4),
             ("compat_handlers_complete.rs", 0x522a_aadd_b281_1461),
-            // 030 T042: S3 handler literals propagate the new `commit` field.
-            ("compat_wire_handlers_complete.rs", 0xed0e_3270_7c7c_c124),
+            // 031 cluster safety limits: S3 harness propagates profile and
+            // request/timeout ceilings; ClickHouse lab frames/HTTP carry
+            // explicit demo/demo credentials (FR-017 fail-closed auth).
+            // Phase 14: in-process S3/WebDAV labs call `with_suite_a_demo_auth`
+            // and copy `allow_demo_auth`; the shipped daemon does not.
+            ("compat_wire_handlers_complete.rs", 0x2ded_94bb_8f06_cfb6),
         ],
     },
     Suite {

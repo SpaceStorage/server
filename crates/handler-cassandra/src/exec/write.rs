@@ -72,7 +72,10 @@ impl<'a> Executor<'a> {
         let store = self.access.store(&table.keyspace, &table.name)?;
         let partition = keys::encode_partition_key(table, pk);
         let now = self.access.now_ms();
-        match store.read_partition(&partition, now, false)? {
+        match self
+            .access
+            .read_partition(&store, &partition, now, false)?
+        {
             Some(part) => {
                 self.access.on_partition_read(
                     &table.keyspace,
@@ -406,6 +409,9 @@ impl<'a> Executor<'a> {
                 self.push_tombstone(&mut mutation, col, &clustering, Vec::new())?;
             }
         }
+        if !insert_replaces_whole_row(table, &values, nulls) {
+            mutation.cell_overlay = true;
+        }
         let result = if if_not_exists && !self.access.commit_lwt_enabled() {
             self.conditional_result(table, true, None)
         } else {
@@ -450,6 +456,7 @@ impl<'a> Executor<'a> {
             });
         }
         let mut mutation = Mutation::new(&table.keyspace, &table.name, partition, ts);
+        mutation.cell_overlay = true;
         for assignment in &s.assignments {
             self.collection_assignment(table, &clustering, current, &mut mutation, assignment, ts, ttl)?;
         }
@@ -891,6 +898,7 @@ impl<'a> Executor<'a> {
                 }
             }
             let mut mutation = Mutation::new(&table.keyspace, &table.name, partition, ts);
+            mutation.cell_overlay = true;
             if s.columns.is_empty() {
                 if !has_clustering_restriction(table, &keys) {
                     mutation.partition_tombstone = Some(Cell::tombstone(ts, self.now));
@@ -1091,6 +1099,17 @@ pub(crate) fn lwt_applied_result(
 }
 
 /// Whether the `WHERE` clause restricts at least one clustering column.
+/// `true` when every non-PK column is present as a value or explicit null.
+fn insert_replaces_whole_row(
+    table: &Table,
+    values: &BTreeMap<String, CqlValue>,
+    nulls: &BTreeSet<String>,
+) -> bool {
+    table.columns.iter().all(|col| {
+        col.is_primary_key() || values.contains_key(&col.name) || nulls.contains(&col.name)
+    })
+}
+
 fn has_clustering_restriction(table: &Table, keys: &KeyRestrictions) -> bool {
     table.clustering_key.iter().any(|name| {
         keys.eq.contains_key(name)

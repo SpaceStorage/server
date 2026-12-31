@@ -19,6 +19,7 @@ pub struct CassandraPortHandler {
     /// Shared handle to the node's Cassandra engine, opened during startup.
     engine: Option<Arc<tokio::sync::RwLock<Option<Arc<CassandraEngine>>>>>,
     commit: Option<Arc<dyn spacestorage_commit::CommitService>>,
+    node: std::sync::Weak<crate::Node>,
 }
 
 impl CassandraPortHandler {
@@ -85,6 +86,43 @@ impl CassandraPortHandler {
         self.commit = Some(commit);
         self
     }
+
+    /// `031` T099: production handshakes authenticate against projected
+    /// cluster principals and one-namespace bindings.
+    pub fn with_production_auth(
+        mut self,
+        principals: Arc<spacestorage_authz::PrincipalStore>,
+        tenancy: Arc<spacestorage_tenancy::Tenancy>,
+    ) -> Self {
+        self.inner = self.inner.with_production_auth(Arc::new(
+            spacestorage_handler_cassandra::auth::ProductionAuth::new(principals, tenancy),
+        ));
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: std::time::Duration) -> Self {
+        self.inner = self.inner.with_idle_timeout(idle_timeout);
+        self
+    }
+
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: u64) -> Self {
+        self.inner = self.inner.with_max_frame_bytes(max_frame_bytes);
+        self
+    }
+
+    pub fn with_node_sync(mut self, node: std::sync::Weak<crate::Node>) -> Self {
+        self.node = node.clone();
+        let weak = node;
+        self.inner = self.inner.with_identity_refresh(std::sync::Arc::new(move || {
+            let weak = weak.clone();
+            Box::pin(async move {
+                if let Some(node) = weak.upgrade() {
+                    crate::lifecycle::refresh_projected_identity(node.as_ref()).await;
+                }
+            })
+        }));
+        self
+    }
 }
 
 fn speak(mut inner: CassandraHandler) -> CassandraPortHandler {
@@ -93,6 +131,7 @@ fn speak(mut inner: CassandraHandler) -> CassandraPortHandler {
             inner,
             engine: None,
             commit: None,
+            node: std::sync::Weak::new(),
         }
 }
 
@@ -111,6 +150,14 @@ impl Handler for CassandraPortHandler {
     }
 
     async fn serve(&self, stream: ClientStream, cancel: CancellationToken) {
+        if let Some(node) = self.node.upgrade() {
+            if crate::production_profile(&node.config.load()) {
+                if let Some(cp) = node.controlplane.read().await.as_ref() {
+                    let snapshot = cp.cluster_snapshot();
+                    let _ = crate::lifecycle::sync_from_cluster(node.as_ref(), &snapshot);
+                }
+            }
+        }
         let engine = match self.engine.as_ref() {
             Some(handle) => handle.read().await.clone(),
             None => None,

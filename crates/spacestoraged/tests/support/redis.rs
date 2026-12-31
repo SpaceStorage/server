@@ -156,6 +156,55 @@ pub fn set_nx_with_consistency(
     })
 }
 
+/// Set `write_quorum`, write once, and return the `COMMITACK` surface report.
+pub fn set_with_write_quorum_report(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+    write_quorum: &str,
+) -> Result<String, String> {
+    with_auth(addr, |stream| {
+        let cfg = roundtrip(stream, &["CONFIG", "SET", "write_quorum", write_quorum])?;
+        if cfg != "OK" {
+            return Err(format!("CONFIG SET write_quorum failed: {cfg}"));
+        }
+        let set = roundtrip(stream, &["SET", key, value])?;
+        if set != "OK" {
+            return Err(set);
+        }
+        let ack = roundtrip(stream, &["COMMITACK"])?;
+        if ack.starts_with("ERR") {
+            Err(ack)
+        } else if ack == "$-1" || ack == "(nil)" {
+            Err("COMMITACK nil after SET".into())
+        } else {
+            Ok(ack)
+        }
+    })
+}
+
+pub fn set_with_write_quorum(
+    addr: SocketAddr,
+    key: &str,
+    value: &str,
+    write_quorum: &str,
+) -> Result<(), String> {
+    with_auth(addr, |stream| {
+        let cfg = roundtrip(stream, &["CONFIG", "SET", "write_quorum", write_quorum])?;
+        if cfg != "OK" {
+            return Err(format!("CONFIG SET write_quorum failed: {cfg}"));
+        }
+        let reply = roundtrip(stream, &["SET", key, value])?;
+        if reply == "OK" {
+            Ok(())
+        } else if reply.starts_with("ERR") || reply.starts_with("NOAUTH") {
+            Err(reply)
+        } else {
+            Err(format!("SET unexpected reply: {reply}"))
+        }
+    })
+}
+
 pub fn set_with_consistency_and_token(
     addr: SocketAddr,
     key: &str,
@@ -210,6 +259,99 @@ pub fn get_with_consistency(
         }
         Ok(Some(reply))
     })
+}
+
+pub fn wait_auth_only(
+    addr: SocketAddr,
+    user: &str,
+    pass: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last = String::new();
+    while std::time::Instant::now() < deadline {
+        match auth_only(addr, user, pass) {
+            Ok(()) => return Ok(()),
+            Err(err) => last = err,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(format!("AUTH not ready within {:?}: {last}", timeout))
+}
+
+pub fn auth_only(addr: SocketAddr, user: &str, pass: &str) -> Result<(), String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("redis connect {addr}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let auth = roundtrip(&mut stream, &["AUTH", user, pass])?;
+    if auth == "OK" {
+        Ok(())
+    } else {
+        Err(auth)
+    }
+}
+
+pub fn get_with_user(
+    addr: SocketAddr,
+    user: &str,
+    pass: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("redis connect {addr}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    let auth = roundtrip(&mut stream, &["AUTH", user, pass])?;
+    if auth != "OK" {
+        return Err(format!("AUTH failed: {auth}"));
+    }
+    let reply = roundtrip(&mut stream, &["GET", key])?;
+    if reply == "$-1" || reply == "(nil)" {
+        Ok(None)
+    } else if reply.starts_with("ERR") || reply.starts_with("NOAUTH") {
+        Err(reply)
+    } else {
+        Ok(Some(reply))
+    }
+}
+
+pub fn set_with_user(
+    addr: SocketAddr,
+    user: &str,
+    pass: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    set_with_user_and_quorum(addr, user, pass, key, value, None)
+}
+
+pub fn set_with_user_and_quorum(
+    addr: SocketAddr,
+    user: &str,
+    pass: &str,
+    key: &str,
+    value: &str,
+    write_quorum: Option<&str>,
+) -> Result<(), String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("redis connect {addr}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let auth = roundtrip(&mut stream, &["AUTH", user, pass])?;
+    if auth != "OK" {
+        return Err(format!("AUTH failed: {auth}"));
+    }
+    if let Some(level) = write_quorum {
+        let cfg = roundtrip(&mut stream, &["CONFIG", "SET", "write_quorum", level])?;
+        if cfg != "OK" {
+            return Err(format!("CONFIG SET write_quorum failed: {cfg}"));
+        }
+    }
+    let reply = roundtrip(&mut stream, &["SET", key, value])?;
+    if reply == "OK" {
+        Ok(())
+    } else {
+        Err(reply)
+    }
 }
 
 fn with_auth<T>(

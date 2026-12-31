@@ -361,6 +361,16 @@ pub fn assemble_segment(
     input: &SegmentInput,
     config: &SegmentConfig,
 ) -> Result<AssembledSegment, SegmentError> {
+    assemble_segment_impl(input, config, true)
+}
+
+/// `emit_stored_chunks = false` reproduces a legacy segment written before
+/// `STORED` `CHUNK_INDEX` entries existed, for the fallback-scan test.
+fn assemble_segment_impl(
+    input: &SegmentInput,
+    config: &SegmentConfig,
+    emit_stored_chunks: bool,
+) -> Result<AssembledSegment, SegmentError> {
     if input.doc_count > input.max_doc {
         return Err(SegmentError::invalid(format!(
             "doc_count {} exceeds max_doc {}",
@@ -622,8 +632,20 @@ pub fn assemble_segment(
             config.codec,
             config.level,
         );
-        for block in stored.encode() {
-            writer.write_block(&mut image, &block, 1)?;
+        for block in stored.encode_blocks() {
+            let offset =
+                writer.write_block(&mut image, &block.payload, u64::from(block.entry_count))?;
+            if emit_stored_chunks {
+                chunk_entries.push(ChunkEntry {
+                    key: section::chunk_key(
+                        SectionId::Stored.id(),
+                        SEGMENT_WIDE,
+                        block.first_doc,
+                    ),
+                    block_off: offset,
+                    item_count: block.entry_count,
+                });
+            }
         }
         if let Some(entry) = writer.finish() {
             sections.push(entry);
@@ -773,6 +795,7 @@ struct Cache {
     dv_sorted: HashMap<u16, Arc<DvSorted>>,
     vectors: HashMap<u16, Arc<VectorColumn>>,
     stored: Option<Arc<StoredFields>>,
+    stored_chunks: Option<Vec<ChunkEntry>>,
     live: Option<Arc<LiveDocs>>,
     field_stats: Option<Arc<Vec<FieldStat>>>,
 }
@@ -1067,9 +1090,76 @@ impl SegmentReader {
         Ok(stored)
     }
 
+    /// The `CHUNK_INDEX` entries for `STORED`, cached per segment. Legacy
+    /// segments written before `STORED` chunk entries existed return an empty
+    /// list and take the bounded fallback scan.
+    fn stored_chunk_entries(&self) -> Result<Vec<ChunkEntry>, SegmentError> {
+        if let Some(cached) = &self.cache.lock().stored_chunks {
+            return Ok(cached.clone());
+        }
+        let prefix = (u64::from(SectionId::Stored.id()) << 48)
+            | (u64::from(SEGMENT_WIDE) << 32);
+        let mask = 0xFFFF_FFFF_0000_0000u64;
+        let mut entries = Vec::new();
+        if let Some(blocks) = self.decode_section(SectionId::ChunkIndex, SEGMENT_WIDE)? {
+            for payload in blocks {
+                for entry in section::parse_chunk_index(&payload)? {
+                    if entry.key & mask == prefix {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        entries.sort_by_key(|entry| entry.key);
+        self.cache.lock().stored_chunks = Some(entries.clone());
+        Ok(entries)
+    }
+
     /// The stored bytes of one doc, `None` when the document has no `_source`.
+    ///
+    /// Uses the `STORED` `CHUNK_INDEX` when present so only the block that
+    /// contains `doc` is decompressed; a page never inflates the segment's
+    /// whole stored column.
     pub fn stored_doc(&self, doc: u32) -> Result<Option<Vec<u8>>, SegmentError> {
-        Ok(self.stored()?.get(doc).map(|bytes| bytes.to_vec()))
+        let Some(view) = self.section(SectionId::Stored, SEGMENT_WIDE) else {
+            return Ok(None);
+        };
+        let reader = SectionReader::new(self.bytes(), view.entry.clone());
+        let chunks = self.stored_chunk_entries()?;
+        if !chunks.is_empty() {
+            let at = chunks.partition_point(|entry| (entry.key as u32) <= doc);
+            if at == 0 {
+                return Ok(None);
+            }
+            let entry = &chunks[at - 1];
+            if !view
+                .blocks
+                .iter()
+                .any(|block| block.offset == entry.block_off)
+            {
+                return Err(SegmentError::corrupt(
+                    "CHUNK_INDEX",
+                    format!(
+                        "STORED chunk block offset {} is not a block of the STORED section",
+                        entry.block_off
+                    ),
+                ));
+            }
+            let payload = reader.read_block(entry.block_off)?;
+            return StoredFields::read_doc_from_blocks(
+                std::slice::from_ref(&payload),
+                doc,
+            );
+        }
+        for block in reader.block_refs()? {
+            let payload = reader.read_block(block.offset)?;
+            if let Some(bytes) =
+                StoredFields::read_doc_from_blocks(std::slice::from_ref(&payload), doc)?
+            {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
     }
 
     /// The base live bitmap.
@@ -1408,6 +1498,56 @@ mod tests {
             assemble_segment(&input, &config()).unwrap_err(),
             SegmentError::NormCount { .. }
         ));
+    }
+
+    fn multi_block_stored_fixture() -> (StoredFields, Vec<(u32, Vec<u8>)>) {
+        let docs: Vec<(u32, Vec<u8>)> = (0..(crate::seg::stored::STORED_BLOCK_MAX_DOCS as u32 * 2 + 5))
+            .map(|doc| (doc, format!(r#"{{"doc":{doc}}}"#).into_bytes()))
+            .collect();
+        let stored = StoredFields::from_entries(docs.clone()).unwrap();
+        (stored, docs)
+    }
+
+    #[test]
+    fn stored_doc_uses_multi_block_chunk_index_lookup() {
+        let (stored, docs) = multi_block_stored_fixture();
+        let input = SegmentInput::new(docs.len() as u32).with_stored(stored);
+        let assembled = assemble_segment(&input, &config()).unwrap();
+        let reader = SegmentReader::from_bytes(assembled.bytes).unwrap();
+        let chunks = reader.stored_chunk_entries().unwrap();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|entry| entry.item_count)
+                .collect::<Vec<_>>(),
+            vec![256, 256, 5]
+        );
+        for (doc, expected) in &docs {
+            assert_eq!(
+                reader.stored_doc(*doc).unwrap().as_deref(),
+                Some(expected.as_slice()),
+                "doc {doc}"
+            );
+        }
+        assert_eq!(reader.stored_doc(600).unwrap(), None);
+    }
+
+    #[test]
+    fn stored_doc_falls_back_when_legacy_segment_has_no_stored_chunks() {
+        let (stored, docs) = multi_block_stored_fixture();
+        let input = SegmentInput::new(docs.len() as u32).with_stored(stored);
+        let assembled = assemble_segment_impl(&input, &config(), false).unwrap();
+        let reader = SegmentReader::from_bytes(assembled.bytes).unwrap();
+        assert!(reader.stored_chunk_entries().unwrap().is_empty());
+        for doc in [0u32, 255, 256, 511, 512, 516] {
+            assert_eq!(
+                reader.stored_doc(doc).unwrap().as_deref(),
+                Some(docs[doc as usize].1.as_slice()),
+                "doc {doc}"
+            );
+        }
+        assert_eq!(reader.stored_doc(600).unwrap(), None);
     }
 
     #[test]

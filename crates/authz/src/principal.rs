@@ -31,7 +31,7 @@ impl LoginName {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScramVerifier {
     pub salt: Vec<u8>,
     pub iterations: u32,
@@ -140,7 +140,7 @@ fn md5_hex(data: &[u8]) -> String {
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalRecord {
     pub id: PrincipalId,
     pub login: LoginName,
@@ -154,6 +154,11 @@ pub struct PrincipalRecord {
     pub credential_generation: u64,
     pub enabled: bool,
     pub bootstrap: bool,
+    /// Tenant binding for protocol credentials (`031` CC-004).
+    #[serde(default)]
+    pub namespace_binding: Option<Uuid>,
+    #[serde(default)]
+    pub cluster_admin: bool,
 }
 
 impl PrincipalRecord {
@@ -215,6 +220,8 @@ mod tests {
             credential_generation: 1,
             enabled: true,
             bootstrap: false,
+            namespace_binding: None,
+            cluster_admin: false,
         }
     }
 
@@ -257,6 +264,15 @@ mod tests {
     }
 }
 
+/// `014` FR-016 session re-check. See [`PrincipalStore::session_still_valid`].
+pub fn session_still_valid(
+    store: &PrincipalStore,
+    id: PrincipalId,
+    generation: u64,
+) -> Option<PrincipalRecord> {
+    store.session_still_valid(id, generation)
+}
+
 /// Additive (`023` Phase 10, `FR-OS-005`/`FR-OS-1401`): a login-addressed view
 /// over the same [`PrincipalRecord`] the `014` credential store owns. There is
 /// deliberately no second identity model here — the store only answers "which
@@ -281,6 +297,15 @@ impl PrincipalStore {
         self.by_login.read().get(login).cloned()
     }
 
+    /// Lookup by durable principal id (session validation must not key on login).
+    pub fn get_by_id(&self, id: Uuid) -> Option<PrincipalRecord> {
+        self.by_login
+            .read()
+            .values()
+            .find(|record| record.id == id)
+            .cloned()
+    }
+
     pub fn remove(&self, login: &str) -> Option<PrincipalRecord> {
         self.by_login.write().remove(login)
     }
@@ -298,12 +323,65 @@ impl PrincipalStore {
         }
         Some(record)
     }
+
+    /// Enabled tenant principals bound to `namespace_id` (not cluster admin).
+    pub fn enabled_tenant_count_for_namespace(&self, namespace_id: Uuid) -> usize {
+        self.by_login
+            .read()
+            .values()
+            .filter(|record| {
+                record.enabled
+                    && !record.cluster_admin
+                    && record.namespace_binding == Some(namespace_id)
+            })
+            .count()
+    }
+
+    /// `014` FR-016 / `031` edge: an open session stays valid only while the
+    /// same principal id is present, enabled, and on the credential generation
+    /// captured at authentication. Lookup is by id so a login rename alone
+    /// does not end the session.
+    pub fn session_still_valid(&self, id: PrincipalId, generation: u64) -> Option<PrincipalRecord> {
+        let record = self.get_by_id(id)?;
+        (record.enabled && record.credential_generation == generation).then_some(record)
+    }
+
+    /// Replace the projection from committed cluster metadata (`031` FR-013).
+    pub fn replace_all(&self, records: impl IntoIterator<Item = PrincipalRecord>) {
+        let mut next = BTreeMap::new();
+        for record in records {
+            next.insert(record.login.as_str().to_string(), record);
+        }
+        *self.by_login.write() = next;
+    }
 }
 
 #[cfg(test)]
 mod store_tests {
     use super::*;
     use crate::SCRAM_ITERATIONS_DEFAULT;
+
+    #[test]
+    fn session_recheck_follows_id_enablement_and_generation() {
+        let store = PrincipalStore::new();
+        let mut rec = record("alice", "pw");
+        let id = rec.id;
+        store.insert(rec.clone());
+        assert!(store.session_still_valid(id, 1).is_some());
+        rec.login = LoginName::parse("alice2").unwrap();
+        store.replace_all([rec.clone()]);
+        assert!(
+            store.session_still_valid(id, 1).is_some(),
+            "login rename must not end the session"
+        );
+        rec.credential_generation = 2;
+        store.replace_all([rec.clone()]);
+        assert!(store.session_still_valid(id, 1).is_none());
+        rec.enabled = false;
+        rec.credential_generation = 1;
+        store.replace_all([rec]);
+        assert!(store.session_still_valid(id, 1).is_none());
+    }
 
     fn record(login: &str, password: &str) -> PrincipalRecord {
         let mut record = PrincipalRecord {
@@ -320,9 +398,20 @@ mod store_tests {
             credential_generation: 1,
             enabled: true,
             bootstrap: false,
+            namespace_binding: None,
+            cluster_admin: false,
         };
         record.set_password(password, &[], vec![7; 16], 2048);
         record
+    }
+
+    #[test]
+    fn replace_all_drops_missing_principals_so_auth_fails() {
+        let store = PrincipalStore::new();
+        store.insert(record("gone", "secret"));
+        assert!(store.authenticate("gone", "secret").is_some());
+        store.replace_all(std::iter::empty());
+        assert!(store.authenticate("gone", "secret").is_none());
     }
 
     #[test]
@@ -337,6 +426,16 @@ mod store_tests {
         disabled.enabled = false;
         store.insert(disabled);
         assert!(store.authenticate("bob", "s3cret").is_none());
+    }
+
+    #[test]
+    fn get_by_id_finds_the_record_independently_of_login() {
+        let store = PrincipalStore::new();
+        let rec = record("alice", "a");
+        let id = rec.id;
+        store.insert(rec);
+        assert_eq!(store.get_by_id(id).map(|r| r.login.as_str().to_string()), Some("alice".into()));
+        assert!(store.get_by_id(Uuid::new_v4()).is_none());
     }
 
     #[test]

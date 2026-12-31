@@ -49,15 +49,16 @@ async fn login_cookie(port: u16) -> (String, String) {
     (host, cookie)
 }
 
-fn mint_namespace_session_with_principal(
+async fn mint_namespace_session_with_principal(
     node: &std::sync::Arc<spacestorage_node::Node>,
     principal_id: uuid::Uuid,
     _namespace: &str,
 ) -> String {
+    spacestorage_conformance::seed_session_principal(node, principal_id, "ns_admin", 0).await;
     let mut store = node.sessions.write().unwrap();
     let (hex, _rec) = store.issue(
         principal_id,
-        "ns-admin",
+        "ns_admin",
         false,
         0,
         Duration::from_secs(3600),
@@ -120,7 +121,7 @@ async fn namespace_admin_nodes_subset_of_replica_hosts() {
     let principal_id = uuid::Uuid::new_v4();
     spacestorage_conformance::seed_namespace_binding(&lab.node, principal_id, "acme", "tenant")
         .await;
-    let cookie = mint_namespace_session_with_principal(&lab.node, principal_id, "acme");
+    let cookie = mint_namespace_session_with_principal(&lab.node, principal_id, "acme").await;
     let (st2, scoped) = http_get(port, &host, &cookie, "/v1/ui/nodes").await;
     assert_eq!(st2, 403);
     assert_eq!(scoped.get("code").and_then(|v| v.as_str()), Some("forbidden"));

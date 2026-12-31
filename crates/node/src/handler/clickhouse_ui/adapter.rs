@@ -53,8 +53,18 @@ pub fn mounted(node: &Arc<Node>) -> bool {
 pub fn console_router(node: &Arc<Node>) -> Option<Router<Arc<Node>>> {
     let columnar = engine(node)?;
     // Same identity store the ClickHouse port handlers are registered with
-    // (`T252`); the console does not invent a shadow principal store.
-    let auth = crate::handler::clickhouse::bootstrap_clickhouse_auth();
+    // (`T252`); the console does not invent a shadow principal store. A
+    // production-profile node uses the projected cluster principal store, so
+    // the console cannot accept lab credentials.
+    let cfg = node.config.load();
+    let auth = if crate::production_profile(&cfg) {
+        crate::handler::clickhouse::production_clickhouse_auth(
+            Arc::clone(&node.principals),
+            Arc::clone(&node.tenancy),
+        )
+    } else {
+        crate::handler::clickhouse::bootstrap_clickhouse_auth()
+    };
     let service = ChUiService::new(Arc::clone(&node.catalog), columnar)
         .with_auth(auth)
         .with_tenancy(Arc::clone(&node.tenancy))

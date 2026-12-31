@@ -1225,6 +1225,16 @@ pub fn execute_sql(session: &mut SessionState, sql: &str) -> ClickHouseReply {
     }
     if upper.starts_with("SELECT") {
         let parts: Vec<&str> = sql.split_whitespace().collect();
+        let has_from = parts
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("FROM"));
+        if !has_from {
+            return ClickHouseReply::Exception(crate::dispatch::WireException::new(
+                48,
+                "NOT_IMPLEMENTED",
+                "SELECT without FROM belongs to the columnar engine",
+            ));
+        }
         let table = parts
             .iter()
             .position(|p| p.eq_ignore_ascii_case("FROM"))
@@ -1626,6 +1636,7 @@ mod w1_routing_tests {
         "CREATE TABLE IF NOT EXISTS t (id UInt64) ENGINE = MergeTree() ORDER BY id",
         "INSERT INTO t VALUES (1, 'a')",
         "SELECT * FROM t",
+        "SELECT 1",
         "SELECT id, s FROM t WHERE id = 1 ORDER BY id LIMIT 1",
         "DROP TABLE t",
         "DROP TABLE IF EXISTS t",

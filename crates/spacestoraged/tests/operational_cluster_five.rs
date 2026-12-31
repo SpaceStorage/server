@@ -83,7 +83,9 @@ fn five_process_rebalance_swap_interleaved_quorum() {
     let final_st = admin
         .replica_drain_status("demo", "redis")
         .unwrap_or_else(|e| cluster.panic_with_logs(&e));
-    assert!(final_st["plan"].is_null(), "plan still active: {final_st}");
+    if !final_st["plan"].is_null() {
+        cluster.panic_with_logs(&format!("plan still active: {final_st}"));
+    }
     let final_replicas = replica_id_set(&final_st);
     assert_eq!(
         final_replicas,
@@ -384,6 +386,9 @@ fn boot_five_rf3_before_learners(root: &tempfile::TempDir) -> (Cluster, FiveIds)
         bootstrap: true,
         seed: None,
         join_token: None,
+        production_profile: false,
+        transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
     };
     let a = cluster.spawn(&bootstrap);
     cluster.wait_ready(a);
@@ -397,6 +402,9 @@ fn boot_five_rf3_before_learners(root: &tempfile::TempDir) -> (Cluster, FiveIds)
             bootstrap: false,
             seed: Some("db-a".into()),
             join_token: Some(admin_a.mint_join_token(name)),
+        production_profile: false,
+        transport: support::cluster::TransportLabOptions::default(),
+        limit_lab: support::cluster::ProtocolLimitLabOptions::default(),
         };
         let idx = cluster.spawn(&plan);
         cluster.wait_ready(idx);

@@ -526,6 +526,12 @@ fn config_get(session: &SessionState, param: &str) -> RedisReply {
             RedisReply::Bulk(Some(session.read_quorum.as_bytes().to_vec())),
         ]);
     }
+    if param.eq_ignore_ascii_case("write_quorum") {
+        return RedisReply::Array(vec![
+            RedisReply::Bulk(Some(b"write_quorum".to_vec())),
+            RedisReply::Bulk(Some(session.write_quorum.as_bytes().to_vec())),
+        ]);
+    }
     RedisReply::Array(Vec::new())
 }
 
@@ -548,6 +554,16 @@ fn config_set(session: &mut SessionState, param: &str, value: &str) -> RedisRepl
                 RedisReply::Ok
             }
             _ => render::error("ERR read_quorum must be one, local_one, two, quorum or all"),
+        };
+    }
+    if param.eq_ignore_ascii_case("write_quorum") {
+        let lower = value.to_ascii_lowercase();
+        return match lower.as_str() {
+            "one" | "local_one" | "quorum" | "two" | "all" => {
+                session.write_quorum = lower;
+                RedisReply::Ok
+            }
+            _ => render::error("ERR write_quorum must be one, local_one, two, quorum or all"),
         };
     }
     render::error(format!("ERR Unsupported CONFIG parameter: {param}"))

@@ -8,8 +8,11 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use spacestorage_commit::CommitService;
+use spacestorage_authz::PrincipalStore;
 use spacestorage_compat::{DialectProfile, LimitServices};
-use spacestorage_protocol_core::{ProtocolFamily, default_timeout, peek_signature};
+use spacestorage_protocol_core::{
+    ProtocolFamily, SignatureError, default_timeout, peek_signature_bounded,
+};
 use spacestorage_query::SharedTimeseriesOps;
 use spacestorage_query::capability::SharedVectorCapability;
 use spacestorage_types::ContainerCatalog;
@@ -36,6 +39,10 @@ pub struct WebDavProtocol {
     pub lock_timeout_max: Duration,
     pub propfind_cap: u64,
     pub locks_container: String,
+    /// `031` FR-021 aggregate HTTP request cap.
+    pub max_request_bytes: u64,
+    /// `031` FR-022 idle close after protocol peek.
+    pub idle_timeout: Duration,
 }
 
 impl Default for WebDavProtocol {
@@ -46,6 +53,8 @@ impl Default for WebDavProtocol {
             lock_timeout_max: Duration::from_secs(604800),
             propfind_cap: 10_000,
             locks_container: ".webdav_locks".into(),
+            max_request_bytes: 64 * 1024 * 1024,
+            idle_timeout: Duration::from_secs(2 * 60),
         }
     }
 }
@@ -64,7 +73,15 @@ impl WebDavProtocol {
             lock_timeout_max,
             propfind_cap,
             locks_container: locks_container.into(),
+            max_request_bytes: 64 * 1024 * 1024,
+            idle_timeout: Duration::from_secs(2 * 60),
         }
+    }
+
+    pub fn with_request_limits(mut self, max_request_bytes: u64, idle_timeout: Duration) -> Self {
+        self.max_request_bytes = max_request_bytes;
+        self.idle_timeout = idle_timeout;
+        self
     }
 }
 
@@ -86,7 +103,21 @@ pub struct WebDavHandler {
     pub timeseries: Option<SharedTimeseriesOps>,
     /// `030` T042: wired commit service for committed container creation.
     pub commit: Option<Arc<dyn CommitService>>,
+    pub production_profile: bool,
+    pub tenant_principals: Option<Arc<PrincipalStore>>,
+    /// Awaited before each production request (`031` FR-009).
+    pub identity_refresh: Option<IdentityRefresh>,
+    /// Suite A in-process labs may enable passwordless demo auth. The shipped
+    /// daemon never sets this (`031` FR-009).
+    pub allow_demo_auth: bool,
 }
+
+/// Awaited cluster-identity refresh installed by the node adapter.
+pub type IdentityRefresh = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl WebDavHandler {
     pub fn with_demo(catalog: Arc<RwLock<ContainerCatalog>>) -> Self {
@@ -108,7 +139,30 @@ impl WebDavHandler {
             vector: None,
             timeseries: None,
             commit: None,
+            production_profile: false,
+            tenant_principals: None,
+            identity_refresh: None,
+            allow_demo_auth: false,
         }
+    }
+
+    pub fn with_identity_refresh(mut self, refresh: IdentityRefresh) -> Self {
+        self.identity_refresh = Some(refresh);
+        self
+    }
+
+    /// Enable Suite A passwordless demo auth for in-process conformance labs.
+    /// The shipped `spacestoraged` binary never calls this.
+    pub fn with_suite_a_demo_auth(mut self) -> Self {
+        self.allow_demo_auth = true;
+        self
+    }
+
+    pub fn with_production_tenants(mut self, principals: Arc<PrincipalStore>) -> Self {
+        self.production_profile = true;
+        self.tenant_principals = Some(principals);
+        self.credentials = Arc::new(WebDavCredentialStore::new());
+        self
     }
 
     pub fn with_commit(mut self, commit: Arc<dyn CommitService>) -> Self {
@@ -157,15 +211,38 @@ impl WebDavHandler {
     {
         let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let peeked =
-            match peek_signature(&mut reader, ProtocolFamily::WebDav, default_timeout()).await {
-                Ok(buf) => buf,
-                Err((_, refusal)) => {
+        let peeked = match peek_signature_bounded(
+            &mut reader,
+            ProtocolFamily::WebDav,
+            default_timeout(),
+            MAX_HEAD,
+        )
+        .await
+        {
+            Ok(buf) if buf.len() <= MAX_HEAD => buf,
+            Ok(_) => {
+                let _ = write_head_too_large(&mut writer).await;
+                drain_after_limit_refusal(&mut reader).await;
+                let _ = writer.shutdown().await;
+                return;
+            }
+            Err((err, refusal)) => {
+                if matches!(
+                    err,
+                    SignatureError::Mismatch {
+                        reason: "handshake_bytes",
+                        ..
+                    }
+                ) {
+                    let _ = write_head_too_large(&mut writer).await;
+                    drain_after_limit_refusal(&mut reader).await;
+                } else {
                     let _ = writer.write_all(&refusal.body).await;
-                    let _ = writer.shutdown().await;
-                    return;
                 }
-            };
+                let _ = writer.shutdown().await;
+                return;
+            }
+        };
 
         let mut conn = Conn {
             pending: peeked,
@@ -185,16 +262,46 @@ impl WebDavHandler {
         let mut last_digest_nc: u64 = 0;
         // `X-SpaceStorage-Session` connection defaults (FR-009).
         let mut session_options = SessionOptions::default();
+        let max_request = self.protocol.max_request_bytes;
+        let idle_timeout = self.protocol.idle_timeout;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let mut idle_sleep = Box::pin(tokio::time::sleep_until(idle_deadline));
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = &mut idle_sleep => break,
                 head = read_head(&mut conn) => {
                     let head = match head {
                         Ok(Some(head)) => head,
                         Ok(None) => break,
+                        Err(err)
+                            if err.kind() == io::ErrorKind::InvalidData
+                                && err.to_string().contains("request head too large") =>
+                        {
+                            let _ = write_head_too_large(&mut writer).await;
+                            drain_after_limit_refusal(&mut conn.inner).await;
+                            break;
+                        }
                         Err(_) => break,
                     };
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    idle_sleep.as_mut().reset(idle_deadline);
+                    if request_body_over_protocol_cap(&head, max_request) {
+                            let _ = write_plain(
+                                &mut writer,
+                                413,
+                                "Payload Too Large",
+                                "protocol_limit_exceeded",
+                                Some((
+                                    "protocol_limit_exceeded",
+                                    WEBDAV_PROTOCOL_LIMIT_MSG.to_string(),
+                                )),
+                                head.method.eq_ignore_ascii_case("HEAD"),
+                            )
+                            .await;
+                            break;
+                    }
                     // RFC 7231 §4.3.2: a HEAD response carries the same headers
                     // as GET but **no** message body. Every reply on this path
                     // (401/403/429/501 and the dispatched reply) honours it.
@@ -225,15 +332,46 @@ impl WebDavHandler {
                         }
                     }
 
+                    if let Some(refresh) = self.identity_refresh.as_ref() {
+                        refresh().await;
+                    }
+                    if self.production_profile {
+                        if let (Some(principals), Some(tenancy)) =
+                            (&self.tenant_principals, &self.tenancy)
+                        {
+                            let registry = tenancy.registry.lock();
+                            self.credentials.sync_tenant_principals(
+                                principals,
+                                |id| registry.get_by_id(id).map(|r| r.name.clone()),
+                            );
+                        }
+                    }
+
                     // 1. Authenticate against the namespace-bound `014` store
                     //    *before* any session or data access (FR-006/FR-010/
                     //    FR-070/FR-071; US5 sc.1/4/5).
+                    if self.production_profile
+                        && head.headers.iter().any(|(k, _)| {
+                            k.eq_ignore_ascii_case("x-spacestorage-demo-auth")
+                        })
+                    {
+                        digest_nonce = new_nonce();
+                        let msg = unauthorized_http(&realm, &digest_nonce, head_request);
+                        if writer.write_all(msg.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let outcome = match authenticate(
                         &head.method,
                         &head.headers,
                         &self.credentials,
                         &realm,
                         &digest_nonce,
+                        self.allow_demo_auth,
                     ) {
                         Ok(outcome) => outcome,
                         Err(AuthError::NotYetImplemented(capability)) => {
@@ -282,6 +420,34 @@ impl WebDavHandler {
                         continue;
                     }
 
+                    if self.production_profile {
+                        if let (Some(store), Some(tenancy), Some(ns_name)) = (
+                            &self.tenant_principals,
+                            &self.tenancy,
+                            outcome.namespace.as_deref(),
+                        ) {
+                            let ns_id = tenancy
+                                .registry
+                                .lock()
+                                .get_by_name(ns_name)
+                                .map(|r| r.id);
+                            if ns_id.is_none_or(|id| {
+                                store.enabled_tenant_count_for_namespace(id) == 0
+                            }) {
+                                digest_nonce = new_nonce();
+                                let msg =
+                                    unauthorized_http(&realm, &digest_nonce, head_request);
+                                if writer.write_all(msg.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                if writer.flush().await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
                     // 2b. Reject a replayed/non-increasing Digest `nc` on this
                     //     connection (monotonic; T045) with a fresh challenge.
                     if let Some(nc) = outcome.digest_nc {
@@ -314,7 +480,8 @@ impl WebDavHandler {
                     );
 
                     if session.connection_quota.is_none() {
-                        match spacestorage_tenancy::bind_namespace_session(
+                        match spacestorage_tenancy::bind_namespace_session_with_admin(
+                            false,
                             session.tenancy.as_ref(),
                             &outcome.login,
                             session.namespace.as_str(),
@@ -395,8 +562,27 @@ impl WebDavHandler {
                     // `kind=<method lower-case>`), recorded before dispatch.
                     observe_webdav(&head.method.to_ascii_lowercase());
 
-                    let reply = match handle_request(&mut conn, &mut session, &head).await {
+                    let reply = match handle_request(
+                        &mut conn,
+                        &mut session,
+                        &head,
+                        max_request,
+                        idle_timeout,
+                    )
+                    .await
+                    {
                         Ok(reply) => reply,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::InvalidData
+                                && e.to_string().contains("protocol limit exceeded") =>
+                        {
+                            WebDavReply::text(
+                                413,
+                                "protocol_limit_exceeded",
+                                "protocol limit exceeded",
+                            )
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
                         Err(_) => break,
                     };
                     if write_reply(&mut writer, &reply, &mut session, &head.method)
@@ -405,6 +591,8 @@ impl WebDavHandler {
                     {
                         break;
                     }
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    idle_sleep.as_mut().reset(idle_deadline);
                 }
             }
         }
@@ -427,10 +615,23 @@ impl<R: AsyncRead + Unpin> Conn<R> {
         Ok(true)
     }
 
+    async fn read_more_idle(&mut self, idle: Duration) -> io::Result<bool> {
+        let mut chunk = [0u8; 4096];
+        match tokio::time::timeout(idle, self.inner.read(&mut chunk)).await {
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "idle timeout")),
+            Ok(Ok(0)) => Ok(false),
+            Ok(Ok(n)) => {
+                self.pending.extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
+            Ok(Err(e)) => Err(e),
+        }
+    }
+
     /// Return up to `max` bytes from the buffered prefix, pulling from the
     /// socket when the buffer is empty. Empty result means EOF.
-    async fn read_body_chunk(&mut self, max: usize) -> io::Result<Vec<u8>> {
-        if self.pending.is_empty() && !self.read_more().await? {
+    async fn read_body_chunk(&mut self, max: usize, idle: Duration) -> io::Result<Vec<u8>> {
+        if self.pending.is_empty() && !self.read_more_idle(idle).await? {
             return Ok(Vec::new());
         }
         let n = self.pending.len().min(max);
@@ -438,13 +639,13 @@ impl<R: AsyncRead + Unpin> Conn<R> {
     }
 
     /// Read a CRLF-terminated line (without the CRLF).
-    async fn read_line(&mut self) -> io::Result<String> {
+    async fn read_line(&mut self, idle: Duration) -> io::Result<String> {
         loop {
             if let Some(i) = find_subslice(&self.pending, b"\r\n") {
                 let raw: Vec<u8> = self.pending.drain(..i + 2).collect();
                 return Ok(String::from_utf8_lossy(&raw[..i]).into_owned());
             }
-            if !self.read_more().await? {
+            if !self.read_more_idle(idle).await? {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in line"));
             }
             if self.pending.len() > MAX_HEAD {
@@ -482,20 +683,49 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     find_subslice(buf, b"\r\n\r\n").map(|i| i + 4)
 }
 
+async fn drain_after_limit_refusal<R: AsyncRead + Unpin>(reader: &mut R) {
+    const MAX_DRAIN: usize = 256 * 1024;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut drained = 0usize;
+    let mut tmp = [0u8; 8192];
+    while drained < MAX_DRAIN {
+        match tokio::time::timeout_at(deadline, reader.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => drained += n,
+            Ok(Err(_)) => break,
+        }
+    }
+}
+
+async fn write_head_too_large<W: AsyncWrite + Unpin>(writer: &mut W) -> io::Result<()> {
+    writer
+        .write_all(
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: 24\r\nConnection: close\r\n\r\nprotocol limit exceeded\n",
+        )
+        .await?;
+    writer.flush().await
+}
+
 async fn read_head<R: AsyncRead + Unpin>(conn: &mut Conn<R>) -> io::Result<Option<RequestHead>> {
     loop {
         if let Some(end) = find_header_end(&conn.pending) {
+            if end > MAX_HEAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request head too large",
+                ));
+            }
             let bytes: Vec<u8> = conn.pending.drain(..end).collect();
             return Ok(Some(parse_head(&bytes)?));
-        }
-        if !conn.read_more().await? {
-            return Ok(None);
         }
         if conn.pending.len() > MAX_HEAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request head too large",
             ));
+        }
+        if !conn.read_more().await? {
+            return Ok(None);
         }
     }
 }
@@ -554,19 +784,35 @@ fn expects_continue(head: &RequestHead) -> bool {
         .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
 }
 
+const WEBDAV_PROTOCOL_LIMIT_MSG: &str = "protocol limit exceeded";
+
+/// Live request-path check used before reading a declared `Content-Length` body.
+fn request_body_over_protocol_cap(head: &RequestHead, max_request: u64) -> bool {
+    content_length(head).is_some_and(|len| len > max_request)
+}
+
+fn protocol_limit_err() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, WEBDAV_PROTOCOL_LIMIT_MSG)
+}
+
 /// Read a request body into RAM (bounded by `Content-Length` or chunked framing).
 async fn read_body<R: AsyncRead + Unpin>(
     conn: &mut Conn<R>,
     head: &RequestHead,
+    max_request: u64,
+    idle: Duration,
 ) -> io::Result<Vec<u8>> {
     if is_chunked(head) {
-        return read_chunked(conn).await;
+        return read_chunked(conn, max_request, idle).await;
     }
     let total = content_length(head).unwrap_or(0);
+    if total > max_request {
+        return Err(protocol_limit_err());
+    }
     let mut body = Vec::new();
     while (body.len() as u64) < total {
         let want = (total - body.len() as u64).min(CHUNK_WINDOW as u64) as usize;
-        let chunk = conn.read_body_chunk(want).await?;
+        let chunk = conn.read_body_chunk(want, idle).await?;
         if chunk.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -574,6 +820,9 @@ async fn read_body<R: AsyncRead + Unpin>(
             ));
         }
         body.extend_from_slice(&chunk);
+        if (body.len() as u64) > max_request {
+            return Err(protocol_limit_err());
+        }
     }
     Ok(body)
 }
@@ -582,16 +831,27 @@ async fn read_body<R: AsyncRead + Unpin>(
 async fn drain_body<R: AsyncRead + Unpin>(
     conn: &mut Conn<R>,
     head: &RequestHead,
+    max_request: u64,
+    idle: Duration,
 ) -> io::Result<()> {
     if is_chunked(head) {
-        while !conn.read_body_chunk(CHUNK_WINDOW).await?.is_empty() {}
+        let mut read = 0u64;
+        while !conn.read_body_chunk(CHUNK_WINDOW, idle).await?.is_empty() {
+            read = read.saturating_add(CHUNK_WINDOW as u64);
+            if read > max_request {
+                return Err(protocol_limit_err());
+            }
+        }
         return Ok(());
     }
     let total = content_length(head).unwrap_or(0);
+    if total > max_request {
+        return Err(protocol_limit_err());
+    }
     let mut read = 0u64;
     while read < total {
         let want = (total - read).min(CHUNK_WINDOW as u64) as usize;
-        let chunk = conn.read_body_chunk(want).await?;
+        let chunk = conn.read_body_chunk(want, idle).await?;
         if chunk.is_empty() {
             break;
         }
@@ -600,16 +860,28 @@ async fn drain_body<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-async fn read_chunked<R: AsyncRead + Unpin>(conn: &mut Conn<R>) -> io::Result<Vec<u8>> {
+async fn read_chunked<R: AsyncRead + Unpin>(
+    conn: &mut Conn<R>,
+    max_request: u64,
+    idle: Duration,
+) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
-        let line = conn.read_line().await?;
+        let line = conn.read_line(idle).await?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+        if body.len().saturating_add(size) as u64 > max_request {
+            return Err(protocol_limit_err());
+        }
         if size == 0 {
+            let mut trailer_bytes = 0usize;
             loop {
-                let trailer = conn.read_line().await?;
+                let trailer = conn.read_line(idle).await?;
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
+                if trailer_bytes > MAX_HEAD {
+                    return Err(protocol_limit_err());
+                }
                 if trailer.is_empty() {
                     break;
                 }
@@ -618,7 +890,7 @@ async fn read_chunked<R: AsyncRead + Unpin>(conn: &mut Conn<R>) -> io::Result<Ve
         }
         let mut remaining = size;
         while remaining > 0 {
-            let chunk = conn.read_body_chunk(remaining).await?;
+            let chunk = conn.read_body_chunk(remaining, idle).await?;
             if chunk.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -628,7 +900,7 @@ async fn read_chunked<R: AsyncRead + Unpin>(conn: &mut Conn<R>) -> io::Result<Ve
             body.extend_from_slice(&chunk);
             remaining -= chunk.len();
         }
-        let crlf = conn.read_body_chunk(2).await?;
+        let crlf = conn.read_body_chunk(2, idle).await?;
         if crlf != b"\r\n" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -653,6 +925,8 @@ async fn handle_request<R: AsyncRead + Unpin>(
     conn: &mut Conn<R>,
     session: &mut SessionState,
     head: &RequestHead,
+    max_request: u64,
+    idle: Duration,
 ) -> io::Result<WebDavReply> {
     let method = head.method.to_ascii_uppercase();
 
@@ -664,7 +938,8 @@ async fn handle_request<R: AsyncRead + Unpin>(
                     return Ok(reply);
                 }
                 let mut ps = PutStream::new();
-                stream_body_into(conn, head, session, &container, &mut ps).await?;
+                stream_body_into(conn, head, session, &container, &mut ps, max_request, idle)
+                    .await?;
                 let staged = ps
                     .finish_async(&mut session.s3, &container)
                     .await
@@ -700,11 +975,11 @@ async fn handle_request<R: AsyncRead + Unpin>(
                 return Ok(reply);
             }
             _ => {
-                drain_body(conn, head).await?;
+                drain_body(conn, head, max_request, idle).await?;
             }
         }
     } else {
-        let body = read_body(conn, head).await?;
+        let body = read_body(conn, head, max_request, idle).await?;
         let req = WebDavRequest {
             method: &head.method,
             target: &head.target,
@@ -732,25 +1007,39 @@ async fn stream_body_into<R: AsyncRead + Unpin>(
     session: &mut SessionState,
     container: &str,
     ps: &mut PutStream,
+    max_request: u64,
+    idle: Duration,
 ) -> io::Result<()> {
     if is_chunked(head) {
+        let mut read = 0u64;
         loop {
-            let line = conn.read_line().await?;
+            let line = conn.read_line(idle).await?;
             let size_hex = line.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(size_hex, 16)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
             if size == 0 {
+                let mut trailer_bytes = 0usize;
                 loop {
-                    let trailer = conn.read_line().await?;
+                    let trailer = conn.read_line(idle).await?;
+                    trailer_bytes = trailer_bytes.saturating_add(trailer.len().saturating_add(2));
+                    if trailer_bytes > MAX_HEAD {
+                        return Err(protocol_limit_err());
+                    }
                     if trailer.is_empty() {
                         break;
                     }
                 }
                 break;
             }
+            read = read.saturating_add(size as u64);
+            if read > max_request {
+                return Err(protocol_limit_err());
+            }
             let mut remaining = size;
             while remaining > 0 {
-                let chunk = conn.read_body_chunk(remaining.min(CHUNK_WINDOW)).await?;
+                let chunk = conn
+                    .read_body_chunk(remaining.min(CHUNK_WINDOW), idle)
+                    .await?;
                 if chunk.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -762,7 +1051,7 @@ async fn stream_body_into<R: AsyncRead + Unpin>(
                     .map_err(s3_to_io)?;
                 remaining -= chunk.len();
             }
-            let crlf = conn.read_body_chunk(2).await?;
+            let crlf = conn.read_body_chunk(2, idle).await?;
             if crlf != b"\r\n" {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -772,10 +1061,13 @@ async fn stream_body_into<R: AsyncRead + Unpin>(
         }
     } else {
         let total = content_length(head).unwrap_or(0);
+        if total > max_request {
+            return Err(protocol_limit_err());
+        }
         let mut read = 0u64;
         while read < total {
             let want = (total - read).min(CHUNK_WINDOW as u64) as usize;
-            let chunk = conn.read_body_chunk(want).await?;
+            let chunk = conn.read_body_chunk(want, idle).await?;
             if chunk.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -894,6 +1186,68 @@ fn source_word<T>(sourced: &Sourced<T>) -> &'static str {
         Sourced::Configured(_) => "global",
         Sourced::Session(_) => "session",
         Sourced::Query(_) => "query",
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{
+        content_length, read_body, request_body_over_protocol_cap, Conn, RequestHead,
+        WEBDAV_PROTOCOL_LIMIT_MSG,
+    };
+    use std::time::Duration;
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    fn head_with_len(bytes: u64) -> RequestHead {
+        RequestHead {
+            method: "PUT".into(),
+            target: "/demo/big".into(),
+            version: Some("HTTP/1.1".into()),
+            headers: vec![("Content-Length".into(), bytes.to_string())],
+        }
+    }
+
+    /// `031` T095: live `read_body` accepts the cap payload; one byte over refuses natively.
+    #[tokio::test]
+    async fn declared_length_at_cap_allowed_one_byte_over_rejected() {
+        /// Contract default `protocols.webdav.max_request_bytes` (`resource-limits.md`).
+        const CAP: u64 = 64 * 1024 * 1024;
+        let at_cap = head_with_len(CAP);
+        assert_eq!(content_length(&at_cap), Some(CAP));
+        assert!(!request_body_over_protocol_cap(&at_cap, CAP));
+
+        let payload = vec![0u8; CAP as usize];
+        let (mut client, server) = duplex(CAP as usize + 4096);
+        tokio::spawn(async move {
+            client.write_all(&payload).await.expect("write body");
+        });
+        let mut conn = Conn {
+            pending: Vec::new(),
+            inner: server,
+        };
+        let idle = Duration::from_secs(300);
+        let body = read_body(&mut conn, &at_cap, CAP, idle)
+            .await
+            .expect("at-limit body read");
+        assert_eq!(body.len(), CAP as usize);
+
+        let over = head_with_len(CAP + 1);
+        assert!(request_body_over_protocol_cap(&over, CAP));
+        let oversize = vec![0u8; CAP as usize + 1];
+        let (mut client, server) = duplex(oversize.len() + 4096);
+        tokio::spawn(async move {
+            client.write_all(&oversize).await.expect("write oversize");
+        });
+        let mut conn = Conn {
+            pending: Vec::new(),
+            inner: server,
+        };
+        match read_body(&mut conn, &over, CAP, idle).await {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                assert_eq!(e.to_string(), WEBDAV_PROTOCOL_LIMIT_MSG);
+            }
+            other => panic!("expected oversize refusal, got {other:?}"),
+        }
     }
 }
 
@@ -1102,6 +1456,39 @@ mod tests {
         cancel.cancel();
         drop(client);
         let _ = join.await;
+    }
+
+    #[tokio::test]
+    async fn idle_closes_after_handshake_on_keepalive() {
+        let catalog = Arc::new(RwLock::new(ContainerCatalog::new()));
+        let mut h = WebDavHandler::with_demo(Arc::clone(&catalog));
+        h.protocol = h.protocol.with_request_limits(
+            64 * 1024 * 1024,
+            Duration::from_millis(50),
+        );
+        let (mut client, server) = duplex(8192);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move { h.serve(server, c2).await });
+        client
+            .write_all(&http_request(
+                "OPTIONS",
+                "/",
+                &[
+                    ("Authorization", "Basic ZGVtbzpkZW1v"),
+                    ("Connection", "keep-alive"),
+                ],
+                b"",
+            ))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let n2 = client.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(n2, 0, "expected idle close");
+        cancel.cancel();
     }
 
     #[tokio::test]
