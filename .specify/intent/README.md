@@ -53,6 +53,18 @@ These files split that intent into **one Spec Kit command per file**. Do not pas
 | `14-authz-keys.md` | `/speckit.specify` | `authz-keys` | AuthN, permission vocabulary, explicit TLS/plaintext, master key / KEKs, audit |
 | `15-compatibility-and-limits.md` | `/speckit.specify` | `compatibility-and-limits` | Complete-product MUST/MUST NOT, isolation (no SERIALIZABLE), size limits, N/N+1 upgrade |
 | `16-mvp-and-nongoals.md` | `/speckit.specify` | `mvp-and-nongoals` | Build slices, first shippable binary (1–5), product non-goals |
+| `21-durable-snapshot-restore.md` | `/speckit.specify` | `durable-snapshot-restore` | Snapshot restore through durable commit authority; PITR; cluster restore |
+| `22-commit-path-encryption-at-rest.md` | `/speckit.specify` | `commit-path-encryption-at-rest` | Encrypt declared containers on the live commit path |
+| `23-tenant-authorization-completeness.md` | `/speckit.specify` | `tenant-authorization-completeness` | ClickHouse tenant roles, fail-closed role checks, custom role admin |
+| `24-production-clients-and-operations.md` | `/speckit.specify` | `production-clients-and-operations` | Stock `psql`, TLS PostgreSQL, packaging, CLI validate, quorum defaults |
+| `25-storage-lifecycle-and-binary-keys.md` | `/speckit.specify` | `binary-safe-keys` | Named refusal or distinct storage of non-UTF-8 keys |
+| `26-multiprocess-engine-durability.md` | `/speckit.specify` | `multiprocess-engine-durability` | ClickHouse/OpenSearch/vector process durability or withdrawn claims |
+| `27-cluster-membership-lifecycle.md` | `/speckit.specify` | `cluster-membership-lifecycle` | Decommission, replace, heartbeats, Raft-dir split-brain refuse |
+| `28-operator-security-hardening.md` | `/speckit.specify` | `operator-security-hardening` | `/metrics` auth, secret-file mode, static admin retirement, syslog, audit |
+| `29-operator-recovery-runbooks.md` | `/speckit.specify` | `operator-recovery-runbooks` | Operator runbooks, README inventory, toolchain docs |
+| `30-storage-compaction-disk-full.md` | `/speckit.specify` | `storage-compaction-disk-full` | Compaction, disk-full refusal, two-drive honesty |
+
+Intents `21`–`30` are the 2026-12-31 production-readiness remediation backlog (`specs/032`–`041`). They do not reopen `001`–`031` and do not declare PRODUCTION READY.
 
 ## Reading rules for Spec Kit
 
