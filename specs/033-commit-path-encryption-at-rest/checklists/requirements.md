@@ -36,3 +36,4 @@
 - Acceptance requires inspecting durable media, not only a successful read after restart.
 - Encrypted restore acceptance waits on `032` durable restore.
 - Ready for `/speckit-clarify` or `/speckit-plan`.
+- Amendment review (2027-01-01): unsupported-engine encryption refusal, documentation coverage, and `043` assumption added; checklist items re-checked — still **16/16 pass**.

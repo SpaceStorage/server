@@ -1,4 +1,4 @@
-# Feature Specification: Multi-Process Engine Durability
+# Feature Specification: Multi-Process Engine and Time-Series Durability
 
 **Feature Branch**: `037-multiprocess-engine-durability`
 
@@ -6,17 +6,18 @@
 
 **Status**: Draft
 
-**Input**: Independent production-readiness assessment 2026-12-31 and adversarial review of that assessment. Intent `.specify/intent/26-multiprocess-engine-durability.md`. Findings PRA-P1-009, PRA-P2-005, PRA-P2-006.
+**Input**: Independent production-readiness assessment 2026-12-31 and adversarial review of that assessment. Intent `.specify/intent/26-multiprocess-engine-durability.md`. Findings PRA-P1-009, PRA-P2-005, PRA-P2-006; amended 2027-01-01 from the 2027-01-01 review.
 
 ## Scope Note
 
-ClickHouse, OpenSearch, and vector engines have substantial in-process implementations. Production cluster claims require independent `spacestoraged` process evidence. Live ClickHouse SQL still refuses `ReplicatedMergeTree`. Node lifecycle does not start ClickHouse replication. Vector segment checks use a non-stable hasher.
+ClickHouse, OpenSearch, vector, and time-series engines have substantial in-process implementations. Production cluster claims require independent `spacestoraged` process evidence. Live ClickHouse SQL still refuses `ReplicatedMergeTree`. Node lifecycle does not start ClickHouse replication. Vector segment checks use a non-stable hasher.
 
-This feature either proves each advertised engine on independent processes or withdraws the cluster claim. In-process `ClusterLab` tests are not acceptance.
+This feature either proves each advertised engine on independent processes or withdraws the cluster claim. In-process `ClusterLab` tests and in-process distribution tests are not acceptance.
 
 **Builds on**
 
 - Vector engine — `020`
+- Time-series engine — `021`
 - OpenSearch — `023`
 - ClickHouse analytics — `025`
 - Operational cluster process spawn — `028`
@@ -26,6 +27,7 @@ This feature either proves each advertised engine on independent processes or wi
 - Honest ClickHouse cluster claim: process-proven replication or named refusal with matching docs
 - OpenSearch acknowledged documents survive `spacestoraged` SIGKILL/restart
 - Vector stable checksum, restart durability, and three-process survivor read if advertised as a cluster datatype
+- Time-series/Prometheus remote-write samples survive `spacestoraged` SIGKILL/restart, and three-process survivor read if advertised as a cluster datatype
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -64,11 +66,28 @@ Vector upserts survive restart. Segment checksum is stable across processes and 
 2. **Given** a corrupted vector segment, **When** the node opens it, **Then** the checksum mismatch is refused.
 3. **Given** a three-process acknowledged vector write, **When** the accepting process is killed, **Then** a survivor returns the point, or docs stop advertising vector as a cluster datatype.
 
+---
+
+### User Story 4 - Time-series survives daemon SIGKILL and cluster kill (Priority: P1)
+
+Acknowledged samples ingested via Prometheus remote write return after `spacestoraged` SIGKILL and restart. If time-series is advertised as a cluster datatype, a three-process acknowledged write is readable from a survivor after one process is killed; otherwise README and product docs stop advertising time-series as a cluster datatype.
+
+**Why this priority**: Remote-write acknowledgement without daemon-crash survival is a durability lie.
+
+**Independent Test**: Complete-product daemon: remote-write unique samples; SIGKILL `spacestoraged`; restart; query returns samples. Three-process kill test returns samples from a survivor, or docs match withdrawal.
+
+**Acceptance Scenarios**:
+
+1. **Given** samples acknowledged over Prometheus remote write, **When** `spacestoraged` is SIGKILLed and restarted, **Then** those samples are readable.
+2. **Given** a three-process acknowledged remote-write sample and time-series advertised as a cluster datatype, **When** the accepting process is killed, **Then** a survivor returns the sample, or docs stop advertising time-series as a cluster datatype.
+3. **Given** in-process distribution or conformance-process crash tests for time-series, **When** this feature is assessed, **Then** those tests are not accepted as multi-process proof.
+
 ### Edge Cases
 
 - Named OpenSearch refusals (multi-shard create, SLM, scripts) stay refused.
 - Vector writes remain durable even if they stay off the unified commit path, but that split MUST be documented.
 - `031` listener limits MUST NOT be raised to make these tests pass.
+- Time-series cluster advertising MUST match verified three-process behavior or be withdrawn in README and docs.
 
 ## Requirements *(mandatory)*
 
@@ -80,6 +99,8 @@ Vector upserts survive restart. Segment checksum is stable across processes and 
 - **FR-004**: Vector acknowledged upserts MUST survive restart.
 - **FR-005**: A three-process vector durability test MUST exist if vector is advertised as a cluster datatype.
 - **FR-006**: Capability matrices and README MUST match the verified process-level behavior.
+- **FR-007**: Acknowledged time-series samples ingested via Prometheus remote write MUST survive `spacestoraged` SIGKILL and restart.
+- **FR-008**: A three-process time-series durability test MUST exist if time-series is advertised as a cluster datatype; otherwise README and docs MUST stop advertising it as one.
 
 ### Key Entities
 
@@ -92,6 +113,8 @@ Vector upserts survive restart. Segment checksum is stable across processes and 
 - **SC-002**: OpenSearch SIGKILL fixture returns pre-kill documents.
 - **SC-003**: Vector checksum mismatch refuses a corrupted segment.
 - **SC-004**: Vector restart and, if advertised as clustered, three-process fixtures return acknowledged points.
+- **SC-005**: Time-series SIGKILL fixture returns pre-kill samples after daemon restart.
+- **SC-006**: Time-series three-process fixture returns acknowledged samples from a survivor, or docs stop advertising time-series as a cluster datatype.
 
 ## Assumptions
 

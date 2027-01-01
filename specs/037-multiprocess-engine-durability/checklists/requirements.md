@@ -36,3 +36,4 @@
 - In-process ClusterLab or conformance-process crash tests are not acceptance for this feature.
 - Implement-or-withdraw is acceptable; silent cluster advertising is not.
 - Ready for `/speckit-clarify` or `/speckit-plan`.
+- Amendment review (2027-01-01): time-series/Prometheus user story, FRs, and SCs added; checklist items re-checked — still **16/16 pass**.

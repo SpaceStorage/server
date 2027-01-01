@@ -37,3 +37,4 @@
 - Independent verification MUST include a client read immediately after restore, two restarts, PITR apply, crash atomicity, and a three-process survivor read. In-memory fill alone is not acceptance.
 - Snapshot authority is the same durable authority client reads observe after an acknowledged write.
 - Ready for `/speckit-clarify` or `/speckit-plan`.
+- Amendment review (2027-01-01): external backup destination, honest engine-scope omissions, new-cluster metadata, and `043` landing order added; checklist items re-checked — still **16/16 pass**.

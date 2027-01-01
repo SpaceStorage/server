@@ -15,6 +15,7 @@ Either each advertised engine has multi-process durability evidence on independe
 - ClickHouse: daemon starts replication or the live refusal stays and docs/README stop claiming cluster replication
 - OpenSearch: SIGKILL/restart of `spacestoraged` returns acknowledged documents
 - Vector: stable checksum, restart durability, three-process acknowledged write/read
+- Time-series/Prometheus: acknowledged samples survive `spacestoraged` SIGKILL and restart; three-process survivor read, or docs stop advertising it as a cluster datatype
 - Honest capability matrix updates
 
 ## Out of scope

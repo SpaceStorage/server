@@ -23,5 +23,5 @@ When a container declares encryption, acknowledged persistent writes store ciphe
 - Confidential computing / enclaves
 - Rewriting historical plaintext under a new key (transform/`010`)
 - Changing the opt-in nature of encryption
-- Vector/search/ClickHouse engine ciphers except as needed to match the same container declaration
+- Writing new ciphers for the ClickHouse, OpenSearch, vector, or time-series engines. Honest behavior is in scope: declaring encryption for a container whose engine does not encrypt on the running node is refused by name, never accepted and stored as plaintext
 - Snapshot restore durability itself (intent 21)

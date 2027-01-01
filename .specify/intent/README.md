@@ -63,8 +63,13 @@ These files split that intent into **one Spec Kit command per file**. Do not pas
 | `28-operator-security-hardening.md` | `/speckit.specify` | `operator-security-hardening` | `/metrics` auth, secret-file mode, static admin retirement, syslog, audit |
 | `29-operator-recovery-runbooks.md` | `/speckit.specify` | `operator-recovery-runbooks` | Operator runbooks, README inventory, toolchain docs |
 | `30-storage-compaction-disk-full.md` | `/speckit.specify` | `storage-compaction-disk-full` | Compaction, disk-full refusal, two-drive honesty |
+| `31-data-path-correctness.md` | `/speckit.specify` | `data-path-correctness` | Same answer from any member, atomic updates, all-or-nothing transactions, replica catch-up |
+| `32-scalable-durable-storage.md` | `/speckit.specify` | `scalable-durable-storage` | Shared fsync, memory budget, bounded recovery, durable format |
+| `33-production-release-gate.md` | `/speckit.specify` | `production-release-gate` | CI, support tiers, upgrade, soak, stock clients, go/no-go |
 
 Intents `21`–`30` are the 2026-12-31 production-readiness remediation backlog (`specs/032`–`041`). They do not reopen `001`–`031` and do not declare PRODUCTION READY.
+
+Intents `31`–`33` (`specs/042`–`044`) come from the 2027-01-01 review. They cover defects `032`–`041` do not own. Suggested order: `042`, `043`, then `032`, `034`, `035`, `039`, `038`, `033`, `036`, `041`, `037`, `040`, with the CI slice of `044` first and its sign-off last. Only `044` may change the production-readiness verdict.
 
 ## Reading rules for Spec Kit
 

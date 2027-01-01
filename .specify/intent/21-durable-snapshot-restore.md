@@ -24,6 +24,9 @@ An operator snapshot restore publishes the same durable authority that client re
 - Multi-node restore or replica rebuild before the job reports completed
 - Crash during restore must not split catalog, content, and durable commit log
 - Negative tests: restore onto live content without confirm-drop; missing key ref
+- A snapshot destination outside the node's own data directories, and restore from it after those directories are lost. Today snapshots are written under `{data_dir}/snapshots`, so losing the disk loses the backup
+- Honest coverage: a backup whose scope includes data it does not capture (ClickHouse, OpenSearch, vector, or time-series content) refuses or names the omission, and does not report a plain success
+- Cluster metadata needed to use restored data on a new cluster (namespaces, container definitions, principals, roles, key references) is captured, or the job names what the operator must recreate. Secret key material is never written into a snapshot
 
 ## Out of scope
 
